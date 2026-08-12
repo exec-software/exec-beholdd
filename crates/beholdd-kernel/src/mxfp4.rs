@@ -36,17 +36,16 @@ pub fn matvec_scalar(
 ) {
     assert_eq!(x.len(), n_in);
     assert_eq!(y.len(), rows);
-    assert_eq!(n_in % group, 0, "in must be a whole number of groups");
+    assert!(n_in.is_multiple_of(group), "in must be a whole number of groups");
     assert_eq!(packed.len(), rows * n_in / 2);
     assert_eq!(scales.len(), rows * n_in / group);
 
     let gcount = n_in / group;
-    for r in 0..rows {
+    for (r, out) in y.iter_mut().enumerate() {
         let prow = &packed[r * n_in / 2..(r + 1) * n_in / 2];
         let srow = &scales[r * gcount..(r + 1) * gcount];
         let mut acc = 0.0f32;
-        for g in 0..gcount {
-            let s = srow[g];
+        for (g, &s) in srow.iter().enumerate() {
             if s == 255 {
                 continue; // NaN scale: the block contributes nothing
             }
@@ -54,12 +53,12 @@ pub fn matvec_scalar(
             for i in 0..group {
                 let idx = g * group + i;
                 let byte = prow[idx / 2];
-                let code = if idx % 2 == 0 { byte & 0xF } else { byte >> 4 };
+                let code = if idx.is_multiple_of(2) { byte & 0xF } else { byte >> 4 };
                 sub += E2M1[code as usize] * x[idx];
             }
             acc += sub * e8m0_scale(s);
         }
-        y[r] = acc;
+        *out = acc;
     }
 }
 
@@ -77,7 +76,7 @@ pub fn matvec(
     {
         // Runtime detection, not just `target_feature`: a `portable` build must still
         // take the fast path on a machine that has it.
-        if group % 32 == 0 && std::arch::is_x86_feature_detected!("avx512f") {
+        if group.is_multiple_of(32) && std::arch::is_x86_feature_detected!("avx512f") {
             // SAFETY: avx512f is present (just checked), group is a multiple of 32, and
             // the slice lengths are asserted inside.
             unsafe { return avx512::matvec(y, x, packed, scales, n_in, rows, group) };
@@ -123,7 +122,7 @@ pub(crate) mod avx512 {
         assert_eq!(y.len(), rows);
         assert_eq!(packed.len(), rows * n_in / 2);
         assert_eq!(scales.len(), rows * n_in / group);
-        assert_eq!(group % 32, 0);
+        assert!(group.is_multiple_of(32));
 
         unsafe {
             let lut = _mm512_loadu_ps(E2M1.as_ptr());
@@ -135,7 +134,7 @@ pub(crate) mod avx512 {
                 _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
             let gcount = n_in / group;
 
-            for r in 0..rows {
+            for (r, out) in y.iter_mut().enumerate() {
                 let prow = packed.as_ptr().add(r * n_in / 2);
                 let srow = scales.as_ptr().add(r * gcount);
                 let mut acc = 0.0f32;
@@ -167,7 +166,7 @@ pub(crate) mod avx512 {
                     // zero weights into large values.
                     acc += _mm512_reduce_add_ps(v) * e8m0_scale(s);
                 }
-                y[r] = acc;
+                *out = acc;
             }
         }
     }
