@@ -86,16 +86,17 @@ pub(crate) mod avx512 {
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw")]
     unsafe fn decode32(bytes: __m256i) -> (__m512, __m512) {
-        unsafe {
-            let b16 = _mm512_cvtepu8_epi16(bytes);
-            let sign = _mm512_slli_epi16(_mm512_and_si512(b16, _mm512_set1_epi16(0x0080u16 as i16)), 8);
-            let rest = _mm512_slli_epi16(_mm512_and_si512(b16, _mm512_set1_epi16(0x007F)), 7);
-            let h = _mm512_or_si512(sign, rest);
-            (
-                _mm512_cvtph_ps(_mm512_extracti64x4_epi64(h, 0)),
-                _mm512_cvtph_ps(_mm512_extracti64x4_epi64(h, 1)),
-            )
-        }
+        // No `unsafe` block needed: these intrinsics are safe to call once the enabling
+        // target features are guaranteed, which `#[target_feature]` does.
+        let b16 = _mm512_cvtepu8_epi16(bytes);
+        let sign =
+            _mm512_slli_epi16(_mm512_and_si512(b16, _mm512_set1_epi16(0x0080u16 as i16)), 8);
+        let rest = _mm512_slli_epi16(_mm512_and_si512(b16, _mm512_set1_epi16(0x007F)), 7);
+        let h = _mm512_or_si512(sign, rest);
+        (
+            _mm512_cvtph_ps(_mm512_extracti64x4_epi64(h, 0)),
+            _mm512_cvtph_ps(_mm512_extracti64x4_epi64(h, 1)),
+        )
     }
 
     /// # Safety
