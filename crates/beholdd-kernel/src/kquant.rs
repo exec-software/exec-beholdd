@@ -89,8 +89,12 @@ pub mod q6_k {
             let blk = &src[b * BYTES..(b + 1) * BYTES];
             let ql = &blk[0..128];
             let qh = &blk[128..192];
-            let sc: &[i8] =
-                unsafe { std::slice::from_raw_parts(blk[192..208].as_ptr() as *const i8, 16) };
+            // Scales are signed. Cast per element rather than reinterpreting the slice:
+            // this module has no need for unsafe, and 16 casts per 256 elements is noise.
+            let mut sc = [0i8; 16];
+            for (d, s) in sc.iter_mut().zip(&blk[192..208]) {
+                *d = *s as i8;
+            }
             let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
             let y = &mut out[b * ELEMS..(b + 1) * ELEMS];
 
@@ -99,8 +103,8 @@ pub mod q6_k {
                 let yh = &mut y[half * 128..];
                 for l in 0..32 {
                     let is = l / 16;
-                    let q1 = ((qlh[l] & 0xF) | (((qhh[l] >> 0) & 3) << 4)) as i32 - 32;
-                    let q2 = ((qlh[l + 32] & 0xF) | (((qhh[l] >> 2) & 3) << 4)) as i32 - 32;
+                    let q1 = ((qlh[l] & 0xF) | ((qhh[l] & 3) << 4)) as i32 - 32; // qh bits 0-1
+                    let q2 = ((qlh[l + 32] & 0xF) | (((qhh[l] >> 2) & 3) << 4)) as i32 - 32; // bits 2-3
                     let q3 = ((qlh[l] >> 4) | (((qhh[l] >> 4) & 3) << 4)) as i32 - 32;
                     let q4 = ((qlh[l + 32] >> 4) | (((qhh[l] >> 6) & 3) << 4)) as i32 - 32;
                     yh[l] = d * sch[is] as f32 * q1 as f32;
@@ -152,8 +156,8 @@ mod tests {
         }
         let mut out = vec![0.0f32; 32];
         q8_0::dequant(&src, &mut out);
-        for i in 0..32 {
-            assert_eq!(out[i], d * (i as i32 - 16) as f32, "element {i}");
+        for (i, v) in out.iter().enumerate() {
+            assert_eq!(*v, d * (i as i32 - 16) as f32, "element {i}");
         }
     }
 
