@@ -117,6 +117,140 @@ pub mod q6_k {
     }
 }
 
+
+/// The 6-bit packed scale/min pair used by both Q4_K and Q5_K.
+///
+/// Twelve bytes carry eight 6-bit scales and eight 6-bit mins. The first four of each
+/// sit in their own byte's low six bits; the last four are split, taking their low
+/// nibble from `q[j+4]` and their top two bits from the high bits of an earlier byte.
+///
+/// This is the single densest piece of bit-packing in the format, and it is where a
+/// transcription error hides best: sub-blocks 0-3 would look perfect while 4-7 came out
+/// scaled by an arbitrary factor, which reads as a model that is subtly worse rather
+/// than one that is broken.
+#[inline]
+fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        (
+            (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+        )
+    }
+}
+
+/// Q4_K: four bits per weight, with a per-sub-block scale AND min.
+///
+/// ```text
+/// d       f16 super-block scale          2
+/// dmin    f16 super-block min            2
+/// scales  6-bit packed scales and mins  12
+/// qs      4-bit quants                 128
+///                                     = 144 bytes per 256 elements
+/// ```
+///
+/// The value is `d*sc * q - dmin*m`. **This format is asymmetric**, unlike Q6_K: it
+/// carries an explicit offset rather than centring codes around a bias. Treating it as
+/// symmetric loses the offset entirely, and the result still looks like weights.
+pub mod q4_k {
+    use super::*;
+
+    /// Elements per block.
+    pub const ELEMS: usize = QK_K;
+    /// Bytes per block.
+    pub const BYTES: usize = 2 + 2 + 12 + 128;
+
+    /// Dequantise `blocks` worth of Q4_K into `out`.
+    pub fn dequant(src: &[u8], out: &mut [f32]) {
+        assert_eq!(out.len() % ELEMS, 0, "output must be whole blocks");
+        let nb = out.len() / ELEMS;
+        assert_eq!(src.len(), nb * BYTES, "input must be {nb} blocks of {BYTES} bytes");
+
+        for b in 0..nb {
+            let blk = &src[b * BYTES..(b + 1) * BYTES];
+            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+            let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+            let scales = &blk[4..16];
+            let qs = &blk[16..144];
+            let y = &mut out[b * ELEMS..(b + 1) * ELEMS];
+
+            // Four passes of 64 elements; each pass consumes 32 quant bytes and two
+            // scale/min pairs -- low nibbles for the first 32, high nibbles for the next.
+            for pass in 0..4 {
+                let q = &qs[pass * 32..pass * 32 + 32];
+                let (sc1, m1) = scale_min_k4(pass * 2, scales);
+                let (sc2, m2) = scale_min_k4(pass * 2 + 1, scales);
+                let (d1, off1) = (d * sc1 as f32, dmin * m1 as f32);
+                let (d2, off2) = (d * sc2 as f32, dmin * m2 as f32);
+                let base = pass * 64;
+                for l in 0..32 {
+                    y[base + l] = d1 * (q[l] & 0xF) as f32 - off1;
+                    y[base + 32 + l] = d2 * (q[l] >> 4) as f32 - off2;
+                }
+            }
+        }
+    }
+}
+
+/// Q5_K: Q4_K plus one more bit per weight, carried in a separate plane.
+///
+/// ```text
+/// d       f16 super-block scale          2
+/// dmin    f16 super-block min            2
+/// scales  6-bit packed scales and mins  12
+/// qh      the fifth bit, one plane      32
+/// qs      4-bit quants                 128
+///                                     = 176 bytes per 256 elements
+/// ```
+///
+/// The fifth bit lives in `qh`, and **which bit of `qh[l]` belongs to which element
+/// advances by two per pass** -- pass 0 uses bits 0 and 1, pass 1 bits 2 and 3, and so
+/// on. Using the same bit every pass produces a tensor where three quarters of the
+/// weights have lost their high bit, halving them.
+pub mod q5_k {
+    use super::*;
+
+    /// Elements per block.
+    pub const ELEMS: usize = QK_K;
+    /// Bytes per block.
+    pub const BYTES: usize = 2 + 2 + 12 + 32 + 128;
+
+    /// Dequantise `blocks` worth of Q5_K into `out`.
+    pub fn dequant(src: &[u8], out: &mut [f32]) {
+        assert_eq!(out.len() % ELEMS, 0, "output must be whole blocks");
+        let nb = out.len() / ELEMS;
+        assert_eq!(src.len(), nb * BYTES, "input must be {nb} blocks of {BYTES} bytes");
+
+        for b in 0..nb {
+            let blk = &src[b * BYTES..(b + 1) * BYTES];
+            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+            let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+            let scales = &blk[4..16];
+            let qh = &blk[16..48];
+            let qs = &blk[48..176];
+            let y = &mut out[b * ELEMS..(b + 1) * ELEMS];
+
+            for pass in 0..4 {
+                let q = &qs[pass * 32..pass * 32 + 32];
+                let (sc1, m1) = scale_min_k4(pass * 2, scales);
+                let (sc2, m2) = scale_min_k4(pass * 2 + 1, scales);
+                let (d1, off1) = (d * sc1 as f32, dmin * m1 as f32);
+                let (d2, off2) = (d * sc2 as f32, dmin * m2 as f32);
+                // The qh bit pair advances by two each pass.
+                let (u1, u2) = (1u8 << (pass * 2), 2u8 << (pass * 2));
+                let base = pass * 64;
+                for l in 0..32 {
+                    let hi1 = if qh[l] & u1 != 0 { 16 } else { 0 };
+                    let hi2 = if qh[l] & u2 != 0 { 16 } else { 0 };
+                    y[base + l] = d1 * ((q[l] & 0xF) as i32 + hi1) as f32 - off1;
+                    y[base + 32 + l] = d2 * ((q[l] >> 4) as i32 + hi2) as f32 - off2;
+                }
+            }
+        }
+    }
+}
+
 /// Elements and bytes per block for a ggml type code, if we can decode it.
 ///
 /// Returning `None` for an unsupported code is the point: a loader must refuse a tensor
@@ -128,6 +262,8 @@ pub fn block_geometry(ggml_type: u32) -> Option<(usize, usize)> {
         1 => (1, 2),                        // F16
         30 => (1, 2),                       // BF16
         8 => (q8_0::ELEMS, q8_0::BYTES),    // Q8_0
+        12 => (q4_k::ELEMS, q4_k::BYTES),   // Q4_K
+        13 => (q5_k::ELEMS, q5_k::BYTES),   // Q5_K
         14 => (q6_k::ELEMS, q6_k::BYTES),   // Q6_K
         _ => return None,
     })
@@ -232,13 +368,102 @@ mod tests {
         assert_eq!(out[32], -32.0 * 3.0, "elements 32-47 use scales[2]");
     }
 
+
+    /// Sub-blocks 0-3 read their 6 bits directly; 4-7 are SPLIT across two bytes. A
+    /// transcription error here leaves 0-3 perfect and 4-7 scaled by an arbitrary
+    /// factor, which reads as a slightly worse model rather than a broken one.
+    #[test]
+    fn packed_6bit_scales_split_correctly_past_sub_block_four() {
+        let mut q = [0u8; 12];
+        // Direct range: low six bits of q[j] are the scale, of q[j+4] the min.
+        q[0] = 37;
+        q[4] = 21;
+        assert_eq!(scale_min_k4(0, &q), (37, 21));
+        // Split range: j=4 takes its low nibble from q[8] and its top two bits from
+        // q[0]>>6; the min takes q[8]>>4 and q[4]>>6.
+        let mut q2 = [0u8; 12];
+        q2[8] = 0x9;      // low nibble 9 -> scale low bits
+        q2[0] = 0b11 << 6; // top two bits -> 3
+        let (sc, _) = scale_min_k4(4, &q2);
+        assert_eq!(sc, 9 | (3 << 4), "split scale must combine both bytes");
+    }
+
+    #[test]
+    fn q4_k_carries_an_explicit_offset_not_a_bias() {
+        let mut src = vec![0u8; q4_k::BYTES];
+        src[0..2].copy_from_slice(&f16_bits(1.0).to_le_bytes());   // d
+        src[2..4].copy_from_slice(&f16_bits(1.0).to_le_bytes());   // dmin
+        src[4..16].fill(0);
+        // scale 0 for sub-block 0, min 5 -> every zero code becomes -5, not 0 and not
+        // -8 (which a symmetric reading would give).
+        src[4] = 2;      // sc[0] = 2
+        src[8] = 5;      // m[0]  = 5
+        let mut out = vec![0.0f32; QK_K];
+        q4_k::dequant(&src, &mut out);
+        assert_eq!(out[0], -5.0, "q4_k is asymmetric: value = d*sc*q - dmin*m");
+        // and a nonzero quant scales by sc
+        let mut src2 = src.clone();
+        src2[16] = 0x03; // element 0 low nibble = 3
+        let mut out2 = vec![0.0f32; QK_K];
+        q4_k::dequant(&src2, &mut out2);
+        assert_eq!(out2[0], 2.0 * 3.0 - 5.0);
+    }
+
+    /// The qh bit pair advances by two per 64-element pass. Using the same bit each pass
+    /// would strip the high bit from three quarters of the weights -- halving them,
+    /// which still looks like a plausible tensor.
+    #[test]
+    fn q5_k_high_bit_plane_advances_per_pass() {
+        let mut src = vec![0u8; q5_k::BYTES];
+        src[0..2].copy_from_slice(&f16_bits(1.0).to_le_bytes());
+        src[2..4].copy_from_slice(&f16_bits(0.0).to_le_bytes()); // no offset
+        src[4..16].fill(0);
+        for j in 0..4 {
+            src[4 + j] = 1; // every scale = 1
+        }
+        // Element 0 of pass 0 takes qh bit 0; element 0 of pass 1 (index 64) takes bit 2.
+        src[16] = 0b0000_0001; // qh[0] bit 0 set
+        let mut out = vec![0.0f32; QK_K];
+        q5_k::dequant(&src, &mut out);
+        assert_eq!(out[0], 16.0, "pass 0 element 0 must pick up qh bit 0");
+        assert_eq!(out[64], 0.0, "pass 1 must NOT read bit 0");
+
+        let mut src2 = src.clone();
+        src2[16] = 0b0000_0100; // bit 2
+        let mut out2 = vec![0.0f32; QK_K];
+        q5_k::dequant(&src2, &mut out2);
+        assert_eq!(out2[0], 0.0, "pass 0 must not read bit 2");
+        assert_eq!(out2[64], 16.0, "pass 1 element 0 reads qh bit 2");
+    }
+
+    /// Every K-format must consume exactly its declared bytes for a whole number of
+    /// blocks. A mismatch here is the same failure the byte-accounting check catches on
+    /// real files, caught earlier and cheaper.
+    #[test]
+    fn k_formats_consume_exactly_their_declared_geometry() {
+        for (code, elems, bytes) in [(12usize, q4_k::ELEMS, q4_k::BYTES),
+                                     (13, q5_k::ELEMS, q5_k::BYTES),
+                                     (14, q6_k::ELEMS, q6_k::BYTES)] {
+            assert_eq!(block_geometry(code as u32), Some((elems, bytes)));
+            let src = vec![0u8; bytes * 3];
+            let mut out = vec![0.0f32; elems * 3];
+            match code {
+                12 => q4_k::dequant(&src, &mut out),
+                13 => q5_k::dequant(&src, &mut out),
+                _ => q6_k::dequant(&src, &mut out),
+            }
+        }
+    }
+
     #[test]
     fn block_geometry_refuses_what_it_cannot_decode() {
         assert_eq!(block_geometry(8), Some((32, 34)));
         assert_eq!(block_geometry(14), Some((256, 210)));
         assert_eq!(block_geometry(0), Some((1, 4)));
-        // Q4_K is real and not yet implemented: it must say so rather than guess.
-        assert_eq!(block_geometry(12), None);
+        assert_eq!(block_geometry(12), Some((256, 144)));
+        assert_eq!(block_geometry(13), Some((256, 176)));
+        // IQ4_XS is real and not implemented: it must say so rather than guess.
+        assert_eq!(block_geometry(23), None);
         assert_eq!(block_geometry(9999), None);
     }
 }
