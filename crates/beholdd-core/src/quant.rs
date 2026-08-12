@@ -359,7 +359,7 @@ mod tests {
 
     #[test]
     fn bf16_is_the_top_half_of_an_f32() {
-        for v in [1.0f32, -1.0, 0.5, 3.14159, 1e-8, 1e8, 0.0, -0.0] {
+        for v in [1.0f32, -1.0, 0.5, core::f32::consts::PI, 1e-8, 1e8, 0.0, -0.0] {
             let truncated = f32::from_bits(v.to_bits() & 0xFFFF_0000);
             assert_eq!(bf16_to_f32((v.to_bits() >> 16) as u16), truncated, "{v}");
         }
@@ -376,7 +376,7 @@ mod tests {
             (0x3555, 0.33325195),
             (0x0400, 6.1035156e-5),  // smallest normal, 2^-14
             (0x0001, 5.9604645e-8),  // smallest subnormal, 2^-24
-            (0x03FF, 6.0975552e-5),  // largest subnormal
+            (0x03FF, 6.097555e-5),   // largest subnormal, 1023 * 2^-24
             (0x7BFF, 65504.0),       // largest finite
         ];
         for (bits, want) in cases {
