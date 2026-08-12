@@ -9,6 +9,8 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+pub mod gguf;
 pub mod safetensors;
 
+pub use gguf::{Gguf, GgufTensor, GgmlType};
 pub use safetensors::{SafeTensors, TensorInfo};
