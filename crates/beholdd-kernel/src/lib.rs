@@ -16,5 +16,6 @@
 
 pub mod bf16;
 pub mod fp8;
+pub mod kquant;
 pub mod mxfp4;
 pub mod vecops;

@@ -51,6 +51,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "beholdd-core",
+ "beholdd-kernel",
  "serde_json",
  "thiserror",
 ]
