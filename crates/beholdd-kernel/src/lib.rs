@@ -14,4 +14,7 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+pub mod bf16;
+pub mod fp8;
 pub mod mxfp4;
+pub mod vecops;

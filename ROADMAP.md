@@ -32,9 +32,18 @@ relative, against a stated tolerance of 1e-5 justified by E2M1 carrying two mant
 checkpoint, cross-checked three ways. Reproduces the two-pread expert geometry.
 **Gate M0.4** — PASSED. 13.57× over the scalar definition, single-threaded.
 
-> Status: kernel has MXFP4 only. Still to come in M0: FP8-E4M3 matvec, bf16 matvec,
-> norms, rope, softmax — each with the same definition-plus-vector-path-plus-agreement
-> structure, and each cheap now that the shape is established.
+> Status: M0 kernel surface complete — MXFP4, FP8-E4M3 and bf16 matvecs, plus rmsnorm,
+> softmax, SwiGLU and rope. Each has a scalar definition, a vectorised path, and a test
+> that they agree within a tolerance justified by input precision.
+>
+> **Open, and it affects M1.** The roadmap names Qwen3-MoE as the first architecture
+> because it is the plainest thing we run. But our Qwen checkpoints are GGUF K-quants
+> (Q6_K, Q4_K), and `beholdd-format` reads safetensors — the only *safetensors* Qwen at
+> this scale is the 480B in bf16 at 960 GB, which does not fit. So M1 is really a choice
+> between adding a GGUF reader and K-quant kernels, or starting with DeepSeek-V4-Flash,
+> whose safetensors are already local, whose formats these kernels already handle, and
+> for which an f64 oracle already exists. The second is less work and a harder
+> architecture; the first is more work and a plainer one. Not yet decided.
 
 ---
 
