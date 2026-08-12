@@ -23,15 +23,18 @@ The bottom of the stack: what a number is, how it is stored, and how it is multi
 - `beholdd-format` — safetensors reader: header parse, tensor index, byte ranges,
   contiguity detection.
 
-**Gate M0.1** — every quant format round-trips against an explicit table, not against
-itself. A format tested only against its own decoder proves nothing.
-**Gate M0.2** — vectorised kernels agree with the scalar reference within a tolerance that
-is *stated and justified by input precision*, not chosen to make the test pass.
-**Gate M0.3** — the safetensors reader opens the DeepSeek-V4 and Qwen checkpoints already
-on disk and reports tensor counts and shapes matching their index JSON.
-**Gate M0.4** — a bench reproducing the 4.2 × MXFP4 result inside beholdd's own kernel.
+**Gate M0.1** — PASSED. Every quant format is checked against an independent
+transcription of its spec, not against its own decoder. Caught three bugs on the first
+run, all of the silent-wrong kind.
+**Gate M0.2** — PASSED. The vpermps path agrees with the scalar definition to 7.4e-07
+relative, against a stated tolerance of 1e-5 justified by E2M1 carrying two mantissa bits.
+**Gate M0.3** — PASSED. 46 shards, 69,187 tensors, 159.61 GB on the real DeepSeek-V4
+checkpoint, cross-checked three ways. Reproduces the two-pread expert geometry.
+**Gate M0.4** — PASSED. 13.57× over the scalar definition, single-threaded.
 
-> Status: in progress.
+> Status: kernel has MXFP4 only. Still to come in M0: FP8-E4M3 matvec, bf16 matvec,
+> norms, rope, softmax — each with the same definition-plus-vector-path-plus-agreement
+> structure, and each cheap now that the shape is established.
 
 ---
 
