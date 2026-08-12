@@ -1,0 +1,12 @@
+[package]
+name = "beholdd-memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+beholdd-core = { path = "../beholdd-core" }
+beholdd-format = { path = "../beholdd-format" }

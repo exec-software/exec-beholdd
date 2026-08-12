@@ -1,0 +1,14 @@
+[package]
+name = "beholdd-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+beholdd-core = { path = "../beholdd-core" }
+beholdd-model = { path = "../beholdd-model" }
+beholdd-memory = { path = "../beholdd-memory" }
+beholdd-backend = { path = "../beholdd-backend" }
