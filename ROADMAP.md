@@ -1,0 +1,134 @@
+# Roadmap
+
+Each milestone ends in a **gate**: something that either passes or does not, checkable by
+running it. No milestone is "done" because the code exists — that is the failure mode this
+project was created to avoid.
+
+Milestones are ordered so that **every one of them is verifiable with what we already have
+on this box.** Nothing waits on hardware, a download, or a decision not yet made.
+
+---
+
+## M0 — Foundations, verifiable with no model and no GPU
+
+The bottom of the stack: what a number is, how it is stored, and how it is multiplied.
+
+- `beholdd-core` — dtype and quant-format vocabulary: E2M1/MXFP4, E4M3, E8M0, bf16, f16,
+  f32. Decode semantics for each, including the parts that are easy to get subtly wrong
+  (E8M0 255 is NaN and means zero; E2M1 has no inf and no NaN; bf16 widening is a pure
+  shift with no rebias).
+- `beholdd-kernel` — a scalar reference for every operator, then vectorised paths that are
+  diffed against it. Decode in the register file from day one: `vpermps` is a 16-entry
+  float table and E2M1 has exactly 16 values.
+- `beholdd-format` — safetensors reader: header parse, tensor index, byte ranges,
+  contiguity detection.
+
+**Gate M0.1** — every quant format round-trips against an explicit table, not against
+itself. A format tested only against its own decoder proves nothing.
+**Gate M0.2** — vectorised kernels agree with the scalar reference within a tolerance that
+is *stated and justified by input precision*, not chosen to make the test pass.
+**Gate M0.3** — the safetensors reader opens the DeepSeek-V4 and Qwen checkpoints already
+on disk and reports tensor counts and shapes matching their index JSON.
+**Gate M0.4** — a bench reproducing the 4.2 × MXFP4 result inside beholdd's own kernel.
+
+> Status: in progress.
+
+---
+
+## M1 — One forward pass, on real weights, provably correct
+
+- `beholdd-backend` — the `Device` trait and the `cpu` implementation.
+- `beholdd-model` — the `Model` trait, the declarative spec loader, and **Qwen3-MoE** as
+  the first concrete architecture. Chosen deliberately: it is the plainest thing we run —
+  GQA, RMSNorm, RoPE, SwiGLU, top-k router — so any difficulty is our seam being wrong
+  rather than the architecture being hard.
+- `beholdd-memory` — resident loading only. No streaming yet.
+
+**Gate M1.1** — a single block's output matches an f64 NumPy transcription of the
+reference on real checkpoint bytes, to ~1e-6 relative. This is the ladder that made the
+DeepSeek-V4 engine trustworthy and it is not optional.
+**Gate M1.2** — greedy decode of a fixed prompt produces coherent text.
+**Gate M1.3** — the same prompt gives byte-identical logits across two runs. A
+non-deterministic engine cannot be bisected.
+
+---
+
+## M2 — Streaming: models larger than memory
+
+- `beholdd-memory` — the expert cache, pinned-prefix for cyclic scans, LRU for demand,
+  prefetch, O_DIRECT fetch, and the `FitPolicy` contract from ADR-0001.
+- Layer-major prefill: a layer's working set is fetched once, however many tokens want it.
+
+**Gate M2.1** — a model several times larger than RAM generates coherent text.
+**Gate M2.2** — streamed output is **byte-identical** to resident output on a model that
+fits both ways. `Exact` means exact; if it is not identical it is `Degrade` and must say
+so.
+**Gate M2.3** — the engine reports device, achieved GB/s, cache hit rate and measured
+resident bytes, and refuses to start on a rotational or network-backed checkpoint without
+an explicit override.
+
+---
+
+## M3 — Serving
+
+- `beholdd-runtime` — `.beholdd` layout, YAML config, model registry, request scheduling,
+  and the threading policy that consumes the kernel's granularity reports.
+- `beholdd-server` — OpenAI-compatible HTTP, SSE with keepalive, tool-call translation.
+- `beholdd-embed` — the in-process API, built at the same time as the server and from the
+  same runtime, so it cannot drift into a second engine.
+
+**Gate M3.1** — Bag of Holding talks to beholdd and gets a streamed answer.
+**Gate M3.2** — a tool call round-trips: schema in, native format out, OpenAI `tool_calls`
+back. The previous engine got this wrong in a way that produced fluent prose instead of a
+tool call, with no error anywhere.
+**Gate M3.3** — `loaded` is answered by probing. Kill a worker and the registry says so
+within a second.
+**Gate M3.4** — `beholdd-embed` runs the same prompt in-process with no port open, and
+gets the same tokens as the server.
+
+---
+
+## M4 — Vulkan
+
+The first accelerated backend, and the second implementation of `Device` — which is what
+proves the trait is a seam rather than a guess.
+
+**Gate M4.1** — Vulkan produces the same tokens as the CPU backend on the same prompt,
+within the stated tolerance.
+**Gate M4.2** — it is faster than the CPU path on this box, measured, with the device
+named.
+**Gate M4.3** — no model or runtime code changed to add it. If any did, the seam moves.
+
+---
+
+## M5 — HAG
+
+Our own AMDGPU DRM path, developed alongside: explicit residency, our own allocator, no
+driver heuristics deciding what lives on the device. Sequenced after Vulkan so it arrives
+into a proven seam.
+
+**Gate M5.1** — same tokens as CPU and Vulkan.
+**Gate M5.2** — a residency decision the Vulkan path cannot express, demonstrated and
+measured.
+
+---
+
+## M6 — The instrument
+
+Where the engine becomes research equipment: a novel architecture defined at level 1 or 2
+running at full speed, with the same profiler and the same fit policy as anything shipped
+in-tree.
+
+**Gate M6.1** — a non-transformer defined in `.beholdd/archs/` runs, and is
+indistinguishable in tooling from a built-in.
+**Gate M6.2** — a Liz experiment runs on beholdd rather than on a fork.
+
+---
+
+## Deliberately not scheduled
+
+**Training.** Inference only.
+**Out-of-tree dynamic architecture loading.** A plausible level 4; large surface
+(versioning, ABI, unsafe boundaries); levels 1–3 cover what we need.
+**Distributed inference.** The RPC work exists elsewhere and is a different problem.
+Single node until single node is excellent.
