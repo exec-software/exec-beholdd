@@ -5,8 +5,10 @@
 //!
 //! Does NOT own: what the tensors MEAN. A reader that knows the word `attention` has
 //! reached into `beholdd-model`.
-//!
-//! Status: contract only. Nothing is implemented yet.
 
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
+
+pub mod safetensors;
+
+pub use safetensors::{SafeTensors, TensorInfo};
