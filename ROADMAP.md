@@ -115,14 +115,36 @@ so.
 resident bytes, and refuses to start on a rotational or network-backed checkpoint without
 an explicit override.
 
-> Status: M2's exact-byte source seam is active. Cyclic weight reads fill a strictly
-> bounded pinned prefix; embedding rows and routed experts use a separately bounded LRU;
-> oversized reads bypass without evicting useful entries. Shared immutable handles make
-> cache hits zero-copy, and the decode path reports request, hit, read-byte, retained-byte
-> and eviction counters. A synthetic multi-step decode is bit-identical through direct
-> and cached sources. No M2 gate is claimed yet: the real larger-than-memory run,
-> resident-vs-streamed checkpoint comparison, prefetch/O_DIRECT, storage safety probe and
-> measured RSS/throughput evidence remain open.
+> Status: M2's exact-byte source seam and preflight boundary are active. Cyclic weight
+> reads fill a strictly bounded pinned prefix; embedding rows and routed experts use a
+> separately bounded LRU; oversized reads bypass without evicting useful entries. Shared
+> immutable handles make cache hits zero-copy, and a synthetic multi-step decode is
+> bit-identical through direct and cached sources.
+>
+> `Exact` is the default fit policy. Checked resident/streaming forecasts include the
+> requested workload's decode buffers, the CPU backend's dequantized-matrix scratch, an
+> explicit runtime reserve and bounded cache capacity. The executable plan is typed, so
+> a refusal or an unresolved degradation cannot fall through to a run. Linux availability
+> is capped by every finite cgroup-v2 ancestor; cgroup-v1/hybrid memory control is refused
+> rather than guessed. Decode reports device, achieved weight-read GB/s, cache hit rate and
+> measured peak/current RSS. A rotational, known network-filesystem-backed or unknown
+> supplied path is refused before GGUF parsing unless the caller passes the explicit
+> unsafe-storage override; every shard discovered afterward is rechecked before tensor
+> payload reads, including mixed-storage layouts.
+>
+> The real 166,814,157,632-byte Qwen3-235B-A22B Q5_K_M checkpoint now passes the complete
+> metadata-only bind: 94 layers and exactly 1,131 supported F32/Q5_K/Q6_K tensors, with no
+> shared-expert, bias or dense-FFN branch. Bind took 0.08 s and 28,012 KiB peak RSS without
+> payload reads. A one-token prompt plus one generated token forecasts 7,297,671,376 bytes
+> with the default 4 GiB runtime reserve and zero cache; its exact minimum before that
+> reserve is 3,002,704,080 bytes. The checkpoint host has only ~2.6 GiB available, while
+> this 94 GiB host sees it through CIFS. On 2026-08-13, bounded CIFS and SSH probes could
+> not transfer even 64 MiB in 60 seconds, so no unsafe payload run was started.
+>
+> No M2 gate is claimed yet: M2.1 still needs the coherent real decode after the checkpoint
+> is staged on usable local solid-state storage; M2.2 still needs the real resident-versus-
+> streamed comparison; prefetch and O_DIRECT also remain open. M2.3's reporting and default
+> storage refusal are implemented, but the gate awaits measurements from that real run.
 
 ---
 

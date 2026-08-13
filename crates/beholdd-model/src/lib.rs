@@ -20,5 +20,5 @@
 pub mod qwen3moe;
 pub mod tokenizer;
 
-pub use qwen3moe::{BlockOutput, Config, DecodeOutput, ForwardOutput, Qwen3Moe};
+pub use qwen3moe::{BlockOutput, Config, DecodeOutput, ForwardOutput, Qwen3Moe, WeightMemory};
 pub use tokenizer::Qwen2Tokenizer;

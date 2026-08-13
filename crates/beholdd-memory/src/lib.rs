@@ -21,9 +21,28 @@ use std::fmt;
 use std::ops::Range;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use beholdd_format::{CheckpointId, Gguf, GgufTensor};
+
+mod fit;
+mod process;
+mod storage;
+
+pub use fit::{
+    ExactStreamingPlan, FitDecision, FitDegradation, FitEstimate, FitEstimateError, FitRefusal,
+    FullyResidentPlan, RefusalReason, StreamingFitDecision,
+};
+pub use process::{
+    available_memory, process_memory, AvailableMemory, AvailableMemoryError, ProcessMemory,
+    ProcessMemoryError,
+};
+pub use storage::{
+    check_checkpoint_storage, classify_checkpoint_storage, require_safe_checkpoint_storage,
+    ShardStorage, StorageAssessment, StorageClass, StorageOverride, StorageRefusal,
+    StorageSafetyError,
+};
 
 /// What beholdd may give up when the requested model does not fit.
 ///
@@ -207,6 +226,7 @@ pub struct CacheStats {
     hits: u64,
     misses: u64,
     read_bytes: u64,
+    read_nanos: u64,
     evictions: u64,
     pinned_bytes: u64,
     demand_bytes: u64,
@@ -233,6 +253,21 @@ impl CacheStats {
     /// Bytes successfully fetched from the checkpoint, including uncached reads.
     pub fn read_bytes(self) -> u64 {
         self.read_bytes
+    }
+
+    /// Wall time spent allocating and filling buffers on cache misses.
+    pub fn read_duration(self) -> Duration {
+        Duration::from_nanos(self.read_nanos)
+    }
+
+    /// Bytes fetched per second during measured miss reads, or zero before any timed
+    /// read completes.
+    pub fn read_bytes_per_second(self) -> f64 {
+        if self.read_nanos == 0 {
+            0.0
+        } else {
+            self.read_bytes as f64 * 1_000_000_000.0 / self.read_nanos as f64
+        }
     }
 
     /// Demand entries removed by LRU replacement.
@@ -298,6 +333,7 @@ struct CacheState {
     hits: u64,
     misses: u64,
     read_bytes: u64,
+    read_nanos: u64,
     evictions: u64,
     pinned_bytes: u64,
     demand_bytes: u64,
@@ -310,6 +346,7 @@ impl CacheState {
             hits: self.hits,
             misses: self.misses,
             read_bytes: self.read_bytes,
+            read_nanos: self.read_nanos,
             evictions: self.evictions,
             pinned_bytes: self.pinned_bytes,
             demand_bytes: self.demand_bytes,
@@ -380,7 +417,11 @@ impl<'a> StreamingSource<'a> {
         range: Range<u64>,
         state: &mut CacheState,
     ) -> Result<ResidentWeight> {
-        let weight = ResidentWeight::load_slice(self.checkpoint, tensor, range)?;
+        let started = Instant::now();
+        let result = ResidentWeight::load_slice(self.checkpoint, tensor, range);
+        let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        state.read_nanos = state.read_nanos.saturating_add(elapsed);
+        let weight = result?;
         state.read_bytes = state.read_bytes.saturating_add(weight.len() as u64);
         Ok(weight)
     }

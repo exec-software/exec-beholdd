@@ -3,7 +3,7 @@
 //! The Qwen2 tokenizer is loaded from the same GGUF as the model. This example accepts a
 //! plain completion prompt; it does not interpret the checkpoint's Jinja chat template.
 //!
-//! usage: cargo run -p beholdd-model --release --example decode -- <model.gguf> <new_tokens> <prompt text> [--logits-out <path>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>]
+//! usage: cargo run -p beholdd-model --release --example decode -- <model.gguf> <new_tokens> <prompt text> [--logits-out <path>] [--fit-policy <exact|degrade|refuse>] [--memory-budget-bytes <bytes>] [--runtime-headroom-bytes <bytes>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>] [--allow-unsafe-storage] [--plan-only]
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -13,7 +13,11 @@ use std::time::Instant;
 use anyhow::{anyhow, bail, Context, Result};
 use beholdd_backend::{cpu::Cpu, Device};
 use beholdd_format::Gguf;
-use beholdd_memory::{CacheConfig, StreamingSource};
+use beholdd_memory::{
+    available_memory, check_checkpoint_storage, process_memory, AvailableMemory, CacheConfig,
+    ExactStreamingPlan, FitEstimate, FitPolicy, StorageClass, StorageOverride,
+    StreamingFitDecision, StreamingSource,
+};
 use beholdd_model::{DecodeOutput, Qwen2Tokenizer, Qwen3Moe};
 
 const LOGITS_MAGIC: &[u8; 8] = b"BHDLOGIT";
@@ -21,7 +25,8 @@ const LOGITS_FOOTER_MAGIC: &[u8; 8] = b"BHDLEND!";
 const LOGITS_VERSION: u16 = 1;
 const LOGITS_HEADER_LEN: u16 = 64;
 const LOGITS_SCALAR_F32: u32 = 1;
-const USAGE: &str = "usage: decode <model.gguf> <new_tokens> <prompt text> [--logits-out <path>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>]";
+const DEFAULT_RUNTIME_HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const USAGE: &str = "usage: decode <model.gguf> <new_tokens> <prompt text> [--logits-out <path>] [--fit-policy <exact|degrade|refuse>] [--memory-budget-bytes <bytes>] [--runtime-headroom-bytes <bytes>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>] [--allow-unsafe-storage] [--plan-only]";
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -35,6 +40,11 @@ fn main() -> Result<()> {
     let mut logits_path = None;
     let mut pinned_cache_bytes = None;
     let mut demand_cache_bytes = None;
+    let mut fit_policy = None;
+    let mut memory_budget_bytes = None;
+    let mut runtime_headroom_bytes = None;
+    let mut allow_unsafe_storage = false;
+    let mut plan_only = false;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--logits-out" => set_once(
@@ -58,6 +68,33 @@ fn main() -> Result<()> {
                 )?,
                 "--demand-cache-bytes",
             )?,
+            "--fit-policy" => set_once(
+                &mut fit_policy,
+                option_value(&mut args, "--fit-policy")?
+                    .parse::<FitPolicy>()
+                    .context("parsing --fit-policy")?,
+                "--fit-policy",
+            )?,
+            "--memory-budget-bytes" => set_once(
+                &mut memory_budget_bytes,
+                parse_byte_count(
+                    &option_value(&mut args, "--memory-budget-bytes")?,
+                    "--memory-budget-bytes",
+                )?,
+                "--memory-budget-bytes",
+            )?,
+            "--runtime-headroom-bytes" => set_once(
+                &mut runtime_headroom_bytes,
+                parse_byte_count(
+                    &option_value(&mut args, "--runtime-headroom-bytes")?,
+                    "--runtime-headroom-bytes",
+                )?,
+                "--runtime-headroom-bytes",
+            )?,
+            "--allow-unsafe-storage" => {
+                set_flag_once(&mut allow_unsafe_storage, "--allow-unsafe-storage")?
+            }
+            "--plan-only" => set_flag_once(&mut plan_only, "--plan-only")?,
             _ => {
                 bail!("unexpected argument {flag:?}; prompt text must be one quoted argument; {USAGE}")
             }
@@ -66,24 +103,113 @@ fn main() -> Result<()> {
     if let Some(path) = &logits_path {
         refuse_existing_output(Path::new(path))?;
     }
-    let cache_config = CacheConfig::new(
+    let requested_cache = CacheConfig::new(
         pinned_cache_bytes.unwrap_or(0),
         demand_cache_bytes.unwrap_or(0),
     )?;
 
+    let storage_override = if allow_unsafe_storage {
+        StorageOverride::AllowUnsafe
+    } else {
+        StorageOverride::RefuseUnsafe
+    };
+    check_checkpoint_storage([Path::new(&model_path)], storage_override).with_context(|| {
+        "preflighting the checkpoint path; pass --allow-unsafe-storage to explicitly permit network, rotational, mixed, or unknown storage"
+    })?;
     let checkpoint = Gguf::open(&model_path)?;
+    let storage = check_checkpoint_storage(checkpoint.shards(), storage_override).with_context(|| {
+        "checking every checkpoint shard; pass --allow-unsafe-storage to explicitly permit network, rotational, mixed, or unknown storage"
+    })?;
     let tokenizer = Qwen2Tokenizer::from_gguf(&checkpoint)?;
     let prompt = tokenizer.encode(&prompt_text, false)?;
     if prompt.is_empty() {
         anyhow::bail!("prompt tokenized to an empty sequence");
     }
     let model = Qwen3Moe::load(&checkpoint)?;
+    let weight_memory = model.weight_memory()?;
+    let decode_buffer_bytes = model.greedy_decode_buffer_bytes(prompt.len(), max_new_tokens)?;
+    let cpu_scratch_bytes = weight_memory
+        .largest_matvec_elements()
+        .checked_mul(std::mem::size_of::<f32>() as u64)
+        .context("CPU dequantized-weight scratch bytes overflow")?;
+    let streaming_weight_bytes = weight_memory.largest_request_bytes();
+    let runtime_headroom_bytes = runtime_headroom_bytes.unwrap_or(DEFAULT_RUNTIME_HEADROOM_BYTES);
+    let always_resident_bytes = runtime_headroom_bytes
+        .checked_add(decode_buffer_bytes)
+        .and_then(|bytes| bytes.checked_add(cpu_scratch_bytes))
+        .context("runtime memory forecast overflows")?;
+    let estimate = FitEstimate::from_parts(
+        always_resident_bytes,
+        weight_memory.checkpoint_bytes(),
+        streaming_weight_bytes,
+    )?;
+    let availability = available_memory()?;
+    let available_bytes = availability.effective_available_bytes();
+    let memory_budget_bytes = memory_budget_bytes.unwrap_or(available_bytes / 2);
+    if memory_budget_bytes > available_bytes {
+        bail!(
+            "memory budget is {memory_budget_bytes} bytes, but Linux currently reports only {available_bytes} bytes available; lower --memory-budget-bytes"
+        );
+    }
+    let fit_policy = fit_policy.unwrap_or_default();
+    let streaming_plan = match estimate.decide_for_streaming(
+        fit_policy,
+        memory_budget_bytes,
+        requested_cache.total_bytes(),
+    ) {
+        StreamingFitDecision::ExactStreaming(plan) => plan,
+        StreamingFitDecision::ResidentExecutorRequired(plan) => bail!(
+            "fit policy refuse requires full residency; its {}-byte forecast fits the {}-byte budget, but this decode example only implements exact streaming; use a resident executor or choose --fit-policy exact",
+            plan.forecast_bytes(),
+            plan.budget_bytes()
+        ),
+        StreamingFitDecision::Refused(refusal) => bail!(
+            "fit policy {} refused execution: {} bytes required, budget is {} bytes (short by {} bytes){}",
+            refusal.policy(),
+            refusal.required_bytes(),
+            refusal.budget_bytes(),
+            refusal.shortfall_bytes(),
+            if refusal.exact_streaming_would_fit() {
+                "; choose --fit-policy exact to stream unchanged"
+            } else {
+                ""
+            }
+        ),
+        StreamingFitDecision::DegradationRequired(required) => bail!(
+            "fit policy degrade cannot execute implicitly: exact streaming needs {} bytes, budget is {} bytes (short by {} bytes); supply a named degradation before retrying",
+            required.exact_required_bytes(),
+            required.budget_bytes(),
+            required.exact_shortfall_bytes()
+        ),
+    };
+    let cache_config = cap_cache(requested_cache, streaming_plan.cache_bytes())?;
+    print_preflight(
+        &model_path,
+        storage.class(),
+        fit_policy,
+        streaming_plan,
+        availability,
+        runtime_headroom_bytes,
+        decode_buffer_bytes,
+        streaming_weight_bytes,
+        cpu_scratch_bytes,
+        weight_memory.checkpoint_bytes(),
+        requested_cache,
+        cache_config,
+    );
+    std::io::stdout().flush()?;
+    if plan_only {
+        println!("  plan only: no tensor payloads read");
+        return Ok(());
+    }
+
     let weights = StreamingSource::new(&checkpoint, cache_config);
     let device = Cpu::new();
     let started = Instant::now();
     let output = model.greedy_decode(&device, &weights, &prompt, max_new_tokens)?;
     let elapsed = started.elapsed();
     let cache_stats = weights.stats()?;
+    let process_memory = process_memory()?;
     if let Some(path) = &logits_path {
         write_logits_artifact(Path::new(path), &output)?;
     }
@@ -106,9 +232,11 @@ fn main() -> Result<()> {
     println!("  device:     {}", device.name());
     println!("  elapsed:    {:.2}s", elapsed.as_secs_f64());
     println!(
-        "  weight I/O: {} bytes in {} misses; {} / {} requests hit ({:.2}%)",
+        "  weight I/O: {} bytes in {} misses over {:.3}s ({:.3} GB/s); {} / {} requests hit ({:.2}%)",
         cache_stats.read_bytes(),
         cache_stats.misses(),
+        cache_stats.read_duration().as_secs_f64(),
+        cache_stats.read_bytes_per_second() / 1e9,
         cache_stats.hits(),
         cache_stats.requests(),
         cache_stats.hit_rate() * 100.0
@@ -121,6 +249,11 @@ fn main() -> Result<()> {
         cache_stats.demand_bytes(),
         cache_stats.evictions()
     );
+    println!(
+        "  resident:   {} bytes now, {} bytes measured peak",
+        process_memory.resident_bytes(),
+        process_memory.peak_resident_bytes()
+    );
     if let Some(path) = logits_path {
         println!("  wrote exact logits: {path}");
     }
@@ -130,6 +263,14 @@ fn main() -> Result<()> {
 fn option_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
     args.next()
         .with_context(|| format!("{flag} requires a value; {USAGE}"))
+}
+
+fn set_flag_once(flag: &mut bool, name: &str) -> Result<()> {
+    if *flag {
+        bail!("{name} was provided more than once");
+    }
+    *flag = true;
+    Ok(())
 }
 
 fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<()> {
@@ -144,6 +285,63 @@ fn parse_byte_count(value: &str, flag: &str) -> Result<u64> {
     value
         .parse()
         .with_context(|| format!("{flag} must be a non-negative integer byte count, got {value:?}"))
+}
+
+fn cap_cache(requested: CacheConfig, authorized_bytes: u64) -> Result<CacheConfig> {
+    let pinned = requested.pinned_bytes().min(authorized_bytes);
+    let demand = requested
+        .demand_bytes()
+        .min(authorized_bytes.saturating_sub(pinned));
+    CacheConfig::new(pinned, demand)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn print_preflight(
+    model_path: &str,
+    storage: StorageClass,
+    policy: FitPolicy,
+    streaming_plan: ExactStreamingPlan,
+    availability: AvailableMemory,
+    runtime_headroom_bytes: u64,
+    decode_buffer_bytes: u64,
+    streaming_weight_bytes: u64,
+    cpu_scratch_bytes: u64,
+    checkpoint_bytes: u64,
+    requested_cache: CacheConfig,
+    authorized_cache: CacheConfig,
+) {
+    println!("{model_path}");
+    println!("  preflight device: cpu");
+    println!("  storage:         {storage}");
+    println!("  fit policy:      {policy}");
+    println!(
+        "  host available:  {} bytes",
+        availability.host_available_bytes()
+    );
+    if let Some(bytes) = availability.cgroup_available_bytes() {
+        println!("  cgroup headroom: {bytes} bytes");
+    }
+    println!(
+        "  usable memory:   {} bytes",
+        availability.effective_available_bytes()
+    );
+    println!("  checkpoint:      {checkpoint_bytes} encoded bytes");
+    println!("  runtime reserve: {runtime_headroom_bytes} headroom + {decode_buffer_bytes} decode buffers");
+    println!(
+        "  max weight live: {streaming_weight_bytes} encoded bytes + {cpu_scratch_bytes} CPU scratch bytes"
+    );
+    println!(
+        "  fit decision:    exact streaming at {} / {} forecast bytes",
+        streaming_plan.forecast_bytes(),
+        streaming_plan.budget_bytes()
+    );
+    println!(
+        "  cache plan:      {} requested, {} authorized ({} pinned, {} demand)",
+        requested_cache.total_bytes(),
+        authorized_cache.total_bytes(),
+        authorized_cache.pinned_bytes(),
+        authorized_cache.demand_bytes()
+    );
 }
 
 fn refuse_existing_output(path: &Path) -> Result<()> {
@@ -479,5 +677,21 @@ mod tests {
         assert_eq!(value, Some(1));
         assert!(set_once(&mut value, 2, "--cache").is_err());
         assert_eq!(value, Some(1));
+
+        let requested = CacheConfig::new(7, 11).unwrap();
+        assert_eq!(cap_cache(requested, 100).unwrap(), requested);
+        assert_eq!(
+            cap_cache(requested, 10).unwrap(),
+            CacheConfig::new(7, 3).unwrap()
+        );
+        assert_eq!(
+            cap_cache(requested, 4).unwrap(),
+            CacheConfig::new(4, 0).unwrap()
+        );
+
+        let mut flag = false;
+        set_flag_once(&mut flag, "--flag").unwrap();
+        assert!(flag);
+        assert!(set_flag_once(&mut flag, "--flag").is_err());
     }
 }

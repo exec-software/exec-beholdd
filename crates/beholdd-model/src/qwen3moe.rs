@@ -38,6 +38,36 @@ mod forward;
 
 pub use forward::{BlockOutput, DecodeOutput, ForwardOutput};
 
+/// Weight-memory facts needed to plan exact streaming without loading tensor payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WeightMemory {
+    checkpoint_bytes: u64,
+    largest_request_bytes: u64,
+    largest_matvec_elements: u64,
+}
+
+impl WeightMemory {
+    /// Sum of every encoded tensor payload in the checkpoint manifest.
+    pub const fn checkpoint_bytes(self) -> u64 {
+        self.checkpoint_bytes
+    }
+
+    /// Largest encoded byte range requested from a [`beholdd_memory::WeightSource`] at
+    /// one time by the current execution path.
+    pub const fn largest_request_bytes(self) -> u64 {
+        self.largest_request_bytes
+    }
+
+    /// Matrix elements in the largest request by element count.
+    ///
+    /// The scalar CPU backend currently materialises one `f32` scratch value per
+    /// element during a matvec, so callers must include four times this value in its
+    /// streaming working set.
+    pub const fn largest_matvec_elements(self) -> u64 {
+        self.largest_matvec_elements
+    }
+}
+
 /// Shapes and hyperparameters, read from the checkpoint rather than assumed.
 #[derive(Debug)]
 pub struct Config {
@@ -73,8 +103,9 @@ pub struct Config {
 }
 
 impl Config {
-    /// Read from GGUF metadata. Every field is required: a defaulted hyperparameter is
-    /// a model that runs and is quietly not the model on disk.
+    /// Read from GGUF metadata. Semantic hyperparameters are required rather than
+    /// guessed. The one exception is `expert_shared_feed_forward_length`: GGUF writers
+    /// may omit it when the architecture has no shared expert, so absence means zero.
     pub fn from_gguf(g: &Gguf) -> Result<Config> {
         let arch = g.arch().context("checkpoint has no general.architecture")?;
         if arch != "qwen3moe" {
@@ -88,6 +119,16 @@ impl Config {
         };
         let need_usize = |k: &str| -> Result<usize> {
             let value = need(k)?;
+            usize::try_from(value)
+                .with_context(|| format!("{arch}.{k}={value} does not fit this host"))
+        };
+        let optional_usize = |k: &str| -> Result<usize> {
+            let Some(value) = g.kv(k) else {
+                return Ok(0);
+            };
+            let value = value
+                .as_u64()
+                .with_context(|| format!("{arch}.{k} must be an unsigned integer"))?;
             usize::try_from(value)
                 .with_context(|| format!("{arch}.{k}={value} does not fit this host"))
         };
@@ -114,7 +155,7 @@ impl Config {
             n_experts: need_usize("expert_count")?,
             n_experts_used: need_usize("expert_used_count")?,
             expert_ff: need_usize("expert_feed_forward_length")?,
-            shared_expert_ff: need_usize("expert_shared_feed_forward_length")?,
+            shared_expert_ff: optional_usize("expert_shared_feed_forward_length")?,
             vocab,
             eps: g
                 .kv("attention.layer_norm_rms_epsilon")
@@ -327,12 +368,199 @@ pub struct Qwen3Moe {
     out_norm: Bound,
     /// Output projection to logits.
     output: Bound,
+    /// Sum of unique encoded tensor payloads in the GGUF manifest.
+    checkpoint_bytes: u64,
 }
 
 impl Qwen3Moe {
     /// Validated, immutable model configuration.
     pub fn config(&self) -> &Config {
         &self.cfg
+    }
+
+    /// Encoded checkpoint size and maximum single-request geometry.
+    ///
+    /// This is metadata-only: it performs no payload read or allocation proportional to
+    /// model size. Expert aggregates are counted in `checkpoint_bytes`, while the
+    /// largest request considers one routed-expert slab because that is what execution
+    /// materialises at once.
+    pub fn weight_memory(&self) -> Result<WeightMemory> {
+        let mut largest_request_bytes = 0u64;
+        let mut largest_matvec_elements = 0u64;
+        let mut consider = |bytes: u64, rows: usize, cols: usize| -> Result<()> {
+            let elements = rows
+                .checked_mul(cols)
+                .context("weight request element count overflows")?;
+            let elements =
+                u64::try_from(elements).context("weight request elements do not fit u64")?;
+            largest_request_bytes = largest_request_bytes.max(bytes);
+            largest_matvec_elements = largest_matvec_elements.max(elements);
+            Ok(())
+        };
+
+        let embedding_row_bytes = self
+            .embed
+            .tensor
+            .nbytes()
+            .checked_div(
+                u64::try_from(self.embed.rows).context("embedding row count does not fit u64")?,
+            )
+            .context("embedding tensor has zero rows")?;
+        consider(embedding_row_bytes, 1, self.embed.cols)?;
+        consider(
+            self.out_norm.tensor.nbytes(),
+            self.out_norm.rows,
+            self.out_norm.cols,
+        )?;
+        consider(
+            self.output.tensor.nbytes(),
+            self.output.rows,
+            self.output.cols,
+        )?;
+        for layer in &self.layers {
+            for bound in [
+                &layer.attn_norm,
+                &layer.wq,
+                &layer.wk,
+                &layer.wv,
+                &layer.q_norm,
+                &layer.k_norm,
+                &layer.wo,
+                &layer.ffn_norm,
+                &layer.router,
+            ] {
+                consider(bound.tensor.nbytes(), bound.rows, bound.cols)?;
+            }
+            for bound in [&layer.gate_exps, &layer.up_exps, &layer.down_exps] {
+                let experts =
+                    u64::try_from(self.cfg.n_experts).context("expert count does not fit u64")?;
+                if bound.tensor.nbytes() % experts != 0 {
+                    bail!(
+                        "aggregate expert tensor has {} bytes, not divisible by {experts} experts",
+                        bound.tensor.nbytes()
+                    );
+                }
+                let bytes = bound
+                    .tensor
+                    .nbytes()
+                    .checked_div(experts)
+                    .context("expert tensor has zero experts")?;
+                consider(bytes, bound.rows, bound.cols)?;
+            }
+        }
+        Ok(WeightMemory {
+            checkpoint_bytes: self.checkpoint_bytes,
+            largest_request_bytes,
+            largest_matvec_elements,
+        })
+    }
+
+    /// Conservative logical bytes used by greedy-decode buffers for this model.
+    ///
+    /// The bound includes output token/logit storage, doubled KV payload for possible
+    /// vector growth, every layer scratch vector as if they all coexisted, one prior
+    /// forward result during step replacement, and attention-score scratch. It excludes
+    /// encoded weights and the backend's dequantized matrix scratch; those come from
+    /// [`Self::weight_memory`]. It also excludes allocator/container overhead, tokenizer
+    /// and GGUF indexes, thread stacks, and executable mappings, so a fit planner must
+    /// add explicit runtime headroom rather than treating this as RSS.
+    pub fn greedy_decode_buffer_bytes(
+        &self,
+        prompt_tokens: usize,
+        max_new_tokens: usize,
+    ) -> Result<u64> {
+        if prompt_tokens == 0 {
+            bail!("greedy decode memory requires at least one prompt token");
+        }
+        let final_tokens = prompt_tokens
+            .checked_add(max_new_tokens)
+            .context("decode token count overflows")?;
+        let evaluated_tokens = final_tokens.saturating_sub(usize::from(max_new_tokens > 0));
+        if evaluated_tokens > self.cfg.context {
+            bail!(
+                "decode memory needs {evaluated_tokens} evaluated positions, exceeding checkpoint context {}",
+                self.cfg.context
+            );
+        }
+        let chunk = prompt_tokens.max(1) as u128;
+        let dim = self.cfg.dim as u128;
+        let q_width = (self.cfg.n_heads as u128)
+            .checked_mul(self.cfg.head_dim as u128)
+            .context("query width overflows")?;
+        let kv_width = (self.cfg.n_kv_heads as u128)
+            .checked_mul(self.cfg.head_dim as u128)
+            .context("KV width overflows")?;
+        let product = |values: &[u128]| -> Result<u128> {
+            values.iter().try_fold(1u128, |total, &value| {
+                total
+                    .checked_mul(value)
+                    .context("decode buffer element count overflows")
+            })
+        };
+        let mut bytes = 0u128;
+        let mut add = |elements: u128, element_bytes: u128, copies: u128| -> Result<()> {
+            let addition = elements
+                .checked_mul(element_bytes)
+                .and_then(|value| value.checked_mul(copies))
+                .context("decode buffer byte count overflows")?;
+            bytes = bytes
+                .checked_add(addition)
+                .context("total decode buffer bytes overflow")?;
+            Ok(())
+        };
+
+        // Long-lived result and token vectors.
+        add(final_tokens as u128, 4, 1)?; // tokens
+        add(max_new_tokens as u128, 4, 1)?; // generated
+        add(
+            (max_new_tokens as u128)
+                .checked_mul(self.cfg.vocab as u128)
+                .context("decode logit count overflows")?,
+            4,
+            1,
+        )?;
+
+        // K and V for every evaluated position and layer. Count twice again because a
+        // growing Vec may briefly need its old and new allocations during reallocation.
+        let kv_cache_elements = (evaluated_tokens as u128)
+            .checked_mul(self.cfg.n_layers as u128)
+            .and_then(|value| value.checked_mul(kv_width))
+            .context("KV cache element count overflows")?;
+        add(kv_cache_elements, 4, 4)?; // K + V, doubled for growth
+
+        // One layer's deliberately over-counted f32 working vectors.
+        add(product(&[chunk, dim])?, 4, 4)?; // hidden, attention input, FFN input, MoE output
+        add(product(&[chunk, q_width])?, 4, 3)?; // q, q-normalised, attended
+        add(product(&[chunk, kv_width])?, 4, 4)?; // k, v, k-normalised, cache append
+        add(dim, 4, 2)?; // attention projection and final-normalised row
+        add(product(&[chunk, self.cfg.n_experts as u128])?, 4, 1)?; // router probabilities
+        add(product(&[chunk, self.cfg.n_experts_used as u128])?, 4, 2)?; // selected weights plus transient selection weights
+        add(self.cfg.expert_ff as u128, 4, 2)?; // gate and up
+        add(dim, 4, 3)?; // attention, FFN and output norm vectors
+        add(self.cfg.head_dim as u128, 4, 2)?; // query and key norm vectors
+        add(self.cfg.head_dim as u128, 4, 1)?; // cosine + sine combined
+        add(self.cfg.head_dim as u128 / 2, 8, 1)?; // f64 frequencies
+        add(self.cfg.vocab as u128, 4, 1)?; // current logits
+        add(evaluated_tokens as u128, 4, 1)?; // attention scores
+
+        // `output = forward_cached_chunk(...)` evaluates the new result before dropping
+        // the prior one, so retain one extra hidden/logit result conservatively.
+        add(product(&[chunk, dim])?, 4, 1)?;
+        add(self.cfg.vocab as u128, 4, 1)?;
+
+        // Selected expert IDs are `usize` rather than f32.
+        add(
+            product(&[chunk, self.cfg.n_experts_used as u128])?,
+            std::mem::size_of::<usize>() as u128,
+            2,
+        )?; // retained plus transient selection IDs
+        add(
+            self.cfg.n_experts as u128,
+            std::mem::size_of::<usize>() as u128,
+            1,
+        )?; // stable-top-k sort indices retain expert-count capacity
+
+        u64::try_from(bytes).context("decode buffer byte bound does not fit u64")
     }
 
     /// Bind every tensor, checking each against the shape the config implies.
@@ -343,6 +571,15 @@ impl Qwen3Moe {
     /// still generate text.
     pub fn load(gguf: &Gguf) -> Result<Qwen3Moe> {
         let cfg = Config::from_gguf(gguf)?;
+        let checkpoint_bytes = gguf.names().try_fold(0u64, |total, name| {
+            total
+                .checked_add(
+                    gguf.get(name)
+                        .expect("a name from the GGUF index resolves")
+                        .nbytes(),
+                )
+                .context("total encoded checkpoint bytes overflow")
+        })?;
         for name in gguf.names() {
             if !supports_tensor_name(name, cfg.n_layers) {
                 bail!("unsupported qwen3moe tensor: {name}");
@@ -487,6 +724,7 @@ impl Qwen3Moe {
             output,
             cfg,
             layers,
+            checkpoint_bytes,
         })
     }
 

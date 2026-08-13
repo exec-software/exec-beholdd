@@ -664,12 +664,6 @@ impl Qwen3Moe {
         let attn_norm = self.decode_bound(device, weights, &layer.attn_norm, "attention norm")?;
         let q_norm = self.decode_bound(device, weights, &layer.q_norm, "query norm")?;
         let k_norm = self.decode_bound(device, weights, &layer.k_norm, "key norm")?;
-        let ffn_norm = self.decode_bound(device, weights, &layer.ffn_norm, "FFN norm")?;
-        let wq = self.load_bound(weights, &layer.wq, "query projection")?;
-        let wk = self.load_bound(weights, &layer.wk, "key projection")?;
-        let wv = self.load_bound(weights, &layer.wv, "value projection")?;
-        let wo = self.load_bound(weights, &layer.wo, "attention output projection")?;
-        let router = self.load_bound(weights, &layer.router, "expert router")?;
 
         let mut normalised = zeroed_f32(hidden_len, "normalised attention input")?;
         for position in 0..n_positions {
@@ -685,30 +679,46 @@ impl Qwen3Moe {
         let mut q = zeroed_f32(q_len, "queries")?;
         let mut k = zeroed_f32(kv_len, "keys")?;
         let mut v = zeroed_f32(kv_len, "values")?;
-        for position in 0..n_positions {
-            let input = &normalised[position * dim..(position + 1) * dim];
-            device
-                .matvec(
-                    &mut q[position * q_width..(position + 1) * q_width],
-                    input,
-                    &wq.weight(),
-                )
-                .context("projecting queries")?;
-            device
-                .matvec(
-                    &mut k[position * kv_width..(position + 1) * kv_width],
-                    input,
-                    &wk.weight(),
-                )
-                .context("projecting keys")?;
-            device
-                .matvec(
-                    &mut v[position * kv_width..(position + 1) * kv_width],
-                    input,
-                    &wv.weight(),
-                )
-                .context("projecting values")?;
+        {
+            let wq = self.load_bound(weights, &layer.wq, "query projection")?;
+            for position in 0..n_positions {
+                let input = &normalised[position * dim..(position + 1) * dim];
+                device
+                    .matvec(
+                        &mut q[position * q_width..(position + 1) * q_width],
+                        input,
+                        &wq.weight(),
+                    )
+                    .context("projecting queries")?;
+            }
         }
+        {
+            let wk = self.load_bound(weights, &layer.wk, "key projection")?;
+            for position in 0..n_positions {
+                let input = &normalised[position * dim..(position + 1) * dim];
+                device
+                    .matvec(
+                        &mut k[position * kv_width..(position + 1) * kv_width],
+                        input,
+                        &wk.weight(),
+                    )
+                    .context("projecting keys")?;
+            }
+        }
+        {
+            let wv = self.load_bound(weights, &layer.wv, "value projection")?;
+            for position in 0..n_positions {
+                let input = &normalised[position * dim..(position + 1) * dim];
+                device
+                    .matvec(
+                        &mut v[position * kv_width..(position + 1) * kv_width],
+                        input,
+                        &wv.weight(),
+                    )
+                    .context("projecting values")?;
+            }
+        }
+        drop(normalised);
 
         // QK-norm is per head and happens before RoPE.
         let mut q_normalised = zeroed_f32(q_len, "normalised queries")?;
@@ -737,6 +747,9 @@ impl Qwen3Moe {
         }
         q = q_normalised;
         k = k_normalised;
+        drop(q_norm);
+        drop(k_norm);
+        drop(attn_norm);
 
         let frequencies = rope_frequencies(self.cfg.rope_base, self.cfg.head_dim)?;
         let mut cos = zeroed_f32(self.cfg.head_dim / 2, "RoPE cosine table")?;
@@ -809,22 +822,31 @@ impl Qwen3Moe {
                 )
                 .context("causal grouped-query attention")?;
         }
+        drop(q);
+        drop(k);
+        drop(v);
 
         let mut projected = zeroed_f32(dim, "attention projection scratch")?;
-        for position in 0..n_positions {
-            device
-                .matvec(
-                    &mut projected,
-                    &attended[position * q_width..(position + 1) * q_width],
-                    &wo.weight(),
-                )
-                .context("projecting attention output")?;
-            let row = &mut hidden[position * dim..(position + 1) * dim];
-            device
-                .add_in_place(row, &projected)
-                .context("adding attention residual")?;
+        {
+            let wo = self.load_bound(weights, &layer.wo, "attention output projection")?;
+            for position in 0..n_positions {
+                device
+                    .matvec(
+                        &mut projected,
+                        &attended[position * q_width..(position + 1) * q_width],
+                        &wo.weight(),
+                    )
+                    .context("projecting attention output")?;
+                let row = &mut hidden[position * dim..(position + 1) * dim];
+                device
+                    .add_in_place(row, &projected)
+                    .context("adding attention residual")?;
+            }
         }
+        drop(attended);
+        drop(projected);
 
+        let ffn_norm = self.decode_bound(device, weights, &layer.ffn_norm, "FFN norm")?;
         let mut ffn_input = zeroed_f32(hidden_len, "normalised FFN input")?;
         for position in 0..n_positions {
             let range = position * dim..(position + 1) * dim;
@@ -835,6 +857,7 @@ impl Qwen3Moe {
                 self.cfg.eps,
             )?;
         }
+        drop(ffn_norm);
 
         // Router convention: softmax over all experts, stable top-k, then renormalise
         // only the selected probabilities.
@@ -847,23 +870,27 @@ impl Qwen3Moe {
         let mut probabilities = zeroed_f32(route_len, "router probabilities")?;
         let mut experts = reserved_vec(selected_len, "selected expert indices")?;
         let mut expert_weights = reserved_vec(selected_len, "selected expert weights")?;
-        for position in 0..n_positions {
-            let probs = &mut probabilities
-                [position * self.cfg.n_experts..(position + 1) * self.cfg.n_experts];
-            device
-                .matvec(
-                    probs,
-                    &ffn_input[position * dim..(position + 1) * dim],
-                    &router.weight(),
-                )
-                .context("computing expert-router logits")?;
-            device
-                .softmax(probs)
-                .context("normalising expert-router logits")?;
-            let (selected, weights) = stable_top_k(probs, self.cfg.n_experts_used)?;
-            experts.extend(selected);
-            expert_weights.extend(weights);
+        {
+            let router = self.load_bound(weights, &layer.router, "expert router")?;
+            for position in 0..n_positions {
+                let probs = &mut probabilities
+                    [position * self.cfg.n_experts..(position + 1) * self.cfg.n_experts];
+                device
+                    .matvec(
+                        probs,
+                        &ffn_input[position * dim..(position + 1) * dim],
+                        &router.weight(),
+                    )
+                    .context("computing expert-router logits")?;
+                device
+                    .softmax(probs)
+                    .context("normalising expert-router logits")?;
+                let (selected, weights) = stable_top_k(probs, self.cfg.n_experts_used)?;
+                experts.extend(selected);
+                expert_weights.extend(weights);
+            }
         }
+        drop(probabilities);
 
         let mut moe = zeroed_f32(hidden_len, "MoE output")?;
         let mut gate = zeroed_f32(self.cfg.expert_ff, "expert gate scratch")?;
@@ -875,27 +902,34 @@ impl Qwen3Moe {
                 let route_index = position * self.cfg.n_experts_used + route;
                 let expert = experts[route_index];
 
-                let gate_weight =
-                    self.load_expert(weights, &layer.gate_exps, expert, "expert gate")?;
-                device
-                    .matvec(&mut gate, input, &gate_weight.weight())
-                    .with_context(|| format!("running expert {expert} gate"))?;
-                let up_weight = self.load_expert(weights, &layer.up_exps, expert, "expert up")?;
-                device
-                    .matvec(&mut up, input, &up_weight.weight())
-                    .with_context(|| format!("running expert {expert} up projection"))?;
+                {
+                    let gate_weight =
+                        self.load_expert(weights, &layer.gate_exps, expert, "expert gate")?;
+                    device
+                        .matvec(&mut gate, input, &gate_weight.weight())
+                        .with_context(|| format!("running expert {expert} gate"))?;
+                }
+                {
+                    let up_weight =
+                        self.load_expert(weights, &layer.up_exps, expert, "expert up")?;
+                    device
+                        .matvec(&mut up, input, &up_weight.weight())
+                        .with_context(|| format!("running expert {expert} up projection"))?;
+                }
                 device.swiglu(&mut gate, &up, 0.0)?;
 
-                let down_weight =
-                    self.load_expert(weights, &layer.down_exps, expert, "expert down")?;
-                device
-                    .matvec_add(
-                        output,
-                        &gate,
-                        &down_weight.weight(),
-                        expert_weights[route_index],
-                    )
-                    .with_context(|| format!("running expert {expert} down projection"))?;
+                {
+                    let down_weight =
+                        self.load_expert(weights, &layer.down_exps, expert, "expert down")?;
+                    device
+                        .matvec_add(
+                            output,
+                            &gate,
+                            &down_weight.weight(),
+                            expert_weights[route_index],
+                        )
+                        .with_context(|| format!("running expert {expert} down projection"))?;
+                }
             }
         }
 
@@ -924,7 +958,6 @@ impl Qwen3Moe {
             );
         }
         let out_norm = self.decode_bound(device, weights, &self.out_norm, "output norm")?;
-        let output = self.load_bound(weights, &self.output, "language-model head")?;
         let position = n_positions
             .checked_sub(1)
             .context("cannot project logits for an empty sequence")?;
@@ -941,6 +974,8 @@ impl Qwen3Moe {
                 self.cfg.eps,
             )
             .context("applying final RMSNorm")?;
+        drop(out_norm);
+        let output = self.load_bound(weights, &self.output, "language-model head")?;
         let mut logits = zeroed_f32(self.cfg.vocab, "model logits")?;
         device
             .matvec(&mut logits, &normalised, &output.weight())
@@ -1626,6 +1661,62 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    #[test]
+    fn weight_memory_counts_the_manifest_but_only_one_expert_slab_per_request() {
+        let dir = tempdir("weight-memory");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint(&path, true);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let expected_total: u64 = checkpoint
+            .names()
+            .map(|name| checkpoint.get(name).unwrap().nbytes())
+            .sum();
+        let model = Qwen3Moe::load(&checkpoint).unwrap();
+
+        let memory = model.weight_memory().unwrap();
+        assert_eq!(memory.checkpoint_bytes(), expected_total);
+        assert_eq!(memory.largest_request_bytes(), 64);
+        assert_eq!(memory.largest_matvec_elements(), 16);
+        assert!(
+            model.layers[0].gate_exps.tensor.nbytes() > memory.largest_request_bytes(),
+            "the aggregate expert tensor must not be treated as one live request"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn decode_buffer_bound_grows_with_context_and_refuses_impossible_runs() {
+        let dir = tempdir("decode-memory");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint_layers(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let model = Qwen3Moe::load(&checkpoint).unwrap();
+
+        let one = model.greedy_decode_buffer_bytes(1, 1).unwrap();
+        let longer = model.greedy_decode_buffer_bytes(4, 4).unwrap();
+        assert!(one > 0);
+        assert!(longer > one);
+        assert!(model.greedy_decode_buffer_bytes(0, 1).is_err());
+        assert!(model
+            .greedy_decode_buffer_bytes(1, model.cfg.context + 1)
+            .is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn absent_shared_expert_width_binds_only_the_exact_all_routed_manifest() {
+        let dir = tempdir("optional-shared-expert");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint(&path, true);
+        let checkpoint = Gguf::open(&path).unwrap();
+
+        assert!(checkpoint.kv("expert_shared_feed_forward_length").is_none());
+        let config = super::super::Config::from_gguf(&checkpoint).unwrap();
+        assert_eq!(config.shared_expert_ff, 0);
+        Qwen3Moe::load(&checkpoint).unwrap();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     fn tempdir(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("beholdd-qwen3moe-{tag}-{}", std::process::id()));
@@ -1755,7 +1846,6 @@ mod tests {
             ("qwen3moe.expert_count", 2),
             ("qwen3moe.expert_used_count", 1),
             ("qwen3moe.expert_feed_forward_length", 4),
-            ("qwen3moe.expert_shared_feed_forward_length", 0),
             ("qwen3moe.feed_forward_length", 4),
             ("qwen3moe.context_length", 16),
         ];
@@ -1763,7 +1853,7 @@ mod tests {
         header.extend(b"GGUF");
         header.extend(3u32.to_le_bytes());
         header.extend((tensors.len() as u64).to_le_bytes());
-        header.extend(15u64.to_le_bytes());
+        header.extend(14u64.to_le_bytes());
         push_kv_string(&mut header, "general.architecture", "qwen3moe");
         for (key, value) in metadata {
             push_string(&mut header, key);
