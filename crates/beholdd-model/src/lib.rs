@@ -19,4 +19,4 @@
 
 pub mod qwen3moe;
 
-pub use qwen3moe::{Config, Qwen3Moe};
+pub use qwen3moe::{BlockOutput, Config, Qwen3Moe};

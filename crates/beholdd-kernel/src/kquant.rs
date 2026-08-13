@@ -39,7 +39,11 @@ pub mod q8_0 {
     pub fn dequant(src: &[u8], out: &mut [f32]) {
         assert_eq!(out.len() % ELEMS, 0, "output must be whole blocks");
         let nb = out.len() / ELEMS;
-        assert_eq!(src.len(), nb * BYTES, "input must be {nb} blocks of {BYTES} bytes");
+        assert_eq!(
+            src.len(),
+            nb * BYTES,
+            "input must be {nb} blocks of {BYTES} bytes"
+        );
         for b in 0..nb {
             let blk = &src[b * BYTES..(b + 1) * BYTES];
             let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
@@ -83,7 +87,11 @@ pub mod q6_k {
     pub fn dequant(src: &[u8], out: &mut [f32]) {
         assert_eq!(out.len() % ELEMS, 0, "output must be whole blocks");
         let nb = out.len() / ELEMS;
-        assert_eq!(src.len(), nb * BYTES, "input must be {nb} blocks of {BYTES} bytes");
+        assert_eq!(
+            src.len(),
+            nb * BYTES,
+            "input must be {nb} blocks of {BYTES} bytes"
+        );
 
         for b in 0..nb {
             let blk = &src[b * BYTES..(b + 1) * BYTES];
@@ -116,7 +124,6 @@ pub mod q6_k {
         }
     }
 }
-
 
 /// The 6-bit packed scale/min pair used by both Q4_K and Q5_K.
 ///
@@ -165,7 +172,11 @@ pub mod q4_k {
     pub fn dequant(src: &[u8], out: &mut [f32]) {
         assert_eq!(out.len() % ELEMS, 0, "output must be whole blocks");
         let nb = out.len() / ELEMS;
-        assert_eq!(src.len(), nb * BYTES, "input must be {nb} blocks of {BYTES} bytes");
+        assert_eq!(
+            src.len(),
+            nb * BYTES,
+            "input must be {nb} blocks of {BYTES} bytes"
+        );
 
         for b in 0..nb {
             let blk = &src[b * BYTES..(b + 1) * BYTES];
@@ -220,7 +231,11 @@ pub mod q5_k {
     pub fn dequant(src: &[u8], out: &mut [f32]) {
         assert_eq!(out.len() % ELEMS, 0, "output must be whole blocks");
         let nb = out.len() / ELEMS;
-        assert_eq!(src.len(), nb * BYTES, "input must be {nb} blocks of {BYTES} bytes");
+        assert_eq!(
+            src.len(),
+            nb * BYTES,
+            "input must be {nb} blocks of {BYTES} bytes"
+        );
 
         for b in 0..nb {
             let blk = &src[b * BYTES..(b + 1) * BYTES];
@@ -257,16 +272,10 @@ pub mod q5_k {
 /// it cannot decode at bind time, rather than discovering it mid-forward or, worse,
 /// reading it as something else.
 pub fn block_geometry(ggml_type: u32) -> Option<(usize, usize)> {
-    Some(match ggml_type {
-        0 => (1, 4),                        // F32
-        1 => (1, 2),                        // F16
-        30 => (1, 2),                       // BF16
-        8 => (q8_0::ELEMS, q8_0::BYTES),    // Q8_0
-        12 => (q4_k::ELEMS, q4_k::BYTES),   // Q4_K
-        13 => (q5_k::ELEMS, q5_k::BYTES),   // Q5_K
-        14 => (q6_k::ELEMS, q6_k::BYTES),   // Q6_K
-        _ => return None,
-    })
+    match ggml_type {
+        0 | 1 | 8 | 12 | 13 | 14 | 30 => beholdd_core::ggml_block_geometry(ggml_type),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -368,7 +377,6 @@ mod tests {
         assert_eq!(out[32], -32.0 * 3.0, "elements 32-47 use scales[2]");
     }
 
-
     /// Sub-blocks 0-3 read their 6 bits directly; 4-7 are SPLIT across two bytes. A
     /// transcription error here leaves 0-3 perfect and 4-7 scaled by an arbitrary
     /// factor, which reads as a slightly worse model rather than a broken one.
@@ -382,7 +390,7 @@ mod tests {
         // Split range: j=4 takes its low nibble from q[8] and its top two bits from
         // q[0]>>6; the min takes q[8]>>4 and q[4]>>6.
         let mut q2 = [0u8; 12];
-        q2[8] = 0x9;      // low nibble 9 -> scale low bits
+        q2[8] = 0x9; // low nibble 9 -> scale low bits
         q2[0] = 0b11 << 6; // top two bits -> 3
         let (sc, _) = scale_min_k4(4, &q2);
         assert_eq!(sc, 9 | (3 << 4), "split scale must combine both bytes");
@@ -391,13 +399,13 @@ mod tests {
     #[test]
     fn q4_k_carries_an_explicit_offset_not_a_bias() {
         let mut src = vec![0u8; q4_k::BYTES];
-        src[0..2].copy_from_slice(&f16_bits(1.0).to_le_bytes());   // d
-        src[2..4].copy_from_slice(&f16_bits(1.0).to_le_bytes());   // dmin
+        src[0..2].copy_from_slice(&f16_bits(1.0).to_le_bytes()); // d
+        src[2..4].copy_from_slice(&f16_bits(1.0).to_le_bytes()); // dmin
         src[4..16].fill(0);
         // scale 0 for sub-block 0, min 5 -> every zero code becomes -5, not 0 and not
         // -8 (which a symmetric reading would give).
-        src[4] = 2;      // sc[0] = 2
-        src[8] = 5;      // m[0]  = 5
+        src[4] = 2; // sc[0] = 2
+        src[8] = 5; // m[0]  = 5
         let mut out = vec![0.0f32; QK_K];
         q4_k::dequant(&src, &mut out);
         assert_eq!(out[0], -5.0, "q4_k is asymmetric: value = d*sc*q - dmin*m");
@@ -441,9 +449,11 @@ mod tests {
     /// real files, caught earlier and cheaper.
     #[test]
     fn k_formats_consume_exactly_their_declared_geometry() {
-        for (code, elems, bytes) in [(12usize, q4_k::ELEMS, q4_k::BYTES),
-                                     (13, q5_k::ELEMS, q5_k::BYTES),
-                                     (14, q6_k::ELEMS, q6_k::BYTES)] {
+        for (code, elems, bytes) in [
+            (12usize, q4_k::ELEMS, q4_k::BYTES),
+            (13, q5_k::ELEMS, q5_k::BYTES),
+            (14, q6_k::ELEMS, q6_k::BYTES),
+        ] {
             assert_eq!(block_geometry(code as u32), Some((elems, bytes)));
             let src = vec![0u8; bytes * 3];
             let mut out = vec![0.0f32; elems * 3];

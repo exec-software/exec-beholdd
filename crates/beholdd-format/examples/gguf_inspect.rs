@@ -17,9 +17,9 @@ fn main() -> Result<()> {
         "{}\n  arch {:?}  {} shards  {} tensors  {} metadata keys  ({:.2}s)",
         path,
         g.arch().unwrap_or("?"),
-        g.shards.len(),
+        g.shards().len(),
         g.len(),
-        g.meta.len(),
+        g.metadata().len(),
         t0.elapsed().as_secs_f64()
     );
 
@@ -43,29 +43,34 @@ fn main() -> Result<()> {
     let mut by_type: BTreeMap<String, (usize, u64)> = BTreeMap::new();
     for n in g.names() {
         let t = g.get(n).unwrap();
-        let e = by_type.entry(t.kind.name()).or_default();
+        let e = by_type.entry(t.kind().name()).or_default();
         e.0 += 1;
-        e.1 += t.nbytes;
+        e.1 += t.nbytes();
     }
     println!("\n  {:<10} {:>8} {:>12}", "ggml type", "tensors", "GB");
     for (k, (n, b)) in &by_type {
         println!("  {:<10} {:>8} {:>12.2}", k, n, *b as f64 / 1e9);
     }
     let tot: u64 = by_type.values().map(|v| v.1).sum();
-    println!("  {:<10} {:>8} {:>12.2}", "TOTAL", g.len(), tot as f64 / 1e9);
+    println!(
+        "  {:<10} {:>8} {:>12.2}",
+        "TOTAL",
+        g.len(),
+        tot as f64 / 1e9
+    );
 
     // Spot-check that a real tensor reads back.
     if let Some(name) = g.names().find(|n| n.contains("blk.0.")).map(str::to_string) {
         let t = g.get(&name).unwrap();
-        let mut probe = vec![0u8; t.nbytes as usize];
+        let mut probe = vec![0u8; t.nbytes() as usize];
         g.read_into(t, &mut probe)?;
         let buf = &probe[..probe.len().min(64)];
         println!(
             "\n  {name}\n    {} {:?}  {} bytes @ {}\n    first 16: {:02x?}",
-            t.kind.name(),
-            t.dims,
-            t.nbytes,
-            t.offset,
+            t.kind().name(),
+            t.dims(),
+            t.nbytes(),
+            t.offset(),
             &buf[..buf.len().min(16)]
         );
     }

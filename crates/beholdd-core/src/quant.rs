@@ -43,7 +43,11 @@ impl DType {
     pub fn size(self) -> Option<usize> {
         Some(match self {
             DType::F32 | DType::I64 => {
-                if matches!(self, DType::I64) { 8 } else { 4 }
+                if matches!(self, DType::I64) {
+                    8
+                } else {
+                    4
+                }
             }
             DType::F16 | DType::Bf16 => 2,
             DType::U8 | DType::I8 | DType::F8E4M3 | DType::F8E8M0 => 1,
@@ -64,6 +68,108 @@ impl DType {
             "F8_E8M0" => DType::F8E8M0,
             _ => return None,
         })
+    }
+}
+
+/// Fixed GGML storage geometry as `(elements_per_block, bytes_per_block)`.
+///
+/// This is format vocabulary, independent of whether a particular backend can decode
+/// the type. Device capability checks must stay separate so adding a backend never
+/// requires changing model semantics.
+pub fn ggml_block_geometry(ggml_type: u32) -> Option<(usize, usize)> {
+    Some(match ggml_type {
+        0 => (1, 4),      // F32
+        1 => (1, 2),      // F16
+        2 => (32, 18),    // Q4_0
+        3 => (32, 20),    // Q4_1
+        6 => (32, 22),    // Q5_0
+        7 => (32, 24),    // Q5_1
+        8 => (32, 34),    // Q8_0
+        9 => (32, 36),    // Q8_1
+        10 => (256, 84),  // Q2_K
+        11 => (256, 110), // Q3_K
+        12 => (256, 144), // Q4_K
+        13 => (256, 176), // Q5_K
+        14 => (256, 210), // Q6_K
+        15 => (256, 292), // Q8_K
+        16 => (256, 66),  // IQ2_XXS
+        17 => (256, 74),  // IQ2_XS
+        18 => (256, 98),  // IQ3_XXS
+        19 => (256, 50),  // IQ1_S
+        20 => (32, 18),   // IQ4_NL
+        21 => (256, 110), // IQ3_S
+        22 => (256, 82),  // IQ2_S
+        23 => (256, 136), // IQ4_XS
+        24 => (1, 1),     // I8
+        25 => (1, 2),     // I16
+        26 => (1, 4),     // I32
+        27 => (1, 8),     // I64
+        28 => (1, 8),     // F64
+        29 => (256, 56),  // IQ1_M
+        30 => (1, 2),     // BF16
+        34 => (256, 54),  // TQ1_0
+        35 => (256, 66),  // TQ2_0
+        39 => (32, 17),   // MXFP4
+        40 => (64, 36),   // NVFP4
+        41 => (128, 18),  // Q1_0
+        42 => (128, 129), // F8_E4M3_B128
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod ggml_geometry_tests {
+    use super::ggml_block_geometry;
+
+    #[test]
+    fn every_current_file_type_has_the_authoritative_storage_geometry() {
+        let expected = [
+            (0, 1, 4),
+            (1, 1, 2),
+            (2, 32, 18),
+            (3, 32, 20),
+            (6, 32, 22),
+            (7, 32, 24),
+            (8, 32, 34),
+            (9, 32, 36),
+            (10, 256, 84),
+            (11, 256, 110),
+            (12, 256, 144),
+            (13, 256, 176),
+            (14, 256, 210),
+            (15, 256, 292),
+            (16, 256, 66),
+            (17, 256, 74),
+            (18, 256, 98),
+            (19, 256, 50),
+            (20, 32, 18),
+            (21, 256, 110),
+            (22, 256, 82),
+            (23, 256, 136),
+            (24, 1, 1),
+            (25, 1, 2),
+            (26, 1, 4),
+            (27, 1, 8),
+            (28, 1, 8),
+            (29, 256, 56),
+            (30, 1, 2),
+            (34, 256, 54),
+            (35, 256, 66),
+            (39, 32, 17),
+            (40, 64, 36),
+            (41, 128, 18),
+            (42, 128, 129),
+        ];
+        for (kind, elements, bytes) in expected {
+            assert_eq!(
+                ggml_block_geometry(kind),
+                Some((elements, bytes)),
+                "type {kind}"
+            );
+        }
+        for removed_or_unknown in [4, 5, 31, 32, 33, 36, 37, 38, 43, u32::MAX] {
+            assert_eq!(ggml_block_geometry(removed_or_unknown), None);
+        }
     }
 }
 
@@ -181,7 +287,11 @@ pub fn f16_to_f32(h: u16) -> f32 {
 ///
 /// `out` receives `packed.len() * 2` values.
 pub fn mxfp4_unpack(packed: &[u8], out: &mut [f32]) {
-    assert_eq!(out.len(), packed.len() * 2, "out must hold two values per byte");
+    assert_eq!(
+        out.len(),
+        packed.len() * 2,
+        "out must hold two values per byte"
+    );
     for (i, &b) in packed.iter().enumerate() {
         out[2 * i] = e2m1_decode(b);
         out[2 * i + 1] = e2m1_decode(b >> 4);
@@ -252,10 +362,22 @@ mod tests {
     #[test]
     fn e2m1_matches_the_spec_grid() {
         let spec: [(u8, f32); 16] = [
-            (0x0, 0.0), (0x1, 0.5), (0x2, 1.0), (0x3, 1.5),
-            (0x4, 2.0), (0x5, 3.0), (0x6, 4.0), (0x7, 6.0),
-            (0x8, -0.0), (0x9, -0.5), (0xA, -1.0), (0xB, -1.5),
-            (0xC, -2.0), (0xD, -3.0), (0xE, -4.0), (0xF, -6.0),
+            (0x0, 0.0),
+            (0x1, 0.5),
+            (0x2, 1.0),
+            (0x3, 1.5),
+            (0x4, 2.0),
+            (0x5, 3.0),
+            (0x6, 4.0),
+            (0x7, 6.0),
+            (0x8, -0.0),
+            (0x9, -0.5),
+            (0xA, -1.0),
+            (0xB, -1.5),
+            (0xC, -2.0),
+            (0xD, -3.0),
+            (0xE, -4.0),
+            (0xF, -6.0),
         ];
         for (code, want) in spec {
             let got = e2m1_decode(code);
@@ -299,7 +421,10 @@ mod tests {
             let want = (2.0_f64).powi(b as i32 - 127) as f32;
             let got = e8m0_scale(b);
             assert_eq!(got, want, "code {b}");
-            assert!(got > 0.0 && got.is_finite(), "code {b} must be usable as a scale");
+            assert!(
+                got > 0.0 && got.is_finite(),
+                "code {b} must be usable as a scale"
+            );
         }
         assert_eq!(e8m0_scale(0), (2.0_f64).powi(-127) as f32);
         assert!(e8m0_scale(0) > 0.0, "code 0 must not collapse to zero");
@@ -312,14 +437,14 @@ mod tests {
         // (bits, value): sign | exp(4, bias 7) | mantissa(3)
         let cases: [(u8, f32); 10] = [
             (0x00, 0.0),
-            (0x38, 1.0),      // exp 7 -> 2^0, mantissa 0 -> 1.0
-            (0x3C, 1.5),      // 1.100 * 2^0
-            (0x40, 2.0),      // exp 8 -> 2^1
+            (0x38, 1.0), // exp 7 -> 2^0, mantissa 0 -> 1.0
+            (0x3C, 1.5), // 1.100 * 2^0
+            (0x40, 2.0), // exp 8 -> 2^1
             (0xC0, -2.0),
             (0x48, 4.0),
-            (0x08, 0.015625), // exp 1 -> 2^-6, the smallest normal
+            (0x08, 0.015625),    // exp 1 -> 2^-6, the smallest normal
             (0x01, 0.001953125), // subnormal: 2^-9
-            (0x7E, 448.0),    // largest finite
+            (0x7E, 448.0),       // largest finite
             (0xFE, -448.0),
         ];
         for (bits, want) in cases {
@@ -359,7 +484,16 @@ mod tests {
 
     #[test]
     fn bf16_is_the_top_half_of_an_f32() {
-        for v in [1.0f32, -1.0, 0.5, core::f32::consts::PI, 1e-8, 1e8, 0.0, -0.0] {
+        for v in [
+            1.0f32,
+            -1.0,
+            0.5,
+            core::f32::consts::PI,
+            1e-8,
+            1e8,
+            0.0,
+            -0.0,
+        ] {
             let truncated = f32::from_bits(v.to_bits() & 0xFFFF_0000);
             assert_eq!(bf16_to_f32((v.to_bits() >> 16) as u16), truncated, "{v}");
         }
@@ -374,10 +508,10 @@ mod tests {
             (0x3C00, 1.0),
             (0xBC00, -1.0),
             (0x3555, 0.33325195),
-            (0x0400, 6.1035156e-5),  // smallest normal, 2^-14
-            (0x0001, 5.9604645e-8),  // smallest subnormal, 2^-24
-            (0x03FF, 6.097555e-5),   // largest subnormal, 1023 * 2^-24
-            (0x7BFF, 65504.0),       // largest finite
+            (0x0400, 6.1035156e-5), // smallest normal, 2^-14
+            (0x0001, 5.9604645e-8), // smallest subnormal, 2^-24
+            (0x03FF, 6.097555e-5),  // largest subnormal, 1023 * 2^-24
+            (0x7BFF, 65504.0),      // largest finite
         ];
         for (bits, want) in cases {
             assert_eq!(f16_to_f32(bits), want, "bits {bits:#06x}");
@@ -396,11 +530,11 @@ mod tests {
 
     #[test]
     fn e2m1_nearest_breaks_ties_to_even() {
-        assert_eq!(e2m1_nearest(2.5), 2.0);   // between codes 4 and 5 -> even code 4
-        assert_eq!(e2m1_nearest(0.75), 1.0);  // between codes 1 and 2 -> even code 2
-        assert_eq!(e2m1_nearest(1.25), 1.0);  // between 2 and 3 -> even code 2
-        assert_eq!(e2m1_nearest(5.0), 4.0);   // between 6 and 7 -> even code 6
-        // and ordinary rounding still works
+        assert_eq!(e2m1_nearest(2.5), 2.0); // between codes 4 and 5 -> even code 4
+        assert_eq!(e2m1_nearest(0.75), 1.0); // between codes 1 and 2 -> even code 2
+        assert_eq!(e2m1_nearest(1.25), 1.0); // between 2 and 3 -> even code 2
+        assert_eq!(e2m1_nearest(5.0), 4.0); // between 6 and 7 -> even code 6
+                                            // and ordinary rounding still works
         assert_eq!(e2m1_nearest(0.6), 0.5);
         assert_eq!(e2m1_nearest(100.0), 6.0);
         assert_eq!(e2m1_nearest(-100.0), -6.0);
@@ -423,7 +557,11 @@ mod tests {
 
     #[test]
     fn round_scale_is_a_power_of_two_at_or_above_the_ratio() {
-        for (amax, inv) in [(24.0f32, 1.0 / 448.0), (0.06, 1.0 / 448.0), (6.0, 1.0 / 6.0)] {
+        for (amax, inv) in [
+            (24.0f32, 1.0 / 448.0),
+            (0.06, 1.0 / 448.0),
+            (6.0, 1.0 / 6.0),
+        ] {
             let s = round_scale(amax, inv);
             assert_eq!(s.to_bits() & 0x7F_FFFF, 0, "not a power of two");
             assert!(s >= amax * inv, "scale must not clip the block max");

@@ -174,6 +174,28 @@ pub fn rope_apply(x: &mut [f32], cos: &[f32], sin: &[f32], inverse: bool) {
     }
 }
 
+/// Apply a split-half (NEOX) rotary embedding in place.
+///
+/// The first half of `x` supplies the real components and the second half supplies the
+/// imaginary components: `(x[0], x[n])` is one complex number, `(x[1], x[n + 1])`
+/// the next. This is the convention used by Qwen-family models and Hugging Face's
+/// `rotate_half`; it is deliberately separate from [`rope_apply`], whose pairs are
+/// adjacent.
+///
+/// `inverse` conjugates the rotation by negating the sine.
+pub fn rope_apply_split_half(x: &mut [f32], cos: &[f32], sin: &[f32], inverse: bool) {
+    assert_eq!(x.len(), cos.len() * 2);
+    assert_eq!(sin.len(), cos.len());
+    let half = cos.len();
+    let sgn = if inverse { -1.0 } else { 1.0 };
+    for i in 0..half {
+        let (a, b) = (x[i], x[i + half]);
+        let (c, s) = (cos[i], sgn * sin[i]);
+        x[i] = a * c - b * s;
+        x[i + half] = a * s + b * c;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,7 +223,10 @@ mod tests {
     fn softmax_sums_to_one_and_masks_are_exactly_zero() {
         let mut v = vec![1.0f32, 2.0, 3.0, f32::NEG_INFINITY];
         softmax(&mut v);
-        assert_eq!(v[3], 0.0, "a masked position must contribute exactly nothing");
+        assert_eq!(
+            v[3], 0.0,
+            "a masked position must contribute exactly nothing"
+        );
         assert!((v.iter().sum::<f32>() - 1.0).abs() < 1e-6);
         assert!(v[2] > v[1] && v[1] > v[0]);
     }
@@ -235,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn rope_round_trips_through_its_inverse() {
+    fn interleaved_rope_round_trips_through_its_inverse() {
         let freqs = rope_freqs(10000.0, 64, 0, 1.0, 32.0, 1.0);
         let (mut cos, mut sin) = (vec![0.0f32; 32], vec![0.0f32; 32]);
         rope_at(&freqs, 733, &mut cos, &mut sin);
@@ -250,23 +275,64 @@ mod tests {
     }
 
     #[test]
+    fn split_half_rope_matches_neox_rotation() {
+        let mut x = vec![1.0f32, 2.0, 3.0, 4.0];
+        rope_apply_split_half(&mut x, &[0.0, 0.0], &[1.0, 1.0], false);
+        assert_eq!(x, vec![-3.0, -4.0, 1.0, 2.0]);
+
+        // Adjacent pairs would instead produce [-2, 1, -4, 3]. Keep this assertion
+        // explicit: both conventions have the same shape and silently mixing them is
+        // a plausible model-level error.
+        let mut interleaved = vec![1.0f32, 2.0, 3.0, 4.0];
+        rope_apply(&mut interleaved, &[0.0, 0.0], &[1.0, 1.0], false);
+        assert_eq!(interleaved, vec![-2.0, 1.0, -4.0, 3.0]);
+    }
+
+    #[test]
+    fn split_half_rope_round_trips_through_its_inverse() {
+        let freqs = rope_freqs(1_000_000.0, 128, 0, 1.0, 32.0, 1.0);
+        let (mut cos, mut sin) = (vec![0.0f32; 64], vec![0.0f32; 64]);
+        rope_at(&freqs, 1234, &mut cos, &mut sin);
+        let orig: Vec<f32> = (0..128).map(|i| ((i as f32) * 0.17).cos()).collect();
+        let mut x = orig.clone();
+        rope_apply_split_half(&mut x, &cos, &sin, false);
+        assert_ne!(x, orig, "rotation did nothing");
+        rope_apply_split_half(&mut x, &cos, &sin, true);
+        for (a, b) in x.iter().zip(&orig) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+    }
+
+    #[test]
     fn yarn_changes_the_frequencies_it_is_supposed_to() {
         let plain = rope_freqs(10000.0, 64, 0, 16.0, 32.0, 1.0);
         let yarn = rope_freqs(10000.0, 64, 65536, 16.0, 32.0, 1.0);
         // High-frequency dims (early indices) are left alone; low-frequency ones are
         // interpolated. If YaRN touched everything, long-context behaviour would be
         // wrong in a way that only shows up past the original window.
-        assert!((plain[0] - yarn[0]).abs() < 1e-12, "high freq must be untouched");
-        assert!(yarn[31] < plain[31] * 0.9, "low freq must be interpolated down");
+        assert!(
+            (plain[0] - yarn[0]).abs() < 1e-12,
+            "high freq must be untouched"
+        );
+        assert!(
+            yarn[31] < plain[31] * 0.9,
+            "low freq must be interpolated down"
+        );
     }
 
     #[test]
     fn granularity_separates_big_regions_from_small_ones() {
         // An lm_head: one huge region, obviously worth it.
-        let head = Granularity { items: 129_280, flops_per_item: 4096 };
+        let head = Granularity {
+            items: 129_280,
+            flops_per_item: 4096,
+        };
         assert!(head.worth_parallelising());
         // A per-head rmsnorm over 512 elements: not worth a barrier.
-        let norm = Granularity { items: 1, flops_per_item: 512 };
+        let norm = Granularity {
+            items: 1,
+            flops_per_item: 512,
+        };
         assert!(!norm.worth_parallelising());
     }
 }

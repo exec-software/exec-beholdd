@@ -16,27 +16,42 @@ fn main() -> Result<()> {
     });
     let t0 = std::time::Instant::now();
     let g = Gguf::open(&path)?;
-    let m = Qwen3Moe::load(g)?;
-    let c = &m.cfg;
+    let m = Qwen3Moe::load(&g)?;
+    let c = m.config();
 
     println!("{path}");
-    println!("  bound in {:.2}s -- every tensor shape-checked\n", t0.elapsed().as_secs_f64());
-    println!("  {} layers, dim {}, vocab {}", c.n_layers, c.dim, c.vocab);
+    println!(
+        "  bound in {:.2}s -- every tensor shape-checked\n",
+        t0.elapsed().as_secs_f64()
+    );
+    println!(
+        "  {} layers, dim {}, vocab {}",
+        c.n_layers(),
+        c.dim(),
+        c.vocab()
+    );
     println!(
         "  attention: {} q heads / {} kv heads (group {}), head_dim {}",
-        c.n_heads,
-        c.n_kv_heads,
+        c.n_heads(),
+        c.n_kv_heads(),
         c.group(),
-        c.head_dim
+        c.head_dim()
     );
     println!(
         "  moe: {} experts, top-{}, expert ff {}",
-        c.n_experts, c.n_experts_used, c.expert_ff
+        c.n_experts(),
+        c.n_experts_used(),
+        c.expert_ff()
     );
-    println!("  rope base {:.0}, rms eps {:e}, context {}", c.rope_base, c.eps, c.context);
+    println!(
+        "  rope base {:.0}, rms eps {:e}, context {}",
+        c.rope_base(),
+        c.eps(),
+        c.context()
+    );
 
-    let total: u64 = m.gguf.names().map(|n| m.gguf.get(n).unwrap().nbytes).sum();
-    let exp = m.expert_bytes();
+    let total: u64 = g.names().map(|n| g.get(n).unwrap().nbytes()).sum();
+    let exp = m.expert_bytes()?;
     println!(
         "\n  weights {:.2} GB, of which experts {:.2} GB ({:.1}%)",
         total as f64 / 1e9,
@@ -45,18 +60,17 @@ fn main() -> Result<()> {
     );
 
     // Per token: top-k experts across every layer, three matrices each.
-    let per_tok = (exp as f64 / c.n_experts as f64) * c.n_experts_used as f64;
+    let per_tok = (exp as f64 / c.n_experts() as f64) * c.n_experts_used() as f64;
     println!(
         "  routed-expert bytes per token: {:.2} GB (top-{} of {})",
         per_tok / 1e9,
-        c.n_experts_used,
-        c.n_experts
+        c.n_experts_used(),
+        c.n_experts()
     );
 
     // Experts are contiguous slabs, so one expert is one positional read.
-    let l0 = &m.layers[0];
-    let (off_a, stride) = m.expert_slice(&l0.gate_exps, 0)?;
-    let (off_b, _) = m.expert_slice(&l0.gate_exps, 1)?;
+    let (off_a, stride) = m.gate_expert_slice(0, 0)?;
+    let (off_b, _) = m.gate_expert_slice(0, 1)?;
     println!(
         "\n  expert stride {} bytes; expert 0 @ {}, expert 1 @ {} (gap {})",
         stride,

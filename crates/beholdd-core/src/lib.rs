@@ -12,6 +12,6 @@
 pub mod quant;
 
 pub use quant::{
-    DType, E2M1, bf16_to_f32, e2m1_decode, e2m1_nearest, e4m3_decode, e4m3_decode_fast,
-    e4m3_nearest, e8m0_scale, f16_to_f32, mxfp4_unpack, round_scale,
+    bf16_to_f32, e2m1_decode, e2m1_nearest, e4m3_decode, e4m3_decode_fast, e4m3_nearest,
+    e8m0_scale, f16_to_f32, ggml_block_geometry, mxfp4_unpack, round_scale, DType, E2M1,
 };

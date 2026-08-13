@@ -12,5 +12,5 @@
 pub mod gguf;
 pub mod safetensors;
 
-pub use gguf::{Gguf, GgufTensor, GgmlType};
+pub use gguf::{CheckpointId, GgmlType, Gguf, GgufTensor};
 pub use safetensors::{SafeTensors, TensorInfo};

@@ -20,7 +20,7 @@
 use beholdd_format::GgmlType;
 use beholdd_kernel::{bf16, fp8, kquant, mxfp4, vecops};
 
-use crate::{Device, DeviceError, Weight};
+use crate::{AttentionConfig, Device, DeviceError, RopeLayout, Weight};
 
 /// Arithmetic on the host CPU.
 #[derive(Debug, Default, Clone, Copy)]
@@ -39,15 +39,67 @@ impl Cpu {
     /// formats on the first pass: they are decoded, then multiplied. Fusing the two is a
     /// real optimisation and is deliberately not being guessed at before there is a
     /// forward pass to measure it against.
+    fn validate_storage(&self, w: &Weight<'_>) -> Result<usize, DeviceError> {
+        let n = w.rows.checked_mul(w.cols).ok_or_else(|| {
+            DeviceError::Shape(format!(
+                "weight element count overflows for {}x{}",
+                w.rows, w.cols
+            ))
+        })?;
+        let (block_elements, block_bytes) =
+            kquant::block_geometry(w.kind.0).ok_or_else(|| self.unsupported(w))?;
+        if !w.cols.is_multiple_of(block_elements) {
+            return Err(DeviceError::Shape(format!(
+                "{}x{} {} weight has {} elements per row, not a whole number of \
+                 {block_elements}-element blocks",
+                w.rows,
+                w.cols,
+                w.cols,
+                w.kind.name()
+            )));
+        }
+        let blocks_per_row = w.cols / block_elements;
+        let expected_bytes = w
+            .rows
+            .checked_mul(blocks_per_row)
+            .and_then(|blocks| blocks.checked_mul(block_bytes))
+            .ok_or_else(|| {
+                DeviceError::Shape(format!(
+                    "weight byte count overflows for {}x{} {}",
+                    w.rows,
+                    w.cols,
+                    w.kind.name()
+                ))
+            })?;
+        if w.bytes.len() != expected_bytes {
+            return Err(DeviceError::Shape(format!(
+                "{}x{} {} weight needs {expected_bytes} bytes, got {}",
+                w.rows,
+                w.cols,
+                w.kind.name(),
+                w.bytes.len()
+            )));
+        }
+        Ok(n)
+    }
+
     fn dequant(&self, w: &Weight<'_>, out: &mut [f32]) -> Result<(), DeviceError> {
-        let n = w.rows * w.cols;
+        let n = self.validate_storage(w)?;
         if out.len() != n {
-            return Err(DeviceError::Shape(format!("expected {n} floats, got {}", out.len())));
+            return Err(DeviceError::Shape(format!(
+                "expected {n} floats, got {}",
+                out.len()
+            )));
         }
         match w.kind.0 {
             0 => {
                 for (o, c) in out.iter_mut().zip(w.bytes.chunks_exact(4)) {
                     *o = f32::from_le_bytes(c.try_into().unwrap());
+                }
+            }
+            1 => {
+                for (o, c) in out.iter_mut().zip(w.bytes.chunks_exact(2)) {
+                    *o = beholdd_core::f16_to_f32(u16::from_le_bytes(c.try_into().unwrap()));
                 }
             }
             30 => {
@@ -106,7 +158,25 @@ impl Cpu {
         // each block of the row. Wiring them up means either a GGUF-shaped kernel or a
         // repack at load, and choosing between those before there is a forward pass to
         // measure is exactly the guess this project avoids.
-        let mut tmp = vec![0.0f32; w.rows * w.cols];
+        // Validate the packed span before reserving the f32 scratch. A malformed public
+        // `Weight` must not turn a three-byte input into a multi-gigabyte allocation.
+        let weight_len = self.validate_storage(w)?;
+        let scratch_bytes = weight_len
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| {
+                DeviceError::Shape(format!(
+                    "f32 scratch byte count overflows for {}x{}",
+                    w.rows, w.cols
+                ))
+            })?;
+        let mut tmp = Vec::new();
+        tmp.try_reserve_exact(weight_len)
+            .map_err(|_| DeviceError::Allocation {
+                device: self.name(),
+                bytes: scratch_bytes,
+                purpose: "dequantized weight scratch",
+            })?;
+        tmp.resize(weight_len, 0.0f32);
         self.dequant(w, &mut tmp)?;
         for (r, out) in y.iter_mut().enumerate() {
             let row = &tmp[r * w.cols..(r + 1) * w.cols];
@@ -133,6 +203,10 @@ impl Device for Cpu {
         kquant::block_geometry(kind.0).is_some()
     }
 
+    fn dequantize(&self, out: &mut [f32], weight: &Weight<'_>) -> Result<(), DeviceError> {
+        self.dequant(weight, out)
+    }
+
     fn matvec(&self, y: &mut [f32], x: &[f32], w: &Weight<'_>) -> Result<(), DeviceError> {
         self.run(y, x, w, 1.0, false)
     }
@@ -147,20 +221,220 @@ impl Device for Cpu {
         self.run(y, x, w, scale, true)
     }
 
-    fn rmsnorm(&self, y: &mut [f32], x: &[f32], weight: Option<&[f32]>, eps: f32) {
+    fn rmsnorm(
+        &self,
+        y: &mut [f32],
+        x: &[f32],
+        weight: Option<&[f32]>,
+        eps: f32,
+    ) -> Result<(), DeviceError> {
+        if y.len() != x.len() {
+            return Err(DeviceError::Shape(format!(
+                "RMSNorm expected y={} to match x={}",
+                x.len(),
+                y.len()
+            )));
+        }
+        if let Some(weight) = weight {
+            if weight.len() != x.len() {
+                return Err(DeviceError::Shape(format!(
+                    "RMSNorm expected {} weights, got {}",
+                    x.len(),
+                    weight.len()
+                )));
+            }
+        }
+        if x.is_empty() {
+            return Err(DeviceError::Shape("RMSNorm input cannot be empty".into()));
+        }
+        if !eps.is_finite() || eps < 0.0 {
+            return Err(DeviceError::Shape(format!(
+                "RMSNorm epsilon must be finite and non-negative, got {eps}"
+            )));
+        }
         vecops::rmsnorm(y, x, weight, eps);
+        Ok(())
     }
 
-    fn softmax(&self, v: &mut [f32]) {
+    fn softmax(&self, v: &mut [f32]) -> Result<(), DeviceError> {
+        if v.is_empty() {
+            return Err(DeviceError::Shape("softmax input cannot be empty".into()));
+        }
+        if v.iter().any(|value| value.is_nan()) {
+            return Err(DeviceError::Shape(
+                "softmax input cannot contain NaN".into(),
+            ));
+        }
         vecops::softmax(v);
+        Ok(())
     }
 
-    fn swiglu(&self, gate: &mut [f32], up: &[f32], limit: f32) {
+    fn causal_attention(
+        &self,
+        out: &mut [f32],
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        config: AttentionConfig,
+    ) -> Result<(), DeviceError> {
+        let AttentionConfig {
+            n_positions,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            scale,
+        } = config;
+        if n_positions == 0 {
+            return Err(DeviceError::Shape(
+                "causal attention requires at least one position".into(),
+            ));
+        }
+        if n_heads == 0 || n_kv_heads == 0 || head_dim == 0 {
+            return Err(DeviceError::Shape(format!(
+                "causal attention dimensions must be non-zero, got heads={n_heads} \
+                 kv_heads={n_kv_heads} head_dim={head_dim}"
+            )));
+        }
+        if !n_heads.is_multiple_of(n_kv_heads) {
+            return Err(DeviceError::Shape(format!(
+                "causal attention needs query heads divisible by kv heads, got \
+                 {n_heads} and {n_kv_heads}"
+            )));
+        }
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(DeviceError::Shape(format!(
+                "causal attention scale must be positive and finite, got {scale}"
+            )));
+        }
+
+        let elements = |heads: usize| {
+            n_positions
+                .checked_mul(heads)
+                .and_then(|n| n.checked_mul(head_dim))
+                .ok_or_else(|| {
+                    DeviceError::Shape(format!(
+                        "causal attention shape overflows: positions={n_positions} \
+                         heads={heads} head_dim={head_dim}"
+                    ))
+                })
+        };
+        let q_len = elements(n_heads)?;
+        let kv_len = elements(n_kv_heads)?;
+        if out.len() != q_len || q.len() != q_len || k.len() != kv_len || v.len() != kv_len {
+            return Err(DeviceError::Shape(format!(
+                "causal attention expected out={q_len} q={q_len} k={kv_len} v={kv_len}, \
+                 got out={} q={} k={} v={}",
+                out.len(),
+                q.len(),
+                k.len(),
+                v.len()
+            )));
+        }
+
+        let group = n_heads / n_kv_heads;
+        let score_bytes = n_positions
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| DeviceError::Shape("causal attention score bytes overflow".into()))?;
+        let mut scores = Vec::new();
+        scores
+            .try_reserve_exact(n_positions)
+            .map_err(|_| DeviceError::Allocation {
+                device: self.name(),
+                bytes: score_bytes,
+                purpose: "causal attention scores",
+            })?;
+        scores.resize(n_positions, 0.0f32);
+        for position in 0..n_positions {
+            for head in 0..n_heads {
+                let kv_head = head / group;
+                let q_start = (position * n_heads + head) * head_dim;
+                let query = &q[q_start..q_start + head_dim];
+
+                for (key_position, score) in scores[..=position].iter_mut().enumerate() {
+                    let k_start = (key_position * n_kv_heads + kv_head) * head_dim;
+                    let key = &k[k_start..k_start + head_dim];
+                    let dot: f64 = query
+                        .iter()
+                        .zip(key)
+                        .map(|(a, b)| *a as f64 * *b as f64)
+                        .sum();
+                    *score = (dot * scale as f64) as f32;
+                }
+                vecops::softmax(&mut scores[..=position]);
+
+                let out_start = (position * n_heads + head) * head_dim;
+                for dimension in 0..head_dim {
+                    let mut sum = 0.0f64;
+                    for (value_position, probability) in scores[..=position].iter().enumerate() {
+                        let v_index =
+                            (value_position * n_kv_heads + kv_head) * head_dim + dimension;
+                        sum += *probability as f64 * v[v_index] as f64;
+                    }
+                    out[out_start + dimension] = sum as f32;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn add_in_place(&self, output: &mut [f32], residual: &[f32]) -> Result<(), DeviceError> {
+        if output.len() != residual.len() {
+            return Err(DeviceError::Shape(format!(
+                "residual add expected output={} to match residual={}",
+                output.len(),
+                residual.len()
+            )));
+        }
+        for (value, residual) in output.iter_mut().zip(residual) {
+            *value += residual;
+        }
+        Ok(())
+    }
+
+    fn swiglu(&self, gate: &mut [f32], up: &[f32], limit: f32) -> Result<(), DeviceError> {
+        if gate.len() != up.len() {
+            return Err(DeviceError::Shape(format!(
+                "SwiGLU expected gate={} to match up={}",
+                gate.len(),
+                up.len()
+            )));
+        }
+        if !limit.is_finite() || limit < 0.0 {
+            return Err(DeviceError::Shape(format!(
+                "SwiGLU limit must be finite and non-negative, got {limit}"
+            )));
+        }
         vecops::swiglu(gate, up, limit);
+        Ok(())
     }
 
-    fn rope(&self, x: &mut [f32], cos: &[f32], sin: &[f32], inverse: bool) {
-        vecops::rope_apply(x, cos, sin, inverse);
+    fn rope(
+        &self,
+        x: &mut [f32],
+        cos: &[f32],
+        sin: &[f32],
+        layout: RopeLayout,
+        inverse: bool,
+    ) -> Result<(), DeviceError> {
+        let expected = cos
+            .len()
+            .checked_mul(2)
+            .ok_or_else(|| DeviceError::Shape("RoPE coordinate count overflows".into()))?;
+        if sin.len() != cos.len() || x.len() != expected {
+            return Err(DeviceError::Shape(format!(
+                "RoPE expected x={expected}, cos={} and sin={}, got x={} cos={} sin={}",
+                cos.len(),
+                cos.len(),
+                x.len(),
+                cos.len(),
+                sin.len()
+            )));
+        }
+        match layout {
+            RopeLayout::Interleaved => vecops::rope_apply(x, cos, sin, inverse),
+            RopeLayout::SplitHalf => vecops::rope_apply_split_half(x, cos, sin, inverse),
+        }
+        Ok(())
     }
 }
 
@@ -207,7 +481,12 @@ mod tests {
         let cpu = Cpu::new();
         let vals: Vec<i8> = (0..32).map(|i| (i % 5) as i8).collect();
         let bytes = q8_row(0.5, &vals);
-        let w = Weight { bytes: &bytes, kind: GgmlType(8), rows: 1, cols: 32 };
+        let w = Weight {
+            bytes: &bytes,
+            kind: GgmlType(8),
+            rows: 1,
+            cols: 32,
+        };
         let x = vec![1.0f32; 32];
         let expect: f32 = vals.iter().map(|v| 0.5 * *v as f32).sum();
 
@@ -217,7 +496,11 @@ mod tests {
 
         let mut y2 = [10.0f32];
         cpu.matvec_add(&mut y2, &x, &w, 2.0).unwrap();
-        assert_eq!(y2[0], 10.0 + expect * 2.0, "matvec_add must accumulate and scale");
+        assert_eq!(
+            y2[0],
+            10.0 + expect * 2.0,
+            "matvec_add must accumulate and scale"
+        );
     }
 
     /// An unsupported format is REFUSED with a message naming the device and the format.
@@ -227,7 +510,12 @@ mod tests {
         let cpu = Cpu::new();
         let bytes = vec![0u8; 256];
         // 23 = IQ4_XS, deliberately not implemented.
-        let w = Weight { bytes: &bytes, kind: GgmlType(23), rows: 1, cols: 256 };
+        let w = Weight {
+            bytes: &bytes,
+            kind: GgmlType(23),
+            rows: 1,
+            cols: 256,
+        };
         assert!(!cpu.supports(w.kind));
         let mut y = [0.0f32];
         let e = cpu.matvec(&mut y, &vec![0.0; 256], &w).unwrap_err();
@@ -240,7 +528,12 @@ mod tests {
     fn a_shape_mismatch_says_what_it_expected() {
         let cpu = Cpu::new();
         let bytes = q8_row(1.0, &[0i8; 32]);
-        let w = Weight { bytes: &bytes, kind: GgmlType(8), rows: 1, cols: 32 };
+        let w = Weight {
+            bytes: &bytes,
+            kind: GgmlType(8),
+            rows: 1,
+            cols: 32,
+        };
         let mut y = [0.0f32];
         let e = cpu.matvec(&mut y, &[0.0; 8], &w).unwrap_err();
         assert!(e.to_string().contains("1x32"), "got: {e}");
@@ -253,7 +546,12 @@ mod tests {
         let cpu = Cpu::new();
         let vals: Vec<i8> = (0..256).map(|i| ((i * 7) % 61) as i8 - 30).collect();
         let bytes = q8_row(0.125, &vals);
-        let w = Weight { bytes: &bytes, kind: GgmlType(8), rows: 8, cols: 32 };
+        let w = Weight {
+            bytes: &bytes,
+            kind: GgmlType(8),
+            rows: 8,
+            cols: 32,
+        };
         let x: Vec<f32> = (0..32).map(|i| ((i as f32) * 0.3).sin()).collect();
         let mut a = vec![0.0f32; 8];
         let mut b = vec![0.0f32; 8];
@@ -267,11 +565,225 @@ mod tests {
     #[test]
     fn supports_reports_the_formats_we_actually_decode() {
         let cpu = Cpu::new();
-        for code in [0u32, 8, 12, 13, 14, 30] {
+        for code in [0u32, 1, 8, 12, 13, 14, 30] {
             assert!(cpu.supports(GgmlType(code)), "should support {code}");
         }
         for code in [23u32, 16, 9999] {
             assert!(!cpu.supports(GgmlType(code)), "should refuse {code}");
         }
+    }
+
+    #[test]
+    fn rope_layout_is_explicitly_routed() {
+        let cpu = Cpu::new();
+        let (cos, sin) = ([0.0f32, 0.0], [1.0f32, 1.0]);
+
+        let mut interleaved = [1.0f32, 2.0, 3.0, 4.0];
+        cpu.rope(&mut interleaved, &cos, &sin, RopeLayout::Interleaved, false)
+            .unwrap();
+        assert_eq!(interleaved, [-2.0, 1.0, -4.0, 3.0]);
+
+        let mut split_half = [1.0f32, 2.0, 3.0, 4.0];
+        cpu.rope(&mut split_half, &cos, &sin, RopeLayout::SplitHalf, false)
+            .unwrap();
+        assert_eq!(split_half, [-3.0, -4.0, 1.0, 2.0]);
+
+        cpu.rope(&mut split_half, &cos, &sin, RopeLayout::SplitHalf, true)
+            .unwrap();
+        assert_eq!(split_half, [1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn causal_attention_matches_a_known_softmax_result() {
+        let cpu = Cpu::new();
+        let q = [1.0f32, 0.0, 1.0, 0.0];
+        let k = [0.0f32, 0.0, 3.0f32.ln(), 0.0];
+        let v = [2.0f32, 4.0, 6.0, 8.0];
+        let mut out = [0.0f32; 4];
+
+        let config = AttentionConfig {
+            n_positions: 2,
+            n_heads: 1,
+            n_kv_heads: 1,
+            head_dim: 2,
+            scale: 1.0,
+        };
+        cpu.causal_attention(&mut out, &q, &k, &v, config).unwrap();
+
+        // Position zero has one visible value. At position one the scores are
+        // [0, ln(3)], hence probabilities [1/4, 3/4].
+        let expected = [2.0f32, 4.0, 5.0, 7.0];
+        for (actual, expected) in out.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn causal_attention_masks_the_future_and_maps_gqa_groups_contiguously() {
+        let cpu = Cpu::new();
+        // Four query heads in two contiguous groups. Zero keys make every visible
+        // position equiprobable, isolating the causal mask and head mapping.
+        let q = [0.0f32; 8];
+        let k = [0.0f32; 4];
+        // [position][kv_head]: future values are deliberately very different.
+        let v = [1.0f32, 10.0, 3.0, 30.0];
+        let mut out = [f32::NAN; 8];
+
+        let config = AttentionConfig {
+            n_positions: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 1,
+            scale: 1.0,
+        };
+        cpu.causal_attention(&mut out, &q, &k, &v, config).unwrap();
+
+        assert_eq!(
+            out,
+            [
+                1.0, 1.0, 10.0, 10.0, // t=0: the future is excluded
+                2.0, 2.0, 20.0, 20.0, // t=1: mean of both visible positions
+            ]
+        );
+    }
+
+    #[test]
+    fn causal_attention_refuses_bad_shapes_before_touching_output() {
+        let cpu = Cpu::new();
+        let mut out = [123.0f32; 4];
+
+        let mut config = AttentionConfig {
+            n_positions: 0,
+            n_heads: 1,
+            n_kv_heads: 1,
+            head_dim: 1,
+            scale: 1.0,
+        };
+        let error = cpu
+            .causal_attention(&mut out, &[], &[], &[], config)
+            .unwrap_err();
+        assert!(error.to_string().contains("at least one position"));
+        assert_eq!(out, [123.0; 4]);
+
+        config = AttentionConfig {
+            n_positions: 1,
+            n_heads: 4,
+            n_kv_heads: 3,
+            head_dim: 1,
+            scale: 1.0,
+        };
+        let error = cpu
+            .causal_attention(&mut out, &[0.0; 4], &[0.0; 4], &[0.0; 4], config)
+            .unwrap_err();
+        assert!(error.to_string().contains("divisible"));
+        assert_eq!(out, [123.0; 4]);
+
+        config.n_kv_heads = 2;
+        let error = cpu
+            .causal_attention(&mut out, &[0.0; 3], &[0.0; 2], &[0.0; 2], config)
+            .unwrap_err();
+        assert!(error.to_string().contains("expected out=4 q=4 k=2 v=2"));
+        assert_eq!(out, [123.0; 4]);
+
+        config = AttentionConfig {
+            n_positions: 4,
+            n_heads: 1,
+            n_kv_heads: 1,
+            head_dim: 1,
+            scale: f32::NAN,
+        };
+        let error = cpu
+            .causal_attention(&mut out, &[0.0; 4], &[0.0; 4], &[0.0; 4], config)
+            .unwrap_err();
+        assert!(error.to_string().contains("positive and finite"));
+        assert_eq!(out, [123.0; 4]);
+    }
+
+    #[test]
+    fn dequantize_decodes_the_complete_weight_and_requires_exact_output_shape() {
+        let cpu = Cpu::new();
+        let bytes: Vec<u8> = [1.0f32, -2.5, 3.25]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let weight = Weight {
+            bytes: &bytes,
+            kind: GgmlType(0),
+            rows: 1,
+            cols: 3,
+        };
+
+        let mut out = [0.0f32; 3];
+        cpu.dequantize(&mut out, &weight).unwrap();
+        assert_eq!(out, [1.0, -2.5, 3.25]);
+
+        let mut wrong = [9.0f32; 2];
+        let error = cpu.dequantize(&mut wrong, &weight).unwrap_err();
+        assert!(error.to_string().contains("expected 3 floats, got 2"));
+        assert_eq!(wrong, [9.0; 2], "a refused decode must not touch output");
+    }
+
+    #[test]
+    fn dequantize_supports_f16_and_refuses_incomplete_storage() {
+        let cpu = Cpu::new();
+        let bits = [f16_bits(1.0), f16_bits(-2.0)];
+        let bytes: Vec<u8> = bits.into_iter().flat_map(u16::to_le_bytes).collect();
+        let weight = Weight {
+            bytes: &bytes,
+            kind: GgmlType(1),
+            rows: 1,
+            cols: 2,
+        };
+        let mut out = [0.0f32; 2];
+        cpu.dequantize(&mut out, &weight).unwrap();
+        assert_eq!(out, [1.0, -2.0]);
+
+        let incomplete = Weight {
+            bytes: &bytes[..3],
+            ..weight
+        };
+        let error = cpu.dequantize(&mut out, &incomplete).unwrap_err();
+        assert!(error.to_string().contains("needs 4 bytes, got 3"));
+    }
+
+    #[test]
+    fn shape_sensitive_small_ops_return_errors_instead_of_panicking() {
+        let cpu = Cpu::new();
+
+        let mut rms_out = [7.0f32; 2];
+        let error = cpu.rmsnorm(&mut rms_out, &[1.0], None, 1e-6).unwrap_err();
+        assert!(error.to_string().contains("RMSNorm"));
+        assert_eq!(rms_out, [7.0; 2]);
+
+        let mut gate = [3.0f32; 2];
+        let error = cpu.swiglu(&mut gate, &[1.0], 0.0).unwrap_err();
+        assert!(error.to_string().contains("SwiGLU"));
+        assert_eq!(gate, [3.0; 2]);
+
+        let mut residual_out = [3.0f32; 2];
+        let error = cpu.add_in_place(&mut residual_out, &[1.0]).unwrap_err();
+        assert!(error.to_string().contains("residual add"));
+        assert_eq!(residual_out, [3.0; 2]);
+
+        let error = cpu.softmax(&mut []).unwrap_err();
+        assert!(error.to_string().contains("softmax input cannot be empty"));
+        let mut nan_logits = [f32::NAN, 0.0];
+        let error = cpu.softmax(&mut nan_logits).unwrap_err();
+        assert!(error.to_string().contains("cannot contain NaN"));
+        assert!(nan_logits[0].is_nan());
+        assert_eq!(nan_logits[1], 0.0);
+
+        let mut coordinates = [1.0f32; 4];
+        let error = cpu
+            .rope(
+                &mut coordinates,
+                &[1.0, 1.0],
+                &[0.0],
+                RopeLayout::SplitHalf,
+                false,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("RoPE"));
+        assert_eq!(coordinates, [1.0; 4]);
     }
 }

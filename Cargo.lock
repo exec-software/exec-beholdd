@@ -52,7 +52,6 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "beholdd-core",
- "beholdd-kernel",
  "serde_json",
  "thiserror",
 ]
@@ -71,9 +70,7 @@ name = "beholdd-memory"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "beholdd-core",
  "beholdd-format",
- "thiserror",
 ]
 
 [[package]]
@@ -84,7 +81,7 @@ dependencies = [
  "beholdd-backend",
  "beholdd-core",
  "beholdd-format",
- "beholdd-kernel",
+ "beholdd-memory",
  "thiserror",
 ]
 

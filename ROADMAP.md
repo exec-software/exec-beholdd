@@ -56,9 +56,21 @@ checkpoint, cross-checked three ways. Reproduces the two-pread expert geometry.
   rather than the architecture being hard.
 - `beholdd-memory` — resident loading only. No streaming yet.
 
-**Gate M1.1** — a single block's output matches an f64 NumPy transcription of the
-reference on real checkpoint bytes, to ~1e-6 relative. This is the ladder that made the
-DeepSeek-V4 engine trustworthy and it is not optional.
+**Gate M1.1 — PASSED.** Four positions through block 0 match an independent f64 NumPy
+transcription on the real Qwen3-Coder-30B-A3B Q8_0 checkpoint. All 32 routed-expert
+selections are exact; routing weights differ by at most 6.85e-7; the final hidden state
+differs by 8.56e-7 relative L2 and 9.54e-7 maximum absolute. The checked path includes
+per-head QK-norm, split-half/NEOX RoPE, causal GQA, full-softmax → stable-top-k →
+renormalise routing, and demand-loading each selected expert as one positional read.
+Checkpoint: `Qwen3-Coder-30B-A3B-Instruct-Q8_0.gguf`, SHA-256
+`a4a0207f4653bfece73d9818c83acf714f5593525fe3aab7026347fd73090fcc`.
+
+```sh
+python3 tools/qwen3moe_ref.py <model.gguf> /tmp/qwen-ref.bin 4
+cargo run -p beholdd-model --release --example block -- <model.gguf> /tmp/qwen-rust.bin 4
+python3 tools/compare_block.py /tmp/qwen-ref.bin /tmp/qwen-rust.bin
+```
+
 **Gate M1.2** — greedy decode of a fixed prompt produces coherent text.
 **Gate M1.3** — the same prompt gives byte-identical logits across two runs. A
 non-deterministic engine cannot be bisected.

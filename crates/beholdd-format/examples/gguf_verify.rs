@@ -12,8 +12,8 @@
 use std::collections::BTreeMap;
 
 use anyhow::Result;
+use beholdd_core::ggml_block_geometry;
 use beholdd_format::Gguf;
-use beholdd_kernel::kquant::block_geometry;
 
 fn main() -> Result<()> {
     let path = std::env::args().nth(1).unwrap_or_else(|| {
@@ -29,26 +29,28 @@ fn main() -> Result<()> {
 
     for name in g.names() {
         let t = g.get(name).unwrap();
-        let ty = t.kind.name();
-        match block_geometry(t.kind.0) {
+        let ty = t.kind().name();
+        match ggml_block_geometry(t.kind().0) {
             None => *unsupported.entry(ty).or_default() += 1,
             Some((elems, bytes)) => {
-                let n = t.numel();
+                let Some(n) = t.numel() else {
+                    bad.push(format!("{name}: element count overflows"));
+                    continue;
+                };
                 if n % elems as u64 != 0 {
-                    bad.push(format!("{name}: {n} elements is not whole blocks of {elems}"));
+                    bad.push(format!(
+                        "{name}: {n} elements is not whole blocks of {elems}"
+                    ));
                     continue;
                 }
                 let want = n / elems as u64 * bytes as u64;
-                // The LAST tensor's length is inferred from end-of-file, so it can carry
-                // trailing padding. Everything else must match exactly.
-                if t.nbytes == want {
+                if t.nbytes() == want {
                     *ok.entry(ty).or_default() += 1;
-                } else if t.nbytes > want && t.nbytes - want < 4096 {
-                    *ok.entry(format!("{ty} (padded tail)")).or_default() += 1;
                 } else {
                     bad.push(format!(
                         "{name}: {ty} {:?} -> want {want} bytes, file says {}",
-                        t.dims, t.nbytes
+                        t.dims(),
+                        t.nbytes()
                     ));
                 }
             }

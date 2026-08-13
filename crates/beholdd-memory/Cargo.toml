@@ -7,6 +7,4 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-thiserror.workspace = true
-beholdd-core = { path = "../beholdd-core" }
 beholdd-format = { path = "../beholdd-format" }
