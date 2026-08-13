@@ -83,8 +83,21 @@ cargo run -p beholdd-model --release --example decode -- \
   <model.gguf> 4 "The capital of France is"
 ```
 
-**Gate M1.3** — the same prompt gives byte-identical logits across two runs. A
-non-deterministic engine cannot be bisected.
+**Gate M1.3 — PASSED.** Two fresh release processes on commit `bf04468` evaluated the
+same M1.2 prompt against the checkpoint above and emitted all four `[4, 151936]` `f32`
+logit rows as versioned little-endian artifacts. Both 2,431,092-byte files have SHA-256
+`efe7862a0891c286db3686fb18221fe2187b1821652d849caa4401a981290475`. The comparator
+validates the prompt and generated IDs, finite logits, each lower-ID-stable argmax, exact
+shape and envelope before requiring whole-file byte equality. The checkpoint's SHA-256
+is the M1.1 value above.
+
+```sh
+cargo run -p beholdd-model --release --example decode -- \
+  <model.gguf> 4 "The capital of France is" --logits-out /tmp/run-a.bin
+cargo run -p beholdd-model --release --example decode -- \
+  <model.gguf> 4 "The capital of France is" --logits-out /tmp/run-b.bin
+python3 tools/compare_logits.py /tmp/run-a.bin /tmp/run-b.bin
+```
 
 ---
 
