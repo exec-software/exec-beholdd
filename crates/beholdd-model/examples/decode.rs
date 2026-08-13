@@ -3,7 +3,7 @@
 //! The Qwen2 tokenizer is loaded from the same GGUF as the model. This example accepts a
 //! plain completion prompt; it does not interpret the checkpoint's Jinja chat template.
 //!
-//! usage: cargo run -p beholdd-model --release --example decode -- <model.gguf> <new_tokens> <prompt text> [--logits-out <path>]
+//! usage: cargo run -p beholdd-model --release --example decode -- <model.gguf> <new_tokens> <prompt text> [--logits-out <path>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>]
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -11,9 +11,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
-use beholdd_backend::cpu::Cpu;
+use beholdd_backend::{cpu::Cpu, Device};
 use beholdd_format::Gguf;
-use beholdd_memory::ResidentSource;
+use beholdd_memory::{CacheConfig, StreamingSource};
 use beholdd_model::{DecodeOutput, Qwen2Tokenizer, Qwen3Moe};
 
 const LOGITS_MAGIC: &[u8; 8] = b"BHDLOGIT";
@@ -21,36 +21,55 @@ const LOGITS_FOOTER_MAGIC: &[u8; 8] = b"BHDLEND!";
 const LOGITS_VERSION: u16 = 1;
 const LOGITS_HEADER_LEN: u16 = 64;
 const LOGITS_SCALAR_F32: u32 = 1;
+const USAGE: &str = "usage: decode <model.gguf> <new_tokens> <prompt text> [--logits-out <path>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>]";
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let model_path = args
-        .next()
-        .context("usage: decode <model.gguf> <new_tokens> <prompt text> [--logits-out <path>]")?;
+    let model_path = args.next().context(USAGE)?;
     let max_new_tokens: usize = args
         .next()
-        .context("usage: decode <model.gguf> <new_tokens> <prompt text> [--logits-out <path>]")?
+        .context(USAGE)?
         .parse()
         .context("new_tokens must be a non-negative integer")?;
-    let prompt_text = args
-        .next()
-        .context("usage: decode <model.gguf> <new_tokens> <prompt text> [--logits-out <path>]")?;
-    let logits_path = match args.next() {
-        None => None,
-        Some(flag) if flag == "--logits-out" => Some(
-            args.next()
-                .context("--logits-out requires an output path")?,
-        ),
-        Some(other) => {
-            bail!("unexpected argument {other:?}; prompt text must be one quoted argument")
+    let prompt_text = args.next().context(USAGE)?;
+    let mut logits_path = None;
+    let mut pinned_cache_bytes = None;
+    let mut demand_cache_bytes = None;
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--logits-out" => set_once(
+                &mut logits_path,
+                option_value(&mut args, "--logits-out")?,
+                "--logits-out",
+            )?,
+            "--pinned-cache-bytes" => set_once(
+                &mut pinned_cache_bytes,
+                parse_byte_count(
+                    &option_value(&mut args, "--pinned-cache-bytes")?,
+                    "--pinned-cache-bytes",
+                )?,
+                "--pinned-cache-bytes",
+            )?,
+            "--demand-cache-bytes" => set_once(
+                &mut demand_cache_bytes,
+                parse_byte_count(
+                    &option_value(&mut args, "--demand-cache-bytes")?,
+                    "--demand-cache-bytes",
+                )?,
+                "--demand-cache-bytes",
+            )?,
+            _ => {
+                bail!("unexpected argument {flag:?}; prompt text must be one quoted argument; {USAGE}")
+            }
         }
-    };
-    if args.next().is_some() {
-        bail!("usage: decode <model.gguf> <new_tokens> <prompt text> [--logits-out <path>]");
     }
     if let Some(path) = &logits_path {
         refuse_existing_output(Path::new(path))?;
     }
+    let cache_config = CacheConfig::new(
+        pinned_cache_bytes.unwrap_or(0),
+        demand_cache_bytes.unwrap_or(0),
+    )?;
 
     let checkpoint = Gguf::open(&model_path)?;
     let tokenizer = Qwen2Tokenizer::from_gguf(&checkpoint)?;
@@ -59,9 +78,12 @@ fn main() -> Result<()> {
         anyhow::bail!("prompt tokenized to an empty sequence");
     }
     let model = Qwen3Moe::load(&checkpoint)?;
-    let weights = ResidentSource::new(&checkpoint);
+    let weights = StreamingSource::new(&checkpoint, cache_config);
+    let device = Cpu::new();
     let started = Instant::now();
-    let output = model.greedy_decode(&Cpu::new(), &weights, &prompt, max_new_tokens)?;
+    let output = model.greedy_decode(&device, &weights, &prompt, max_new_tokens)?;
+    let elapsed = started.elapsed();
+    let cache_stats = weights.stats()?;
     if let Some(path) = &logits_path {
         write_logits_artifact(Path::new(path), &output)?;
     }
@@ -81,11 +103,47 @@ fn main() -> Result<()> {
     }
     let decoded = tokenizer.decode_bytes(&output.generated, false)?;
     println!("  text:       {:?}", String::from_utf8_lossy(&decoded));
-    println!("  elapsed: {:.2}s", started.elapsed().as_secs_f64());
+    println!("  device:     {}", device.name());
+    println!("  elapsed:    {:.2}s", elapsed.as_secs_f64());
+    println!(
+        "  weight I/O: {} bytes in {} misses; {} / {} requests hit ({:.2}%)",
+        cache_stats.read_bytes(),
+        cache_stats.misses(),
+        cache_stats.hits(),
+        cache_stats.requests(),
+        cache_stats.hit_rate() * 100.0
+    );
+    println!(
+        "  cache:      {} / {} bytes retained ({} pinned, {} demand, {} evictions)",
+        cache_stats.cached_bytes(),
+        cache_config.total_bytes(),
+        cache_stats.pinned_bytes(),
+        cache_stats.demand_bytes(),
+        cache_stats.evictions()
+    );
     if let Some(path) = logits_path {
         println!("  wrote exact logits: {path}");
     }
     Ok(())
+}
+
+fn option_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
+    args.next()
+        .with_context(|| format!("{flag} requires a value; {USAGE}"))
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<()> {
+    if slot.is_some() {
+        bail!("{flag} was provided more than once");
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn parse_byte_count(value: &str, flag: &str) -> Result<u64> {
+    value
+        .parse()
+        .with_context(|| format!("{flag} must be a non-negative integer byte count, got {value:?}"))
 }
 
 fn refuse_existing_output(path: &Path) -> Result<()> {
@@ -404,5 +462,22 @@ mod tests {
         invalid.generated[0] = 0;
         invalid.tokens[2] = 0;
         assert!(validate_decode_output(&invalid).is_err());
+    }
+
+    #[test]
+    fn cache_byte_options_are_strict_and_do_not_wrap() {
+        assert_eq!(parse_byte_count("0", "--cache").unwrap(), 0);
+        assert_eq!(
+            parse_byte_count(&u64::MAX.to_string(), "--cache").unwrap(),
+            u64::MAX
+        );
+        assert!(parse_byte_count("-1", "--cache").is_err());
+        assert!(parse_byte_count("1GiB", "--cache").is_err());
+
+        let mut value = None;
+        set_once(&mut value, 1u64, "--cache").unwrap();
+        assert_eq!(value, Some(1));
+        assert!(set_once(&mut value, 2, "--cache").is_err());
+        assert_eq!(value, Some(1));
     }
 }

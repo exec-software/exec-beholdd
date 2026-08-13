@@ -9,7 +9,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use beholdd_backend::{AttentionConfig, Device, IncrementalAttentionConfig, RopeLayout, Weight};
 use beholdd_core::ggml_block_geometry;
 use beholdd_format::GgmlType;
-use beholdd_memory::{ResidentWeight, WeightSource};
+use beholdd_memory::{ResidentWeight, WeightAccess, WeightSource};
 
 use super::{Bound, Qwen3Moe};
 
@@ -956,7 +956,7 @@ impl Qwen3Moe {
     ) -> Result<ResidentTensor> {
         let nbytes = encoded_matrix_bytes(bound.tensor.kind(), bound.rows, bound.cols)?;
         let storage = source
-            .load_range(&bound.tensor, 0..nbytes)
+            .load_range(&bound.tensor, 0..nbytes, WeightAccess::Cyclic)
             .with_context(|| format!("loading {label}"))?;
         Ok(ResidentTensor {
             storage,
@@ -1002,7 +1002,7 @@ impl Qwen3Moe {
             .checked_add(row_bytes)
             .with_context(|| format!("{label} row end overflows"))?;
         let storage = source
-            .load_range(&bound.tensor, start..end)
+            .load_range(&bound.tensor, start..end, WeightAccess::Demand)
             .with_context(|| format!("loading {label} row {row}"))?;
         Ok(ResidentTensor {
             storage,
@@ -1033,7 +1033,7 @@ impl Qwen3Moe {
             .checked_add(stride)
             .with_context(|| format!("{label} {expert} end overflows"))?;
         let storage = source
-            .load_range(&bound.tensor, start..end)
+            .load_range(&bound.tensor, start..end, WeightAccess::Demand)
             .with_context(|| format!("loading {label} {expert}"))?;
         Ok(ResidentTensor {
             storage,
@@ -1182,7 +1182,7 @@ mod tests {
 
     use beholdd_backend::cpu::Cpu;
     use beholdd_format::{CheckpointId, Gguf, GgufTensor};
-    use beholdd_memory::ResidentSource;
+    use beholdd_memory::{CacheConfig, ResidentSource, StreamingSource};
 
     use super::*;
 
@@ -1200,11 +1200,12 @@ mod tests {
             &self,
             tensor: &GgufTensor,
             range: std::ops::Range<u64>,
+            access: WeightAccess,
         ) -> Result<ResidentWeight> {
             if tensor.offset() == self.refused_offset {
                 bail!("injected tensor load failure at offset {}", tensor.offset());
             }
-            self.inner.load_range(tensor, range)
+            self.inner.load_range(tensor, range, access)
         }
     }
 
@@ -1555,6 +1556,35 @@ mod tests {
             error.contains("exceeding checkpoint context"),
             "got: {error}"
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn streamed_decode_is_bit_identical_and_respects_both_cache_limits() {
+        let dir = tempdir("streamed-decode");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint_layers(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let model = Qwen3Moe::load(&checkpoint).unwrap();
+        let direct = ResidentSource::new(&checkpoint);
+        let config = CacheConfig::new(128, 128).unwrap();
+        let streamed = StreamingSource::new(&checkpoint, config);
+        let device = Cpu::new();
+
+        let expected = model.greedy_decode(&device, &direct, &[0, 1], 3).unwrap();
+        let actual = model.greedy_decode(&device, &streamed, &[0, 1], 3).unwrap();
+
+        assert_eq!(actual, expected);
+        let stats = streamed.stats().unwrap();
+        assert!(
+            stats.hits() > 0,
+            "the integration run must exercise cache hits"
+        );
+        assert!(stats.read_bytes() > stats.cached_bytes());
+        assert!(stats.pinned_bytes() <= config.pinned_bytes());
+        assert!(stats.demand_bytes() <= config.demand_bytes());
+        assert!(stats.cached_bytes() <= config.total_bytes());
+        assert_eq!(stats.hits() + stats.misses(), stats.requests());
         std::fs::remove_dir_all(dir).ok();
     }
 

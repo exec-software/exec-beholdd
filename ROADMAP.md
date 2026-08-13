@@ -115,6 +115,15 @@ so.
 resident bytes, and refuses to start on a rotational or network-backed checkpoint without
 an explicit override.
 
+> Status: M2's exact-byte source seam is active. Cyclic weight reads fill a strictly
+> bounded pinned prefix; embedding rows and routed experts use a separately bounded LRU;
+> oversized reads bypass without evicting useful entries. Shared immutable handles make
+> cache hits zero-copy, and the decode path reports request, hit, read-byte, retained-byte
+> and eviction counters. A synthetic multi-step decode is bit-identical through direct
+> and cached sources. No M2 gate is claimed yet: the real larger-than-memory run,
+> resident-vs-streamed checkpoint comparison, prefetch/O_DIRECT, storage safety probe and
+> measured RSS/throughput evidence remain open.
+
 ---
 
 ## M3 — Serving
