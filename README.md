@@ -10,10 +10,11 @@ Developed in-house, for in-house use: daily development work both local and host
 embedded in game projects, and as the substrate for our transformer research and for Liz.
 Intended to be open-sourced once it has earned it.
 
-**Status: M1.** The storage formats and CPU arithmetic are implemented, and one real
-Qwen3-MoE block agrees with an independent f64 oracle to 8.56e-7 relative L2. Nothing
-here serves traffic yet; the previous generation (`exec-bog`) continues to do that while
-this is built.
+**Status: M1.** The storage formats and CPU arithmetic are implemented; one real
+Qwen3-MoE block agrees with an independent f64 oracle to 8.56e-7 relative L2, and the
+full 48-layer model now greedily decodes coherent text with incremental KV caches.
+Nothing here serves traffic yet; the previous generation (`exec-bog`) continues to do
+that while this is built.
 
 ---
 

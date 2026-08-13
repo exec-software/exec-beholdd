@@ -1,11 +1,12 @@
 //! Correctness-first execution of one Qwen3-MoE block.
 //!
 //! This is the M1 path: a [`WeightSource`] supplies exact encoded tensor slices and every
-//! arithmetic operation goes through [`Device`]. The resident source used by the gate
-//! has no cache or scheduler; M2 can provide those policies behind the same source seam.
+//! arithmetic operation goes through [`Device`]. Full forwards remain the correctness
+//! reference; greedy decoding retains post-RoPE keys and values in explicit per-layer
+//! caches while leaving weight residency and scheduling behind the source seam.
 
 use anyhow::{anyhow, bail, Context, Result};
-use beholdd_backend::{AttentionConfig, Device, RopeLayout, Weight};
+use beholdd_backend::{AttentionConfig, Device, IncrementalAttentionConfig, RopeLayout, Weight};
 use beholdd_core::ggml_block_geometry;
 use beholdd_format::GgmlType;
 use beholdd_memory::{ResidentWeight, WeightSource};
@@ -34,6 +35,186 @@ pub struct BlockOutput {
     pub expert_weights: Vec<f32>,
     /// Block output hidden states, position-major.
     pub hidden: Vec<f32>,
+}
+
+/// Observable result of a complete model forward pass.
+///
+/// `hidden` contains the last block's residual stream before the final RMSNorm. `logits`
+/// contains only the final position's vocabulary row: earlier rows cannot affect the
+/// next-token choice and retaining them would require `positions * vocabulary` memory.
+/// Keeping the last row alongside the hidden state makes the model-stack boundary
+/// independently testable without imposing a sampling policy on callers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForwardOutput {
+    /// Number of input positions.
+    pub n_positions: usize,
+    /// Hidden width.
+    pub dim: usize,
+    /// Vocabulary width of each logits row.
+    pub vocab: usize,
+    /// Input token IDs, one per position.
+    pub tokens: Vec<u32>,
+    /// Last block's residual stream, position-major.
+    pub hidden: Vec<f32>,
+    /// Final-normalised language-model logits for the last position.
+    pub logits: Vec<f32>,
+}
+
+impl ForwardOutput {
+    /// Logits for the last input position.
+    pub fn last_logits(&self) -> Option<&[f32]> {
+        if self.n_positions == 0 || self.vocab == 0 || self.logits.len() != self.vocab {
+            return None;
+        }
+        Some(&self.logits)
+    }
+
+    /// Deterministic greedy choice for the last input position.
+    ///
+    /// Equal logits choose the lower token ID. Non-finite logits are refused rather
+    /// than allowing `total_cmp` to turn a corrupted model state into a plausible token.
+    pub fn greedy_token(&self) -> Result<u32> {
+        let logits = self
+            .last_logits()
+            .context("forward output has no complete final logits row")?;
+        greedy_token(logits)
+    }
+}
+
+/// Result of correctness-first greedy decoding.
+///
+/// The prompt is evaluated once and subsequent tokens use per-layer `f32` KV caches.
+/// The cache is an execution detail: the observable token and per-step-logit contract
+/// remains suitable for deterministic replay and comparison with full-prefix forwards.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodeOutput {
+    /// Number of prompt tokens at the start of `tokens`.
+    pub prompt_len: usize,
+    /// Vocabulary width of each row in `step_logits`.
+    pub vocab: usize,
+    /// Prompt followed by generated tokens.
+    pub tokens: Vec<u32>,
+    /// One selected token per decode step.
+    pub generated: Vec<u32>,
+    /// Logits used for each greedy choice, step-major.
+    pub step_logits: Vec<f32>,
+}
+
+impl DecodeOutput {
+    /// Logits used to choose decode step `step`.
+    pub fn logits_for_step(&self, step: usize) -> Option<&[f32]> {
+        if step >= self.generated.len() {
+            return None;
+        }
+        let start = step.checked_mul(self.vocab)?;
+        let end = start.checked_add(self.vocab)?;
+        self.step_logits.get(start..end)
+    }
+}
+
+struct LayerOutput {
+    experts: Vec<usize>,
+    expert_weights: Vec<f32>,
+}
+
+#[derive(Debug, Default)]
+struct LayerKvCache {
+    keys: Vec<f32>,
+    values: Vec<f32>,
+    n_positions: usize,
+}
+
+impl LayerKvCache {
+    fn validate_shape(&self, expected_positions: usize, kv_width: usize) -> Result<()> {
+        if self.n_positions != expected_positions {
+            bail!(
+                "layer KV cache has {} positions, expected {expected_positions}",
+                self.n_positions
+            );
+        }
+        let expected_len = checked_product(expected_positions, kv_width, "layer KV cache")?;
+        if self.keys.len() != expected_len || self.values.len() != expected_len {
+            bail!(
+                "layer KV cache at {expected_positions} positions needs {expected_len} key and value elements, got {} and {}",
+                self.keys.len(),
+                self.values.len()
+            );
+        }
+        Ok(())
+    }
+
+    fn append(
+        &mut self,
+        keys: &[f32],
+        values: &[f32],
+        n_new_positions: usize,
+        kv_width: usize,
+        context: usize,
+    ) -> Result<()> {
+        self.validate_shape(self.n_positions, kv_width)?;
+        let new_len = checked_product(n_new_positions, kv_width, "new KV cache chunk")?;
+        if keys.len() != new_len || values.len() != new_len {
+            bail!(
+                "new KV cache chunk needs {new_len} key and value elements, got {} and {}",
+                keys.len(),
+                values.len()
+            );
+        }
+        let end = self
+            .n_positions
+            .checked_add(n_new_positions)
+            .context("KV cache position count overflows")?;
+        if end > context {
+            bail!("KV cache needs {end} positions, exceeding checkpoint context {context}");
+        }
+        let grown_len = checked_product(end, kv_width, "grown KV cache")?;
+        let appended_len = self
+            .keys
+            .len()
+            .checked_add(new_len)
+            .context("grown KV cache element count overflows")?;
+        if appended_len != grown_len {
+            bail!(
+                "grown KV cache shape mismatch: append reaches {appended_len} elements, expected {grown_len}"
+            );
+        }
+        // Reserve both buffers before changing their lengths. If the second reserve
+        // fails, the first buffer may retain extra capacity, but its logical contents
+        // and every shape invariant remain unchanged, so retrying is safe.
+        self.keys.try_reserve_exact(new_len).map_err(|error| {
+            anyhow!("cannot reserve {new_len} f32 values for key cache: {error}")
+        })?;
+        self.values.try_reserve_exact(new_len).map_err(|error| {
+            anyhow!("cannot reserve {new_len} f32 values for value cache: {error}")
+        })?;
+        self.keys.extend_from_slice(keys);
+        self.values.extend_from_slice(values);
+        self.n_positions = end;
+        Ok(())
+    }
+
+    fn rollback(&mut self, n_positions: usize, len: usize) {
+        self.keys.truncate(len);
+        self.values.truncate(len);
+        self.n_positions = n_positions;
+    }
+}
+
+#[derive(Debug)]
+struct DecodeCache {
+    layers: Vec<LayerKvCache>,
+    n_positions: usize,
+}
+
+impl DecodeCache {
+    fn new(n_layers: usize) -> Result<Self> {
+        let mut layers = reserved_vec(n_layers, "decode layer caches")?;
+        layers.extend((0..n_layers).map(|_| LayerKvCache::default()));
+        Ok(Self {
+            layers,
+            n_positions: 0,
+        })
+    }
 }
 
 struct ResidentTensor {
@@ -139,11 +320,8 @@ impl Qwen3Moe {
 
     /// Run one complete block using weights supplied independently of model semantics.
     ///
-    /// This is the correctness reference for Gate M1.1, not the eventual streaming
-    /// scheduler. The input activations are real embedding rows from the weight source;
-    /// positions use causal grouped-query attention, and Qwen's split-half/NEOX RoPE is
-    /// selected explicitly. Positions are numbered from zero; KV-cache decode and a
-    /// non-zero starting position arrive with the full-model path in Gate M1.2.
+    /// This preserves the M1.1 block probe: input activations are real embedding rows,
+    /// and the result exposes routing as well as the residual stream.
     pub fn forward_block(
         &self,
         device: &dyn Device,
@@ -151,6 +329,208 @@ impl Qwen3Moe {
         layer_index: usize,
         tokens: &[u32],
     ) -> Result<BlockOutput> {
+        self.validate_execution(device, weights, tokens, "a block forward")?;
+        let mut hidden = self.embed_tokens(device, weights, tokens)?;
+        let routes = self.forward_layer(device, weights, layer_index, tokens.len(), &mut hidden)?;
+        Ok(BlockOutput {
+            n_positions: tokens.len(),
+            dim: self.cfg.dim,
+            top_k: self.cfg.n_experts_used,
+            tokens: copy_slice(tokens, "output token IDs")?,
+            experts: routes.experts,
+            expert_weights: routes.expert_weights,
+            hidden,
+        })
+    }
+
+    /// Run embeddings, every transformer block, final RMSNorm, and the language-model
+    /// head for a non-empty token sequence.
+    pub fn forward(
+        &self,
+        device: &dyn Device,
+        weights: &dyn WeightSource,
+        tokens: &[u32],
+    ) -> Result<ForwardOutput> {
+        self.validate_execution(device, weights, tokens, "a full forward")?;
+        let n_positions = tokens.len();
+        let mut hidden = self.embed_tokens(device, weights, tokens)?;
+        for layer_index in 0..self.layers.len() {
+            self.forward_layer(device, weights, layer_index, n_positions, &mut hidden)
+                .with_context(|| format!("executing transformer layer {layer_index}"))?;
+        }
+        let logits = self.project_logits(device, weights, n_positions, &hidden)?;
+        Ok(ForwardOutput {
+            n_positions,
+            dim: self.cfg.dim,
+            vocab: self.cfg.vocab,
+            tokens: copy_slice(tokens, "forward token IDs")?,
+            hidden,
+            logits,
+        })
+    }
+
+    /// Greedily append exactly `max_new_tokens` token IDs.
+    ///
+    /// This is the deterministic correctness path for Gate M1.2. It intentionally has
+    /// no EOS policy or tokenizer dependency: callers decide how many IDs to request and
+    /// how to turn them into text. Each choice and the exact logits that produced it are
+    /// returned for Gate M1.3 reproducibility checks.
+    pub fn greedy_decode(
+        &self,
+        device: &dyn Device,
+        weights: &dyn WeightSource,
+        prompt: &[u32],
+        max_new_tokens: usize,
+    ) -> Result<DecodeOutput> {
+        if prompt.is_empty() {
+            bail!("greedy decode requires at least one prompt token");
+        }
+        self.validate_execution(device, weights, prompt, "greedy decode")?;
+        let final_len = prompt
+            .len()
+            .checked_add(max_new_tokens)
+            .context("decode token count overflows")?;
+        // The final generated ID is selected from the last evaluated position but is
+        // not itself evaluated. Thus N generated tokens require only N-1 positions
+        // beyond the prompt and a context-length prompt may still select one token.
+        let evaluated_len = final_len.saturating_sub(usize::from(max_new_tokens > 0));
+        if evaluated_len > self.cfg.context {
+            bail!(
+                "prompt plus {max_new_tokens} generated tokens needs {evaluated_len} evaluated positions, exceeding checkpoint context {}",
+                self.cfg.context
+            );
+        }
+
+        let mut tokens = reserved_vec(final_len, "decoded token IDs")?;
+        tokens.extend_from_slice(prompt);
+        let mut generated = reserved_vec(max_new_tokens, "generated token IDs")?;
+        let logits_len = checked_product(max_new_tokens, self.cfg.vocab, "decode logits")?;
+        let mut step_logits = reserved_vec(logits_len, "decode logits")?;
+
+        if max_new_tokens == 0 {
+            return Ok(DecodeOutput {
+                prompt_len: prompt.len(),
+                vocab: self.cfg.vocab,
+                tokens,
+                generated,
+                step_logits,
+            });
+        }
+
+        let mut cache = DecodeCache::new(self.layers.len())?;
+        let mut output = self
+            .forward_cached_chunk(device, weights, prompt, &mut cache)
+            .context("prefilling greedy-decode KV cache")?;
+        for step in 0..max_new_tokens {
+            let logits = output
+                .last_logits()
+                .context("cached forward did not produce a final logits row")?;
+            let token = greedy_token(logits)
+                .with_context(|| format!("selecting greedy token at step {step}"))?;
+            step_logits.extend_from_slice(logits);
+            generated.push(token);
+            tokens.push(token);
+            if step + 1 < max_new_tokens {
+                output = self
+                    .forward_cached_chunk(device, weights, &[token], &mut cache)
+                    .with_context(|| format!("running cached greedy decode step {}", step + 1))?;
+            }
+        }
+
+        Ok(DecodeOutput {
+            prompt_len: prompt.len(),
+            vocab: self.cfg.vocab,
+            tokens,
+            generated,
+            step_logits,
+        })
+    }
+
+    fn forward_cached_chunk(
+        &self,
+        device: &dyn Device,
+        weights: &dyn WeightSource,
+        tokens: &[u32],
+        cache: &mut DecodeCache,
+    ) -> Result<ForwardOutput> {
+        self.validate_execution(device, weights, tokens, "a cached forward")?;
+        if cache.layers.len() != self.layers.len() {
+            bail!(
+                "decode cache has {} layers, model has {}",
+                cache.layers.len(),
+                self.layers.len()
+            );
+        }
+        let position_start = cache.n_positions;
+        let position_end = position_start
+            .checked_add(tokens.len())
+            .context("cached forward position range overflows")?;
+        if position_end > self.cfg.context {
+            bail!(
+                "cached forward needs {position_end} positions, exceeding checkpoint context {}",
+                self.cfg.context
+            );
+        }
+        let kv_width = checked_product(
+            self.cfg.n_kv_heads,
+            self.cfg.head_dim,
+            "cached key/value width",
+        )?;
+        for (layer_index, layer_cache) in cache.layers.iter().enumerate() {
+            layer_cache
+                .validate_shape(position_start, kv_width)
+                .with_context(|| format!("validating transformer layer {layer_index} KV cache"))?;
+        }
+
+        let checkpoint_len = checked_product(position_start, kv_width, "KV cache checkpoint")?;
+        let result = (|| {
+            let n_positions = tokens.len();
+            let mut hidden = self.embed_tokens(device, weights, tokens)?;
+            for (layer_index, layer_cache) in cache.layers.iter_mut().enumerate() {
+                self.forward_layer_cached(
+                    device,
+                    weights,
+                    layer_index,
+                    n_positions,
+                    position_start,
+                    &mut hidden,
+                    layer_cache,
+                )
+                .with_context(|| format!("executing cached transformer layer {layer_index}"))?;
+            }
+            let logits = self.project_logits(device, weights, n_positions, &hidden)?;
+            Ok(ForwardOutput {
+                n_positions,
+                dim: self.cfg.dim,
+                vocab: self.cfg.vocab,
+                tokens: copy_slice(tokens, "cached forward token IDs")?,
+                hidden,
+                logits,
+            })
+        })();
+
+        match result {
+            Ok(output) => {
+                cache.n_positions = position_end;
+                Ok(output)
+            }
+            Err(error) => {
+                for layer_cache in &mut cache.layers {
+                    layer_cache.rollback(position_start, checkpoint_len);
+                }
+                cache.n_positions = position_start;
+                Err(error)
+            }
+        }
+    }
+
+    fn validate_execution(
+        &self,
+        device: &dyn Device,
+        weights: &dyn WeightSource,
+        tokens: &[u32],
+        operation: &str,
+    ) -> Result<()> {
         if weights.checkpoint_id() != self.checkpoint_id {
             bail!(
                 "qwen3moe model was bound to checkpoint {:?}, but weight source is checkpoint {:?}",
@@ -159,14 +539,8 @@ impl Qwen3Moe {
             );
         }
         self.validate_device(device)?;
-        let layer = self.layers.get(layer_index).with_context(|| {
-            format!(
-                "layer {layer_index} is outside {} layers",
-                self.layers.len()
-            )
-        })?;
         if tokens.is_empty() {
-            bail!("a block forward requires at least one token");
+            bail!("{operation} requires at least one token");
         }
         if tokens.len() > self.cfg.context {
             bail!(
@@ -178,12 +552,112 @@ impl Qwen3Moe {
         if self.cfg.head_dim == 0 || !self.cfg.head_dim.is_multiple_of(2) {
             bail!("Qwen RoPE requires a positive even head dimension");
         }
+        for &token in tokens {
+            let token = usize::try_from(token).context("token ID does not fit usize")?;
+            if token >= self.cfg.vocab {
+                bail!("token {token} is outside vocabulary {}", self.cfg.vocab);
+            }
+        }
+        Ok(())
+    }
 
-        let n_positions = tokens.len();
+    fn embed_tokens(
+        &self,
+        device: &dyn Device,
+        weights: &dyn WeightSource,
+        tokens: &[u32],
+    ) -> Result<Vec<f32>> {
+        let hidden_len = checked_product(tokens.len(), self.cfg.dim, "embedded hidden state")?;
+        let mut hidden = zeroed_f32(hidden_len, "embedded hidden state")?;
+        for (position, &token) in tokens.iter().enumerate() {
+            let token = usize::try_from(token).context("token ID does not fit usize")?;
+            let embedding = self.load_row(weights, &self.embed, token, "token embedding")?;
+            let out = &mut hidden[position * self.cfg.dim..(position + 1) * self.cfg.dim];
+            device
+                .dequantize(out, &embedding.weight())
+                .with_context(|| format!("decoding embedding row for token {token}"))?;
+        }
+        Ok(hidden)
+    }
+
+    fn forward_layer(
+        &self,
+        device: &dyn Device,
+        weights: &dyn WeightSource,
+        layer_index: usize,
+        n_positions: usize,
+        hidden: &mut [f32],
+    ) -> Result<LayerOutput> {
+        self.forward_layer_at(device, weights, layer_index, n_positions, 0, hidden, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_layer_cached(
+        &self,
+        device: &dyn Device,
+        weights: &dyn WeightSource,
+        layer_index: usize,
+        n_positions: usize,
+        position_start: usize,
+        hidden: &mut [f32],
+        cache: &mut LayerKvCache,
+    ) -> Result<LayerOutput> {
+        self.forward_layer_at(
+            device,
+            weights,
+            layer_index,
+            n_positions,
+            position_start,
+            hidden,
+            Some(cache),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_layer_at(
+        &self,
+        device: &dyn Device,
+        weights: &dyn WeightSource,
+        layer_index: usize,
+        n_positions: usize,
+        position_start: usize,
+        hidden: &mut [f32],
+        cache: Option<&mut LayerKvCache>,
+    ) -> Result<LayerOutput> {
+        let layer = self.layers.get(layer_index).with_context(|| {
+            format!(
+                "layer {layer_index} is outside {} layers",
+                self.layers.len()
+            )
+        })?;
+
         let dim = self.cfg.dim;
         let q_width = checked_product(self.cfg.n_heads, self.cfg.head_dim, "query width")?;
         let kv_width = checked_product(self.cfg.n_kv_heads, self.cfg.head_dim, "kv width")?;
         let hidden_len = checked_product(n_positions, dim, "block hidden state")?;
+        let position_end = position_start
+            .checked_add(n_positions)
+            .context("layer position range overflows")?;
+        if position_end > self.cfg.context {
+            bail!(
+                "layer position range {position_start}..{position_end} exceeds checkpoint context {}",
+                self.cfg.context
+            );
+        }
+        if cache.is_none() && position_start != 0 {
+            bail!("a full-sequence layer forward must start at position zero");
+        }
+        if let Some(cache) = cache.as_deref() {
+            cache
+                .validate_shape(position_start, kv_width)
+                .with_context(|| format!("validating layer {layer_index} KV cache"))?;
+        }
+        if hidden.len() != hidden_len {
+            bail!(
+                "layer {layer_index} hidden state has {} elements, expected {hidden_len}",
+                hidden.len()
+            );
+        }
         let q_len = checked_product(n_positions, q_width, "projected queries")?;
         let kv_len = checked_product(n_positions, kv_width, "projected keys/values")?;
 
@@ -196,20 +670,6 @@ impl Qwen3Moe {
         let wv = self.load_bound(weights, &layer.wv, "value projection")?;
         let wo = self.load_bound(weights, &layer.wo, "attention output projection")?;
         let router = self.load_bound(weights, &layer.router, "expert router")?;
-
-        // Deterministic real activations: exactly the embedding rows named by `tokens`.
-        let mut hidden = zeroed_f32(hidden_len, "block hidden state")?;
-        for (position, &token) in tokens.iter().enumerate() {
-            let token = usize::try_from(token).context("token ID does not fit usize")?;
-            if token >= self.cfg.vocab {
-                bail!("token {token} is outside vocabulary {}", self.cfg.vocab);
-            }
-            let embedding = self.load_row(weights, &self.embed, token, "token embedding")?;
-            let out = &mut hidden[position * dim..(position + 1) * dim];
-            device
-                .dequantize(out, &embedding.weight())
-                .with_context(|| format!("decoding embedding row for token {token}"))?;
-        }
 
         let mut normalised = zeroed_f32(hidden_len, "normalised attention input")?;
         for position in 0..n_positions {
@@ -282,7 +742,10 @@ impl Qwen3Moe {
         let mut cos = zeroed_f32(self.cfg.head_dim / 2, "RoPE cosine table")?;
         let mut sin = zeroed_f32(self.cfg.head_dim / 2, "RoPE sine table")?;
         for position in 0..n_positions {
-            rope_at(&frequencies, position, &mut cos, &mut sin)?;
+            let absolute_position = position_start
+                .checked_add(position)
+                .context("RoPE position overflows")?;
+            rope_at(&frequencies, absolute_position, &mut cos, &mut sin)?;
             for head in 0..self.cfg.n_heads {
                 let start = (position * self.cfg.n_heads + head) * self.cfg.head_dim;
                 device.rope(
@@ -306,21 +769,46 @@ impl Qwen3Moe {
         }
 
         let mut attended = zeroed_f32(q_len, "attention output")?;
-        device
-            .causal_attention(
+        let scale = (self.cfg.head_dim as f32).sqrt().recip();
+        if let Some(cache) = cache {
+            let prior_positions = cache.n_positions;
+            let prior_len = cache.keys.len();
+            cache.append(&k, &v, n_positions, kv_width, self.cfg.context)?;
+            if let Err(error) = device.incremental_causal_attention(
                 &mut attended,
                 &q,
-                &k,
-                &v,
-                AttentionConfig {
-                    n_positions,
+                &cache.keys,
+                &cache.values,
+                IncrementalAttentionConfig {
+                    n_query_positions: n_positions,
+                    query_start: position_start,
+                    n_kv_positions: cache.n_positions,
                     n_heads: self.cfg.n_heads,
                     n_kv_heads: self.cfg.n_kv_heads,
                     head_dim: self.cfg.head_dim,
-                    scale: (self.cfg.head_dim as f32).sqrt().recip(),
+                    scale,
                 },
-            )
-            .context("causal grouped-query attention")?;
+            ) {
+                cache.rollback(prior_positions, prior_len);
+                return Err(error).context("incremental causal grouped-query attention");
+            }
+        } else {
+            device
+                .causal_attention(
+                    &mut attended,
+                    &q,
+                    &k,
+                    &v,
+                    AttentionConfig {
+                        n_positions,
+                        n_heads: self.cfg.n_heads,
+                        n_kv_heads: self.cfg.n_kv_heads,
+                        head_dim: self.cfg.head_dim,
+                        scale,
+                    },
+                )
+                .context("causal grouped-query attention")?;
+        }
 
         let mut projected = zeroed_f32(dim, "attention projection scratch")?;
         for position in 0..n_positions {
@@ -412,22 +900,52 @@ impl Qwen3Moe {
         }
 
         device
-            .add_in_place(&mut hidden, &moe)
+            .add_in_place(hidden, &moe)
             .context("adding MoE residual")?;
 
-        Ok(BlockOutput {
-            n_positions,
-            dim,
-            top_k: self.cfg.n_experts_used,
-            tokens: {
-                let mut output_tokens = reserved_vec(tokens.len(), "output token IDs")?;
-                output_tokens.extend_from_slice(tokens);
-                output_tokens
-            },
+        Ok(LayerOutput {
             experts,
             expert_weights,
-            hidden,
         })
+    }
+
+    fn project_logits(
+        &self,
+        device: &dyn Device,
+        weights: &dyn WeightSource,
+        n_positions: usize,
+        hidden: &[f32],
+    ) -> Result<Vec<f32>> {
+        let hidden_len = checked_product(n_positions, self.cfg.dim, "final hidden state")?;
+        if hidden.len() != hidden_len {
+            bail!(
+                "final hidden state has {} elements, expected {hidden_len}",
+                hidden.len()
+            );
+        }
+        let out_norm = self.decode_bound(device, weights, &self.out_norm, "output norm")?;
+        let output = self.load_bound(weights, &self.output, "language-model head")?;
+        let position = n_positions
+            .checked_sub(1)
+            .context("cannot project logits for an empty sequence")?;
+        let start = checked_product(position, self.cfg.dim, "last hidden row offset")?;
+        let end = start
+            .checked_add(self.cfg.dim)
+            .context("last hidden row end overflows")?;
+        let mut normalised = zeroed_f32(self.cfg.dim, "final normalised hidden state")?;
+        device
+            .rmsnorm(
+                &mut normalised,
+                &hidden[start..end],
+                Some(&out_norm),
+                self.cfg.eps,
+            )
+            .context("applying final RMSNorm")?;
+        let mut logits = zeroed_f32(self.cfg.vocab, "model logits")?;
+        device
+            .matvec(&mut logits, &normalised, &output.weight())
+            .context("projecting language-model logits")?;
+        Ok(logits)
     }
 
     fn load_bound(
@@ -564,6 +1082,34 @@ fn reserved_vec<T>(capacity: usize, label: &str) -> Result<Vec<T>> {
     Ok(values)
 }
 
+fn copy_slice<T: Copy>(values: &[T], label: &str) -> Result<Vec<T>> {
+    let mut copy = reserved_vec(values.len(), label)?;
+    copy.extend_from_slice(values);
+    Ok(copy)
+}
+
+fn greedy_token(logits: &[f32]) -> Result<u32> {
+    let (&first, rest) = logits
+        .split_first()
+        .context("cannot select a token from empty logits")?;
+    if !first.is_finite() {
+        bail!("logit 0 is not finite: {first}");
+    }
+    let mut best_index = 0usize;
+    let mut best_value = first;
+    for (offset, &value) in rest.iter().enumerate() {
+        let index = offset + 1;
+        if !value.is_finite() {
+            bail!("logit {index} is not finite: {value}");
+        }
+        if value > best_value {
+            best_index = index;
+            best_value = value;
+        }
+    }
+    u32::try_from(best_index).context("selected token ID does not fit u32")
+}
+
 fn rope_frequencies(theta: f64, dim: usize) -> Result<Vec<f64>> {
     let half = dim / 2;
     let mut frequencies = reserved_vec(half, "RoPE frequencies")?;
@@ -635,16 +1181,46 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use beholdd_backend::cpu::Cpu;
-    use beholdd_format::Gguf;
+    use beholdd_format::{CheckpointId, Gguf, GgufTensor};
     use beholdd_memory::ResidentSource;
 
     use super::*;
+
+    struct RefusingTensorSource<'a> {
+        inner: ResidentSource<'a>,
+        refused_offset: u64,
+    }
+
+    impl WeightSource for RefusingTensorSource<'_> {
+        fn checkpoint_id(&self) -> CheckpointId {
+            self.inner.checkpoint_id()
+        }
+
+        fn load_range(
+            &self,
+            tensor: &GgufTensor,
+            range: std::ops::Range<u64>,
+        ) -> Result<ResidentWeight> {
+            if tensor.offset() == self.refused_offset {
+                bail!("injected tensor load failure at offset {}", tensor.offset());
+            }
+            self.inner.load_range(tensor, range)
+        }
+    }
 
     #[test]
     fn stable_top_k_breaks_ties_by_expert_index_and_renormalises() {
         let (indices, weights) = stable_top_k(&[0.1, 0.4, 0.4, 0.1], 2).unwrap();
         assert_eq!(indices, vec![1, 2]);
         assert_eq!(weights, vec![0.5, 0.5]);
+    }
+
+    #[test]
+    fn greedy_selection_is_stable_and_refuses_non_finite_logits() {
+        assert_eq!(greedy_token(&[-1.0, 3.0, 3.0, 2.0]).unwrap(), 1);
+        assert!(greedy_token(&[]).is_err());
+        assert!(greedy_token(&[0.0, f32::NAN]).is_err());
+        assert!(greedy_token(&[f32::INFINITY, 0.0]).is_err());
     }
 
     #[test]
@@ -655,6 +1231,30 @@ mod tests {
             encoded_matrix_bytes(GgmlType(8), 32, 1).is_err(),
             "blocks may not straddle GGML rows"
         );
+    }
+
+    #[test]
+    fn layer_kv_cache_refuses_bad_shapes_and_context_growth_without_mutating_entries() {
+        let mut cache = LayerKvCache::default();
+        cache.append(&[1.0, 2.0], &[3.0, 4.0], 1, 2, 2).unwrap();
+        let before = (cache.keys.clone(), cache.values.clone(), cache.n_positions);
+
+        let shape_error = cache
+            .append(&[5.0], &[6.0, 7.0], 1, 2, 2)
+            .unwrap_err()
+            .to_string();
+        assert!(shape_error.contains("needs 2 key and value elements"));
+        assert_eq!(
+            (cache.keys.clone(), cache.values.clone(), cache.n_positions),
+            before
+        );
+
+        let context_error = cache
+            .append(&[5.0, 6.0, 7.0, 8.0], &[9.0, 10.0, 11.0, 12.0], 2, 2, 2)
+            .unwrap_err()
+            .to_string();
+        assert!(context_error.contains("exceeding checkpoint context"));
+        assert_eq!((cache.keys, cache.values, cache.n_positions), before);
     }
 
     #[test]
@@ -713,6 +1313,248 @@ mod tests {
                 "hidden[{index}] {actual} != {expected}"
             );
         }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn full_forward_runs_every_layer_then_final_norm_and_lm_head() {
+        let dir = tempdir("full-forward");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint_layers(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let model = Qwen3Moe::load(&checkpoint).unwrap();
+        let source = ResidentSource::new(&checkpoint);
+        let device = Cpu::new();
+
+        let first_layer = model.forward_block(&device, &source, 0, &[0, 1]).unwrap();
+        let mut independently_stacked = first_layer.hidden.clone();
+        model
+            .forward_layer(&device, &source, 1, 2, &mut independently_stacked)
+            .unwrap();
+
+        let first = model.forward(&device, &source, &[0, 1]).unwrap();
+        let second = model.forward(&device, &source, &[0, 1]).unwrap();
+        assert_eq!(first.n_positions, 2);
+        assert_eq!(first.dim, 4);
+        assert_eq!(first.vocab, 2);
+        assert_eq!(first.hidden, independently_stacked);
+        assert_ne!(first.hidden, first_layer.hidden, "layer 1 must execute");
+        assert_eq!(first.logits.len(), 2);
+        assert_eq!(
+            first
+                .logits
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            second
+                .logits
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            "complete-model logits must be bit deterministic"
+        );
+
+        let hidden = &first.hidden[4..8];
+        let rms = ((hidden.iter().map(|value| value * value).sum::<f32>() / 4.0) + 1e-6).sqrt();
+        assert!((first.logits[0] - hidden[0] / rms).abs() < 1e-6);
+        assert!((first.logits[1] - hidden[1] / rms).abs() < 1e-6);
+        assert_eq!(first.greedy_token().unwrap(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn cached_chunks_match_full_prefix_hidden_and_logits_bit_for_bit() {
+        let dir = tempdir("cached-chunks");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint_layers(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let model = Qwen3Moe::load(&checkpoint).unwrap();
+        let source = ResidentSource::new(&checkpoint);
+        let device = Cpu::new();
+        let mut cache = DecodeCache::new(model.layers.len()).unwrap();
+
+        let prefill = model
+            .forward_cached_chunk(&device, &source, &[0, 1], &mut cache)
+            .unwrap();
+        let full_prefill = model.forward(&device, &source, &[0, 1]).unwrap();
+        assert_eq!(
+            prefill
+                .hidden
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            full_prefill
+                .hidden
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            prefill
+                .logits
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            full_prefill
+                .logits
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        );
+
+        let mut prefix = vec![0, 1];
+        for &token in &[0, 1] {
+            let cached = model
+                .forward_cached_chunk(&device, &source, &[token], &mut cache)
+                .unwrap();
+            prefix.push(token);
+            let recomputed = model.forward(&device, &source, &prefix).unwrap();
+            let last_hidden = &recomputed.hidden[recomputed.hidden.len() - model.cfg.dim..];
+            assert_eq!(
+                cached
+                    .hidden
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                last_hidden
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                cached
+                    .logits
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                recomputed
+                    .logits
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        assert_eq!(cache.n_positions, prefix.len());
+        let kv_width = model.cfg.n_kv_heads * model.cfg.head_dim;
+        for layer in cache.layers {
+            assert_eq!(layer.n_positions, prefix.len());
+            assert_eq!(layer.keys.len(), prefix.len() * kv_width);
+            assert_eq!(layer.values.len(), prefix.len() * kv_width);
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn cached_chunk_failure_rolls_back_every_layer_and_can_be_retried() {
+        let dir = tempdir("cached-rollback");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint_layers(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let model = Qwen3Moe::load(&checkpoint).unwrap();
+        let normal_source = ResidentSource::new(&checkpoint);
+        let device = Cpu::new();
+
+        for refused_offset in [
+            model.layers[1].attn_norm.tensor.offset(),
+            model.out_norm.tensor.offset(),
+        ] {
+            let refusing_source = RefusingTensorSource {
+                inner: normal_source,
+                refused_offset,
+            };
+            let mut cache = DecodeCache::new(model.layers.len()).unwrap();
+            let error = model
+                .forward_cached_chunk(&device, &refusing_source, &[0, 1], &mut cache)
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("injected tensor load failure"));
+            assert_eq!(cache.n_positions, 0);
+            assert!(cache.layers.iter().all(|layer| {
+                layer.n_positions == 0 && layer.keys.is_empty() && layer.values.is_empty()
+            }));
+
+            let retried = model
+                .forward_cached_chunk(&device, &normal_source, &[0, 1], &mut cache)
+                .unwrap();
+            let recomputed = model.forward(&device, &normal_source, &[0, 1]).unwrap();
+            assert_eq!(
+                retried
+                    .logits
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                recomputed
+                    .logits
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>()
+            );
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn cached_greedy_decode_is_bit_identical_to_full_prefix_recomputation() {
+        let dir = tempdir("greedy-decode");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint_layers(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let model = Qwen3Moe::load(&checkpoint).unwrap();
+        let source = ResidentSource::new(&checkpoint);
+        let device = Cpu::new();
+
+        let prompt = [0, 1];
+        let decoded = model.greedy_decode(&device, &source, &prompt, 3).unwrap();
+        assert_eq!(decoded.prompt_len, prompt.len());
+        assert_eq!(decoded.tokens.len(), 5);
+        assert_eq!(&decoded.tokens[..prompt.len()], &prompt);
+        assert_eq!(
+            &decoded.tokens[prompt.len()..],
+            decoded.generated.as_slice()
+        );
+        assert_eq!(decoded.step_logits.len(), 6);
+
+        for step in 0..decoded.generated.len() {
+            let prefix_end = prompt.len() + step;
+            let recomputed = model
+                .forward(&device, &source, &decoded.tokens[..prefix_end])
+                .unwrap();
+            let cached = decoded.logits_for_step(step).unwrap();
+            assert_eq!(
+                cached
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                recomputed
+                    .last_logits()
+                    .unwrap()
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                "cached logits at step {step} differ from a complete prefix forward"
+            );
+            assert_eq!(decoded.generated[step], recomputed.greedy_token().unwrap());
+        }
+        assert!(decoded.logits_for_step(3).is_none());
+
+        let empty_decode = model.greedy_decode(&device, &source, &prompt, 0).unwrap();
+        assert_eq!(empty_decode.tokens, prompt);
+        assert!(empty_decode.generated.is_empty());
+        assert!(empty_decode.step_logits.is_empty());
+
+        let boundary = model
+            .greedy_decode(&device, &source, &[0], model.cfg.context)
+            .unwrap();
+        assert_eq!(boundary.tokens.len(), model.cfg.context + 1);
+
+        let error = model
+            .greedy_decode(&device, &source, &[0], model.cfg.context + 1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("exceeding checkpoint context"),
+            "got: {error}"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -778,61 +1620,103 @@ mod tests {
     }
 
     fn write_tiny_checkpoint(path: &Path, include_output: bool) {
-        let mut tensors: Vec<(&str, Vec<u64>, Vec<u8>)> = vec![
+        write_tiny_checkpoint_layers(path, include_output, 1);
+    }
+
+    fn write_tiny_checkpoint_layers(path: &Path, include_output: bool, n_layers: usize) {
+        let mut tensors: Vec<(String, Vec<u64>, Vec<u8>)> = vec![
             (
-                "token_embd.weight",
+                "token_embd.weight".into(),
                 vec![4, 2],
                 f32_bytes(&[1.0, -0.5, 0.25, 2.0, -0.75, 1.5, 0.5, -1.0]),
             ),
-            ("output_norm.weight", vec![4], f32_bytes(&[1.0; 4])),
-            ("blk.0.attn_norm.weight", vec![4], f32_bytes(&[1.0; 4])),
-            ("blk.0.attn_q.weight", vec![4, 4], f32_bytes(&identity(1.0))),
-            ("blk.0.attn_k.weight", vec![4, 4], f32_bytes(&identity(1.0))),
-            ("blk.0.attn_v.weight", vec![4, 4], f32_bytes(&identity(0.5))),
-            ("blk.0.attn_q_norm.weight", vec![4], f32_bytes(&[1.0; 4])),
-            ("blk.0.attn_k_norm.weight", vec![4], f32_bytes(&[1.0; 4])),
-            (
-                "blk.0.attn_output.weight",
-                vec![4, 4],
-                f32_bytes(&identity(1.0)),
-            ),
-            ("blk.0.ffn_norm.weight", vec![4], f32_bytes(&[1.0; 4])),
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![4, 2],
-                f32_bytes(&[1.0, 0.5, -0.25, 0.1, -1.0, -0.5, 0.25, -0.1]),
-            ),
+            ("output_norm.weight".into(), vec![4], f32_bytes(&[1.0; 4])),
         ];
         if include_output {
-            tensors.push(("output.weight", vec![4, 2], f32_bytes(&[0.0; 8])));
+            tensors.push((
+                "output.weight".into(),
+                vec![4, 2],
+                f32_bytes(&[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            ));
         }
 
-        let mut expert_gate = identity(1.0);
-        expert_gate.extend(identity(-1.0));
-        let mut expert_up = identity(1.0);
-        expert_up.extend(identity(0.75));
-        let mut expert_down = identity(0.25);
-        expert_down.extend(identity(-0.5));
-        tensors.extend([
-            (
-                "blk.0.ffn_gate_exps.weight",
-                vec![4, 4, 2],
-                f32_bytes(&expert_gate),
-            ),
-            (
-                "blk.0.ffn_up_exps.weight",
-                vec![4, 4, 2],
-                f32_bytes(&expert_up),
-            ),
-            (
-                "blk.0.ffn_down_exps.weight",
-                vec![4, 4, 2],
-                f32_bytes(&expert_down),
-            ),
-        ]);
+        for layer in 0..n_layers {
+            let prefix = format!("blk.{layer}");
+            tensors.extend([
+                (
+                    format!("{prefix}.attn_norm.weight"),
+                    vec![4],
+                    f32_bytes(&[1.0; 4]),
+                ),
+                (
+                    format!("{prefix}.attn_q.weight"),
+                    vec![4, 4],
+                    f32_bytes(&identity(1.0)),
+                ),
+                (
+                    format!("{prefix}.attn_k.weight"),
+                    vec![4, 4],
+                    f32_bytes(&identity(1.0)),
+                ),
+                (
+                    format!("{prefix}.attn_v.weight"),
+                    vec![4, 4],
+                    f32_bytes(&identity(0.5)),
+                ),
+                (
+                    format!("{prefix}.attn_q_norm.weight"),
+                    vec![4],
+                    f32_bytes(&[1.0; 4]),
+                ),
+                (
+                    format!("{prefix}.attn_k_norm.weight"),
+                    vec![4],
+                    f32_bytes(&[1.0; 4]),
+                ),
+                (
+                    format!("{prefix}.attn_output.weight"),
+                    vec![4, 4],
+                    f32_bytes(&identity(1.0)),
+                ),
+                (
+                    format!("{prefix}.ffn_norm.weight"),
+                    vec![4],
+                    f32_bytes(&[1.0; 4]),
+                ),
+                (
+                    format!("{prefix}.ffn_gate_inp.weight"),
+                    vec![4, 2],
+                    f32_bytes(&[1.0, 0.5, -0.25, 0.1, -1.0, -0.5, 0.25, -0.1]),
+                ),
+            ]);
+
+            let mut expert_gate = identity(1.0);
+            expert_gate.extend(identity(-1.0));
+            let mut expert_up = identity(1.0);
+            expert_up.extend(identity(0.75));
+            let mut expert_down = identity(0.25);
+            expert_down.extend(identity(-0.5));
+            tensors.extend([
+                (
+                    format!("{prefix}.ffn_gate_exps.weight"),
+                    vec![4, 4, 2],
+                    f32_bytes(&expert_gate),
+                ),
+                (
+                    format!("{prefix}.ffn_up_exps.weight"),
+                    vec![4, 4, 2],
+                    f32_bytes(&expert_up),
+                ),
+                (
+                    format!("{prefix}.ffn_down_exps.weight"),
+                    vec![4, 4, 2],
+                    f32_bytes(&expert_down),
+                ),
+            ]);
+        }
 
         let metadata = [
-            ("qwen3moe.block_count", 1u32),
+            ("qwen3moe.block_count", n_layers as u32),
             ("qwen3moe.embedding_length", 4),
             ("qwen3moe.attention.head_count", 1),
             ("qwen3moe.attention.head_count_kv", 1),

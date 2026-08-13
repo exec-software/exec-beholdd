@@ -113,6 +113,30 @@ pub struct AttentionConfig {
     pub scale: f32,
 }
 
+/// The logical dimensions and absolute position of an incremental attention call.
+///
+/// Unlike [`AttentionConfig`], the query buffer contains only a newly projected chunk,
+/// while the key and value buffers contain the complete cache visible to the call. This
+/// keeps cache ownership in model/runtime code: a backend consumes the cache but does
+/// not decide how it is allocated, grown, or persisted between tokens.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IncrementalAttentionConfig {
+    /// Number of consecutive positions present in `q` and `out`.
+    pub n_query_positions: usize,
+    /// Absolute sequence position of the first query in `q`.
+    pub query_start: usize,
+    /// Number of positions present in each key/value cache buffer.
+    pub n_kv_positions: usize,
+    /// Number of query heads, and therefore output heads, per query position.
+    pub n_heads: usize,
+    /// Number of key/value heads per cached position.
+    pub n_kv_heads: usize,
+    /// Number of coordinates in each query, key, and value head.
+    pub head_dim: usize,
+    /// Multiplier applied to query-key dot products before softmax.
+    pub scale: f32,
+}
+
 /// Where arithmetic happens.
 ///
 /// Implementations must be deterministic: the same inputs give bit-identical outputs
@@ -178,6 +202,29 @@ pub trait Device: Send + Sync {
         k: &[f32],
         v: &[f32],
         config: AttentionConfig,
+    ) -> Result<(), DeviceError>;
+
+    /// Causal grouped-query attention for newly projected positions against a KV cache.
+    ///
+    /// `q` and `out` are contiguous
+    /// `[query_position][query_head][head_dim]` buffers containing
+    /// `config.n_query_positions` positions. `k_cache` and `v_cache` are contiguous
+    /// `[cache_position][kv_head][head_dim]` buffers containing
+    /// `config.n_kv_positions` positions. Local query position `i` has absolute
+    /// sequence position `config.query_start + i` and may attend only to cached
+    /// positions through that absolute position, inclusive.
+    ///
+    /// This operation does not mutate or append to the cache. Cache storage and growth
+    /// remain explicit in the caller, so failed attention cannot leave cache state
+    /// half-updated. The operation overwrites `out` and refuses empty, overflowing, or
+    /// inconsistent shapes without modifying it.
+    fn incremental_causal_attention(
+        &self,
+        out: &mut [f32],
+        q: &[f32],
+        k_cache: &[f32],
+        v_cache: &[f32],
+        config: IncrementalAttentionConfig,
     ) -> Result<(), DeviceError>;
 
     /// `output[i] += residual[i]` for a residual connection.

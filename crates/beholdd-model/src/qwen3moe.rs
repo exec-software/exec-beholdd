@@ -36,7 +36,7 @@ use beholdd_format::{CheckpointId, Gguf, GgufTensor};
 
 mod forward;
 
-pub use forward::BlockOutput;
+pub use forward::{BlockOutput, DecodeOutput, ForwardOutput};
 
 /// Shapes and hyperparameters, read from the checkpoint rather than assumed.
 #[derive(Debug)]

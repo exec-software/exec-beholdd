@@ -71,7 +71,18 @@ cargo run -p beholdd-model --release --example block -- <model.gguf> /tmp/qwen-r
 python3 tools/compare_block.py /tmp/qwen-ref.bin /tmp/qwen-rust.bin
 ```
 
-**Gate M1.2** — greedy decode of a fixed prompt produces coherent text.
+**Gate M1.2 — PASSED.** The fixed completion prompt `The capital of France is` tokenizes
+to `[785, 6722, 315, 9625, 374]` and greedily generates
+`[12095, 13, 576, 6722]` — ` Paris. The capital` — on the same real Q8_0 checkpoint.
+The checked path executes all 48 blocks, final RMSNorm and the language-model head,
+then retains post-RoPE per-layer K/V caches for incremental decoding. Qwen2 byte-BPE
+tokenization is loaded from GGUF metadata and checked against local llama.cpp vectors.
+
+```sh
+cargo run -p beholdd-model --release --example decode -- \
+  <model.gguf> 4 "The capital of France is"
+```
+
 **Gate M1.3** — the same prompt gives byte-identical logits across two runs. A
 non-deterministic engine cannot be bisected.
 

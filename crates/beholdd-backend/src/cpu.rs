@@ -20,7 +20,7 @@
 use beholdd_format::GgmlType;
 use beholdd_kernel::{bf16, fp8, kquant, mxfp4, vecops};
 
-use crate::{AttentionConfig, Device, DeviceError, RopeLayout, Weight};
+use crate::{AttentionConfig, Device, DeviceError, IncrementalAttentionConfig, RopeLayout, Weight};
 
 /// Arithmetic on the host CPU.
 #[derive(Debug, Default, Clone, Copy)]
@@ -377,6 +377,152 @@ impl Device for Cpu {
         Ok(())
     }
 
+    fn incremental_causal_attention(
+        &self,
+        out: &mut [f32],
+        q: &[f32],
+        k_cache: &[f32],
+        v_cache: &[f32],
+        config: IncrementalAttentionConfig,
+    ) -> Result<(), DeviceError> {
+        let IncrementalAttentionConfig {
+            n_query_positions,
+            query_start,
+            n_kv_positions,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            scale,
+        } = config;
+        if n_query_positions == 0 {
+            return Err(DeviceError::Shape(
+                "incremental causal attention requires at least one query position".into(),
+            ));
+        }
+        if n_kv_positions == 0 {
+            return Err(DeviceError::Shape(
+                "incremental causal attention requires at least one cached position".into(),
+            ));
+        }
+        if n_heads == 0 || n_kv_heads == 0 || head_dim == 0 {
+            return Err(DeviceError::Shape(format!(
+                "incremental causal attention dimensions must be non-zero, got heads={n_heads} \
+                 kv_heads={n_kv_heads} head_dim={head_dim}"
+            )));
+        }
+        if !n_heads.is_multiple_of(n_kv_heads) {
+            return Err(DeviceError::Shape(format!(
+                "incremental causal attention needs query heads divisible by kv heads, got \
+                 {n_heads} and {n_kv_heads}"
+            )));
+        }
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(DeviceError::Shape(format!(
+                "incremental causal attention scale must be positive and finite, got {scale}"
+            )));
+        }
+
+        let query_end = query_start.checked_add(n_query_positions).ok_or_else(|| {
+            DeviceError::Shape(format!(
+                "incremental causal attention query range overflows: start={query_start} \
+                 positions={n_query_positions}"
+            ))
+        })?;
+        if query_end > n_kv_positions {
+            return Err(DeviceError::Shape(format!(
+                "incremental causal attention query range {query_start}..{query_end} exceeds \
+                 {n_kv_positions} cached positions"
+            )));
+        }
+
+        let query_len = n_query_positions
+            .checked_mul(n_heads)
+            .and_then(|n| n.checked_mul(head_dim))
+            .ok_or_else(|| {
+                DeviceError::Shape(format!(
+                    "incremental causal attention query shape overflows: \
+                     positions={n_query_positions} heads={n_heads} head_dim={head_dim}"
+                ))
+            })?;
+        let cache_len = n_kv_positions
+            .checked_mul(n_kv_heads)
+            .and_then(|n| n.checked_mul(head_dim))
+            .ok_or_else(|| {
+                DeviceError::Shape(format!(
+                    "incremental causal attention cache shape overflows: \
+                     positions={n_kv_positions} heads={n_kv_heads} head_dim={head_dim}"
+                ))
+            })?;
+        if out.len() != query_len
+            || q.len() != query_len
+            || k_cache.len() != cache_len
+            || v_cache.len() != cache_len
+        {
+            return Err(DeviceError::Shape(format!(
+                "incremental causal attention expected out={query_len} q={query_len} \
+                 k_cache={cache_len} v_cache={cache_len}, got out={} q={} k_cache={} v_cache={}",
+                out.len(),
+                q.len(),
+                k_cache.len(),
+                v_cache.len()
+            )));
+        }
+
+        // The last query can see exactly `query_end` keys. Reserve all score storage
+        // before touching output, so allocation failure has the same all-or-nothing
+        // behavior as shape refusal.
+        let score_bytes = query_end
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| {
+                DeviceError::Shape("incremental causal attention score byte count overflows".into())
+            })?;
+        let mut scores = Vec::new();
+        scores
+            .try_reserve_exact(query_end)
+            .map_err(|_| DeviceError::Allocation {
+                device: self.name(),
+                bytes: score_bytes,
+                purpose: "incremental causal attention scores",
+            })?;
+        scores.resize(query_end, 0.0f32);
+
+        let group = n_heads / n_kv_heads;
+        for query_position in 0..n_query_positions {
+            let absolute_position = query_start + query_position;
+            for head in 0..n_heads {
+                let kv_head = head / group;
+                let q_start = (query_position * n_heads + head) * head_dim;
+                let query = &q[q_start..q_start + head_dim];
+
+                for (key_position, score) in scores[..=absolute_position].iter_mut().enumerate() {
+                    let k_start = (key_position * n_kv_heads + kv_head) * head_dim;
+                    let key = &k_cache[k_start..k_start + head_dim];
+                    let dot: f64 = query
+                        .iter()
+                        .zip(key)
+                        .map(|(a, b)| *a as f64 * *b as f64)
+                        .sum();
+                    *score = (dot * scale as f64) as f32;
+                }
+                vecops::softmax(&mut scores[..=absolute_position]);
+
+                let out_start = (query_position * n_heads + head) * head_dim;
+                for dimension in 0..head_dim {
+                    let mut sum = 0.0f64;
+                    for (value_position, probability) in
+                        scores[..=absolute_position].iter().enumerate()
+                    {
+                        let v_index =
+                            (value_position * n_kv_heads + kv_head) * head_dim + dimension;
+                        sum += *probability as f64 * v_cache[v_index] as f64;
+                    }
+                    out[out_start + dimension] = sum as f32;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn add_in_place(&self, output: &mut [f32], residual: &[f32]) -> Result<(), DeviceError> {
         if output.len() != residual.len() {
             return Err(DeviceError::Shape(format!(
@@ -697,6 +843,167 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("positive and finite"));
         assert_eq!(out, [123.0; 4]);
+    }
+
+    #[test]
+    fn incremental_attention_matches_the_corresponding_full_sequence_chunk() {
+        let cpu = Cpu::new();
+        let q: Vec<f32> = (0..24)
+            .map(|index| ((index as f32 + 1.0) * 0.37).sin())
+            .collect();
+        let k: Vec<f32> = (0..12)
+            .map(|index| ((index as f32 + 2.0) * 0.23).cos())
+            .collect();
+        let v: Vec<f32> = (0..12).map(|index| index as f32 * 0.5 - 2.0).collect();
+        let full_config = AttentionConfig {
+            n_positions: 3,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 2,
+            scale: 0.5,
+        };
+        let mut full = vec![0.0f32; q.len()];
+        cpu.causal_attention(&mut full, &q, &k, &v, full_config)
+            .unwrap();
+
+        let first_new_element = full_config.n_heads * full_config.head_dim;
+        let mut incremental = vec![0.0f32; full.len() - first_new_element];
+        cpu.incremental_causal_attention(
+            &mut incremental,
+            &q[first_new_element..],
+            &k,
+            &v,
+            IncrementalAttentionConfig {
+                n_query_positions: 2,
+                query_start: 1,
+                n_kv_positions: 3,
+                n_heads: full_config.n_heads,
+                n_kv_heads: full_config.n_kv_heads,
+                head_dim: full_config.head_dim,
+                scale: full_config.scale,
+            },
+        )
+        .unwrap();
+
+        for (actual, expected) in incremental.iter().zip(&full[first_new_element..]) {
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "incremental attention must use identical arithmetic"
+            );
+        }
+    }
+
+    #[test]
+    fn incremental_attention_uses_absolute_position_and_masks_later_cache_entries() {
+        let cpu = Cpu::new();
+        // The query is at absolute position one. The third cache entry is present but
+        // still in its future and must not affect the result. Visible scores are
+        // [0, ln(3)], hence probabilities [1/4, 3/4].
+        let q = [1.0f32];
+        let k = [0.0f32, 3.0f32.ln(), 100.0];
+        let v = [2.0f32, 6.0, 10_000.0];
+        let mut out = [f32::NAN];
+        cpu.incremental_causal_attention(
+            &mut out,
+            &q,
+            &k,
+            &v,
+            IncrementalAttentionConfig {
+                n_query_positions: 1,
+                query_start: 1,
+                n_kv_positions: 3,
+                n_heads: 1,
+                n_kv_heads: 1,
+                head_dim: 1,
+                scale: 1.0,
+            },
+        )
+        .unwrap();
+        assert!((out[0] - 5.0).abs() < 1e-6, "got {}", out[0]);
+    }
+
+    #[test]
+    fn incremental_attention_refuses_invalid_ranges_and_shapes_without_touching_output() {
+        let cpu = Cpu::new();
+        let mut out = [123.0f32; 2];
+        let base = IncrementalAttentionConfig {
+            n_query_positions: 1,
+            query_start: 2,
+            n_kv_positions: 3,
+            n_heads: 2,
+            n_kv_heads: 1,
+            head_dim: 1,
+            scale: 1.0,
+        };
+
+        let error = cpu
+            .incremental_causal_attention(
+                &mut out,
+                &[0.0; 2],
+                &[0.0; 3],
+                &[0.0; 3],
+                IncrementalAttentionConfig {
+                    query_start: usize::MAX,
+                    ..base
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("query range overflows"));
+        assert_eq!(out, [123.0; 2]);
+
+        let error = cpu
+            .incremental_causal_attention(
+                &mut out,
+                &[0.0; 2],
+                &[0.0; 3],
+                &[0.0; 3],
+                IncrementalAttentionConfig {
+                    query_start: 3,
+                    ..base
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("exceeds 3 cached positions"));
+        assert_eq!(out, [123.0; 2]);
+
+        let error = cpu
+            .incremental_causal_attention(&mut out, &[0.0], &[0.0; 3], &[0.0; 3], base)
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("expected out=2 q=2 k_cache=3 v_cache=3"));
+        assert_eq!(out, [123.0; 2]);
+
+        let error = cpu
+            .incremental_causal_attention(
+                &mut out,
+                &[0.0; 2],
+                &[0.0; 3],
+                &[0.0; 3],
+                IncrementalAttentionConfig {
+                    scale: f32::NAN,
+                    ..base
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("positive and finite"));
+        assert_eq!(out, [123.0; 2]);
+
+        let error = cpu
+            .incremental_causal_attention(
+                &mut out,
+                &[0.0; 2],
+                &[0.0; 3],
+                &[0.0; 3],
+                IncrementalAttentionConfig {
+                    n_query_positions: 0,
+                    ..base
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("at least one query position"));
+        assert_eq!(out, [123.0; 2]);
     }
 
     #[test]

@@ -18,5 +18,7 @@
 #![warn(missing_docs)]
 
 pub mod qwen3moe;
+pub mod tokenizer;
 
-pub use qwen3moe::{BlockOutput, Config, Qwen3Moe};
+pub use qwen3moe::{BlockOutput, Config, DecodeOutput, ForwardOutput, Qwen3Moe};
+pub use tokenizer::Qwen2Tokenizer;
