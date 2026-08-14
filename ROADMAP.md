@@ -108,9 +108,9 @@ python3 tools/compare_logits.py /tmp/run-a.bin /tmp/run-b.bin
 - Layer-major prefill: a layer's working set is fetched once, however many tokens want it.
 
 **Gate M2.1** — a model several times larger than RAM generates coherent text.
-**Gate M2.2** — streamed output is **byte-identical** to resident output on a model that
-fits both ways. `Exact` means exact; if it is not identical it is `Degrade` and must say
-so.
+**Gate M2.2 — PASSED.** Streamed output is **byte-identical** to resident output on a
+model that fits both ways. `Exact` means exact; if it is not identical it is `Degrade`
+and must say so.
 **Gate M2.3** — the engine reports device, achieved GB/s, cache hit rate and measured
 resident bytes, and refuses to start on a rotational or network-backed checkpoint without
 an explicit override.
@@ -158,10 +158,48 @@ an explicit override.
 > preflight had previously refused the CIFS checkpoint path without an unsafe-storage
 > override; this run accepted the local solid-state copy without an override.
 >
+> **Gate M2.2: PASSED** on `a16544a` (2026-08-14). The SHA-256-verified
+> Qwen3-Coder-30B-A3B-Instruct Q8_0 checkpoint contains 32,477,962,240 encoded weight
+> bytes and has SHA-256
+> `a4a0207f4653bfece73d9818c83acf714f5593525fe3aab7026347fd73090fcc`. Two fresh
+> release processes on local solid-state storage evaluated prompt token `[64]` (`"a"`)
+> for one greedy step under the default `Exact` policy. Both generated token `[25]`.
+>
+> The streaming process used an 8,000,000,000-byte planner budget inside a hard 12 GiB
+> no-swap cgroup. Its exact forecast was 5,872,605,392 bytes with zero weight-cache; it
+> performed 1,587 tensor-range reads totaling 3,269,568,640 bytes and measured
+> 1,639,964,672 bytes peak process RSS. The resident process used a 40,000,000,000-byte
+> planner budget inside a hard 48 GiB no-swap cgroup. Its forecast was 38,019,954,896
+> bytes; it preloaded all 32,477,962,240 encoded bytes once into the packed resident
+> source, then served every inference request from zero-copy views. It measured
+> 33,783,353,344 bytes peak process RSS; systemd reported a 33.4 GiB service peak and
+> zero swap.
+>
+> Each process wrote one complete `[1, 151936]` `f32` logit row plus its exact prompt and
+> generated IDs. Both 607,832-byte artifacts have SHA-256
+> `3eb01ada9ca55d20376c42bc4cad8381fa5fd412a1c497e4df4af173363b3f16`.
+> `tools/compare_logits.py` independently validated their envelopes, finite values and
+> stable argmax before requiring whole-file byte equality.
+>
+> Core commands are below; the recorded run wrapped the first two in the hard cgroups
+> described above.
+>
+> ```sh
+> target/release/examples/decode <model.gguf> 1 a \
+>   --weight-mode streaming --fit-policy exact \
+>   --memory-budget-bytes 8000000000 --runtime-headroom-bytes 4294967296 \
+>   --logits-out /tmp/stream.bin
+> target/release/examples/decode <model.gguf> 1 a \
+>   --weight-mode resident --fit-policy exact \
+>   --memory-budget-bytes 40000000000 --runtime-headroom-bytes 4294967296 \
+>   --logits-out /tmp/resident.bin
+> python3 tools/compare_logits.py /tmp/stream.bin /tmp/resident.bin
+> ```
+>
 > M2.1 still needs a model several times larger than the host's physical RAM (or an explicit
-> roadmap decision that the enforced cgroup limit is the gate's RAM boundary). M2.2 still
-> needs the real resident-versus-streamed comparison on a checkpoint that fits both ways.
-> Prefetch and O_DIRECT also remain open.
+> roadmap decision that the enforced cgroup limit is the gate's RAM boundary). Prefetch
+> and O_DIRECT also remain open. The Kimi K3 research target and the generic substrate it
+> requires are scoped in `docs/research/kimi-k3-streaming.md`.
 
 ---
 
