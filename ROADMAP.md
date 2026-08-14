@@ -129,7 +129,7 @@ through every source mode and refuses a locator from another checkpoint, a nonex
 shard, reversed or overflowing ranges, out-of-bounds slices and truncated payloads before
 returning bytes. The public `beholdd-memory` range API names no concrete checkpoint format.
 
-**Gate M2.5 — PENDING.** A model can expose ordered future weight ranges and a barrier
+**Gate M2.5 — PASSED.** A model can expose ordered future weight ranges and a barrier
 after which additional data-dependent ranges become known. An instrumented fixture blocks
 backend computation after one weight is delivered and proves that I/O for a known future
 range begins before the foreground load asks for it. Execution remains byte-identical to
@@ -176,6 +176,20 @@ prefetch useful/late/wasted counts, achieved GB/s and peak process/cgroup reside
 > tensor aliases. The gate passed 36 format tests, 44 memory tests, the complete
 > 169-test workspace run (one real-checkpoint tokenizer probe ignored), doctests and
 > warning-denied Clippy.
+>
+> **Gate M2.5: PASSED** on `cd8f577` (2026-08-14), building on the checked
+> `CheckpointSpan` primitive from `e71f82e`. `beholdd-memory` runs one bounded,
+> format-neutral prefetch worker: reading plus ready bytes never exceed the configured
+> prefetch budget, attached jobs never exceed queue depth, and an uninterruptible
+> cancelled read remains byte-charged and explicitly counted as at most one detached
+> record. Foreground requests share active reads without duplicate I/O; phase rejection,
+> cancellation and failures publish no partial bytes. Qwen exposes embedding, fixed-layer,
+> routed-expert and output phases, revealing routed ranges only after the router barrier.
+> A synchronized integration fixture holds CPU computation after the first embedding is
+> delivered and proves the next embedding's physical read completes before its foreground
+> request, then matches every output float bit-for-bit with prefetch disabled. The gate
+> passed 42 format tests, 52 memory tests and the full 186-test workspace run (one
+> real-checkpoint tokenizer probe ignored), doctests and warning-denied Clippy.
 >
 > **Gate M2.3: PASSED; M2.1: cgroup-qualified evidence, literal gate still open** on
 > `3dfb07f` (2026-08-14). The four SHA-256-verified Qwen3-235B-A22B Q5_K_M shards total

@@ -173,7 +173,7 @@ and each is independently testable with no model, no GPU, and no network.
 | `beholdd-kernel` | matmul, matvec, norms, rope, softmax, per ISA (AVX-512, NEON, scalar) | scheduling, threading policy |
 | `beholdd-backend` | the `Device` trait and its implementations — `cpu`, `vulkan`, `hag` | which model is running |
 | `beholdd-model` | the concrete Qwen3-MoE architecture today; common composed/declarative architecture interfaces are planned | where weights come from |
-| `beholdd-memory` | residency, bounded weight-range caches and the fit contract today; generic prefetch is planned | model semantics |
+| `beholdd-memory` | residency, bounded weight-range caches, phase-aware prefetch and the fit contract | model semantics |
 | `beholdd-runtime` | `.beholdd` layout, config, registry, request scheduling | HTTP |
 | `beholdd-server` | OpenAI-compatible HTTP, SSE, tool-call translation | inference |
 | `beholdd-embed` | in-process API for games and Liz — no server, no ports | anything requiring a daemon |
