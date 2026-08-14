@@ -132,19 +132,36 @@ an explicit override.
 > unsafe-storage override; every shard discovered afterward is rechecked before tensor
 > payload reads, including mixed-storage layouts.
 >
-> The real 166,814,157,632-byte Qwen3-235B-A22B Q5_K_M checkpoint now passes the complete
-> metadata-only bind: 94 layers and exactly 1,131 supported F32/Q5_K/Q6_K tensors, with no
-> shared-expert, bias or dense-FFN branch. Bind took 0.08 s and 28,012 KiB peak RSS without
-> payload reads. A one-token prompt plus one generated token forecasts 7,297,671,376 bytes
-> with the default 4 GiB runtime reserve and zero cache; its exact minimum before that
-> reserve is 3,002,704,080 bytes. The checkpoint host has only ~2.6 GiB available, while
-> this 94 GiB host sees it through CIFS. On 2026-08-13, bounded CIFS and SSH probes could
-> not transfer even 64 MiB in 60 seconds, so no unsafe payload run was started.
+> **Gate M2.3: PASSED; M2.1: cgroup-qualified evidence, literal gate still open** on
+> `3dfb07f` (2026-08-14). The four SHA-256-verified Qwen3-235B-A22B Q5_K_M shards total
+> 166,814,157,632 bytes and were staged on local NVMe/ext4. A fresh metadata-only bind
+> checked all 94 layers and exactly 1,131 supported F32/Q5_K/Q6_K tensors in 0.13 s at
+> 28,292 KiB peak RSS, without reading tensor payloads.
 >
-> No M2 gate is claimed yet: M2.1 still needs the coherent real decode after the checkpoint
-> is staged on usable local solid-state storage; M2.2 still needs the real resident-versus-
-> streamed comparison; prefetch and O_DIRECT also remain open. M2.3's reporting and default
-> storage refusal are implemented, but the gate awaits measurements from that real run.
+> The real decode ran inside a separate hard 12 GiB cgroup (`MemoryHigh=10G`, swap disabled,
+> four-CPU quota, low scheduler priority) with an explicit 8 GiB exact-planner budget and
+> zero engine weight-cache. The 166,808,152,064 encoded weight bytes were 12.9 times the
+> hard 12 GiB cgroup cap and 1.65 times Linux's reported 101,002,678,272-byte `MemTotal`.
+> This proves streaming under the `Exact` policy with an enforced execution limit several
+> times smaller than the weights, but does not satisfy M2.1's literal
+> several-times-larger-than-physical-RAM wording. For prompt tokens `[785, 12884, 374]`
+> (`"The sky is"`), the planner forecast 7,300,967,532 bytes and greedy decode generated
+> `[2797, 11]`, or `" clear,"`: a coherent two-token completion fragment streamed under the
+> `Exact` policy.
+>
+> The two-token run completed in 159.85 s on CPU. It read 50,925,403,136 bytes in 10,724
+> misses over 24.166 s (2.107 GB/s), with the requested zero engine weight-cache reporting
+> 0/10,724 hits, 0 retained bytes and 0 evictions. Process RSS was 90,419,200 bytes at exit and
+> 3,088,556,032 bytes measured peak; the service cgroup peaked at about 10.0 GiB including
+> charged file cache, stayed below its 12 GiB hard cap and used zero swap. The concurrent
+> Liz workload remained alive, and the post-run kernel log contained no OOM event. The same
+> preflight had previously refused the CIFS checkpoint path without an unsafe-storage
+> override; this run accepted the local solid-state copy without an override.
+>
+> M2.1 still needs a model several times larger than the host's physical RAM (or an explicit
+> roadmap decision that the enforced cgroup limit is the gate's RAM boundary). M2.2 still
+> needs the real resident-versus-streamed comparison on a checkpoint that fits both ways.
+> Prefetch and O_DIRECT also remain open.
 
 ---
 
