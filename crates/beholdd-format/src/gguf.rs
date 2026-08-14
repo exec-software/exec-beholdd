@@ -25,24 +25,12 @@ use std::io::{BufReader, Read};
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context, Result};
 use beholdd_core::ggml_block_geometry;
 
-static NEXT_CHECKPOINT_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Identity of one opened checkpoint and its tensor locators.
-///
-/// Tensor offsets have meaning only inside the checkpoint that produced them. The ID is
-/// intentionally opaque: consumers can compare it, but cannot forge a locator for a
-/// different file with a coincidentally compatible byte layout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CheckpointId(u64);
-
-impl CheckpointId {
-    const UNBOUND: Self = Self(0);
-}
+pub use crate::CheckpointId;
+use crate::{validate_range_read, RangeReader, WeightLocator, WeightRange};
 
 /// A GGUF metadata value.
 #[derive(Debug, Clone, PartialEq)]
@@ -147,23 +135,17 @@ impl GgmlType {
 /// One tensor, located.
 #[derive(Debug, Clone)]
 pub struct GgufTensor {
-    /// Index into the ordered shard list returned by [`Gguf::shards`].
-    shard: usize,
+    locator: WeightLocator,
     /// ggml type code.
     kind: GgmlType,
     /// Dimensions, **fastest-varying first** — the opposite of safetensors' convention.
     dims: Vec<u64>,
-    /// Absolute byte offset within the shard.
-    offset: u64,
-    /// Exact encoded byte length, excluding GGUF alignment padding.
-    nbytes: u64,
-    checkpoint_id: CheckpointId,
 }
 
 impl GgufTensor {
     /// Index into the checkpoint's ordered shard list.
     pub fn shard(&self) -> usize {
-        self.shard
+        self.locator.shard()
     }
 
     /// GGML storage type.
@@ -178,12 +160,12 @@ impl GgufTensor {
 
     /// Absolute byte offset within the shard.
     pub fn offset(&self) -> u64 {
-        self.offset
+        self.locator.start()
     }
 
     /// Exact encoded byte length, excluding GGUF alignment padding.
     pub fn nbytes(&self) -> u64 {
-        self.nbytes
+        self.locator.nbytes()
     }
 
     /// Element count, if the dimensions fit in `u64`.
@@ -195,7 +177,12 @@ impl GgufTensor {
 
     /// The opened checkpoint that issued this locator.
     pub fn checkpoint_id(&self) -> CheckpointId {
-        self.checkpoint_id
+        self.locator.checkpoint_id()
+    }
+
+    /// Format-neutral, checkpoint-bound location of this tensor's encoded bytes.
+    pub fn locator(&self) -> WeightLocator {
+        self.locator
     }
 }
 
@@ -216,13 +203,7 @@ impl Gguf {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let shards = discover_shards(path)?;
-        let checkpoint_id = CheckpointId(
-            NEXT_CHECKPOINT_ID
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                    value.checked_add(1)
-                })
-                .map_err(|_| anyhow::anyhow!("exhausted in-process checkpoint identities"))?,
-        );
+        let checkpoint_id = CheckpointId::fresh()?;
 
         let mut files = Vec::new();
         files
@@ -255,10 +236,14 @@ impl Gguf {
             if idx == 0 {
                 meta = shard_meta;
             }
-            for (name, mut t) in shard_tensors {
-                t.shard = idx;
-                t.checkpoint_id = checkpoint_id;
-                if tensors.insert(name.clone(), t).is_some() {
+            for (name, t) in shard_tensors {
+                let tensor = GgufTensor {
+                    locator: WeightLocator::new(checkpoint_id, idx, t.offset, t.nbytes)
+                        .with_context(|| format!("binding GGUF tensor {name}"))?,
+                    kind: t.kind,
+                    dims: t.dims,
+                };
+                if tensors.insert(name.clone(), tensor).is_some() {
                     bail!("tensor {name} appears in more than one shard");
                 }
             }
@@ -391,23 +376,8 @@ impl Gguf {
         range: Range<u64>,
         buf: &mut [u8],
     ) -> Result<()> {
-        let absolute = self.resolve_tensor_slice(tensor, range.clone())?;
-        let nbytes = range.end.checked_sub(range.start).with_context(|| {
-            format!(
-                "invalid tensor byte slice {}..{} in shard {} at offset {}",
-                range.start, range.end, tensor.shard, tensor.offset
-            )
-        })?;
-        let buf_len = u64::try_from(buf.len()).context("buffer length does not fit in u64")?;
-        if buf_len != nbytes {
-            bail!(
-                "buffer is {buf_len} bytes, but tensor slice {}..{} in shard {} is {nbytes} bytes",
-                range.start,
-                range.end,
-                tensor.shard
-            );
-        }
-        self.read_range_into(tensor.shard, absolute, buf)
+        let range = tensor.locator().range(range)?;
+        RangeReader::read_range_into(self, &range, buf)
     }
 
     /// Validate and resolve a tensor-relative byte slice without allocating or reading.
@@ -416,61 +386,69 @@ impl Gguf {
         tensor: &GgufTensor,
         range: Range<u64>,
     ) -> Result<Range<u64>> {
-        if tensor.checkpoint_id != self.checkpoint_id {
+        let range = tensor.locator().range(range)?;
+        if range.checkpoint_id() != self.checkpoint_id {
             bail!(
                 "tensor locator belongs to checkpoint {:?}, not source checkpoint {:?}",
-                tensor.checkpoint_id,
+                range.checkpoint_id(),
                 self.checkpoint_id
             );
         }
-        if tensor.shard >= self.files.len() {
+        if range.shard() >= self.files.len() {
             bail!(
                 "tensor locator names shard {}, checkpoint has {} shards",
-                tensor.shard,
+                range.shard(),
                 self.files.len()
             );
         }
-        range.end.checked_sub(range.start).with_context(|| {
-            format!(
-                "invalid tensor byte slice {}..{} in shard {} at offset {}",
-                range.start, range.end, tensor.shard, tensor.offset
-            )
-        })?;
-        if range.end > tensor.nbytes {
+        if range.end() > self.shard_lens[range.shard()] {
             bail!(
-                "tensor slice {}..{} is outside a {}-byte tensor in shard {} at offset {}",
-                range.start,
-                range.end,
-                tensor.nbytes,
-                tensor.shard,
-                tensor.offset
+                "tensor slice resolves to {}..{}, outside shard {} of {} bytes",
+                range.start(),
+                range.end(),
+                range.shard(),
+                self.shard_lens[range.shard()]
             );
         }
-        let start = tensor.offset.checked_add(range.start).with_context(|| {
-            format!(
-                "tensor slice {}..{} overflows its shard offset {} in shard {}",
-                range.start, range.end, tensor.offset, tensor.shard
-            )
-        })?;
-        let end = tensor.offset.checked_add(range.end).with_context(|| {
-            format!(
-                "tensor slice {}..{} overflows its shard offset {} in shard {}",
-                range.start, range.end, tensor.offset, tensor.shard
-            )
-        })?;
-        if end > self.shard_lens[tensor.shard] {
-            bail!(
-                "tensor slice resolves to {start}..{end}, outside shard {} of {} bytes",
-                tensor.shard,
-                self.shard_lens[tensor.shard]
-            );
-        }
-        Ok(start..end)
+        Ok(range.start()..range.end())
     }
 
     /// Read a tensor's raw bytes. Positional, so it is safe to call concurrently.
     pub fn read_into(&self, t: &GgufTensor, buf: &mut [u8]) -> Result<()> {
-        self.read_tensor_slice_into(t, 0..t.nbytes, buf)
+        self.read_tensor_slice_into(t, 0..t.nbytes(), buf)
+    }
+}
+
+impl RangeReader for Gguf {
+    fn checkpoint_id(&self) -> CheckpointId {
+        self.checkpoint_id
+    }
+
+    fn locators(&self) -> Box<dyn Iterator<Item = WeightLocator> + '_> {
+        Box::new(self.tensors.values().map(GgufTensor::locator))
+    }
+
+    fn shard_count(&self) -> usize {
+        self.files.len()
+    }
+
+    fn shard_len(&self, shard: usize) -> Option<u64> {
+        self.shard_lens.get(shard).copied()
+    }
+
+    fn read_range_into(&self, range: &WeightRange, buf: &mut [u8]) -> Result<()> {
+        validate_range_read(self, range, buf)?;
+        self.files[range.shard()]
+            .read_exact_at(buf, range.start())
+            .with_context(|| {
+                format!(
+                    "reading GGUF weight range {}..{} from shard {}",
+                    range.start(),
+                    range.end(),
+                    range.shard()
+                )
+            })?;
+        Ok(())
     }
 }
 
@@ -583,7 +561,14 @@ fn discover_shards(path: &Path) -> Result<Vec<PathBuf>> {
 
 struct Parsed {
     meta: BTreeMap<String, Value>,
-    tensors: Vec<(String, GgufTensor)>,
+    tensors: Vec<(String, RawGgufTensor)>,
+}
+
+struct RawGgufTensor {
+    kind: GgmlType,
+    dims: Vec<u64>,
+    offset: u64,
+    nbytes: u64,
 }
 
 const MAX_METADATA_ARRAY_ELEMENTS: u64 = 1_048_576;
@@ -864,13 +849,11 @@ fn parse_header(file: &File) -> Result<Parsed> {
             .with_context(|| format!("tensor {name} absolute offset overflows"))?;
         tensors.push((
             name,
-            GgufTensor {
-                shard: 0,
+            RawGgufTensor {
                 kind,
                 dims,
                 offset,
                 nbytes: nbytes[i],
-                checkpoint_id: CheckpointId::UNBOUND,
             },
         ));
     }
@@ -960,7 +943,11 @@ mod tests {
         assert_eq!(a.dims, vec![4, 4]);
         assert_eq!(a.numel(), Some(16));
         assert_eq!(a.kind.name(), "F32");
-        assert_eq!(a.nbytes, 64, "F32 shape determines the exact encoded size");
+        assert_eq!(
+            a.nbytes(),
+            64,
+            "F32 shape determines the exact encoded size"
+        );
 
         let mut buf = vec![0u8; 64];
         g.read_tensor_slice_into(a, 0..64, &mut buf).unwrap();
@@ -982,7 +969,7 @@ mod tests {
         let g = Gguf::open(&p).unwrap();
         let a = g.get("a").unwrap();
         assert_eq!(
-            a.offset % 4096,
+            a.offset() % 4096,
             0,
             "payload must start on the declared alignment"
         );
@@ -1001,7 +988,7 @@ mod tests {
         let a = g.get("a").unwrap();
 
         let mut absolute = [0u8; 5];
-        g.read_range_into(a.shard, a.offset + 7..a.offset + 12, &mut absolute)
+        g.read_range_into(a.shard(), a.offset() + 7..a.offset() + 12, &mut absolute)
             .unwrap();
         assert_eq!(absolute, [7, 8, 9, 10, 11]);
 
@@ -1010,7 +997,7 @@ mod tests {
         assert_eq!(relative, [10, 11, 12, 13]);
 
         let mut empty = [];
-        g.read_tensor_slice_into(a, a.nbytes..a.nbytes, &mut empty)
+        g.read_tensor_slice_into(a, a.nbytes()..a.nbytes(), &mut empty)
             .unwrap();
         std::fs::remove_dir_all(&d).ok();
     }
@@ -1048,15 +1035,14 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("buffer is 3 bytes"), "got: {err}");
-        assert!(err.contains("tensor slice 0..4"), "got: {err}");
+        assert!(err.contains("weight range"), "got: {err}");
 
         let mut eight = [0u8; 8];
         let err = g
-            .read_tensor_slice_into(a, a.nbytes - 4..a.nbytes + 4, &mut eight)
+            .read_tensor_slice_into(a, a.nbytes() - 4..a.nbytes() + 4, &mut eight)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("outside a 64-byte tensor"), "got: {err}");
-        assert!(err.contains("shard 0"), "got: {err}");
+        assert!(err.contains("outside the 64-byte weight"), "got: {err}");
 
         let mut none = [];
         let err = g
@@ -1079,20 +1065,48 @@ mod tests {
             .to_string();
         assert!(err.contains("outside shard 0"), "got: {err}");
 
-        let overflow = GgufTensor {
-            shard: a.shard,
-            kind: a.kind,
-            dims: vec![4],
-            offset: u64::MAX - 1,
-            nbytes: 4,
-            checkpoint_id: g.checkpoint_id(),
-        };
-        let mut four = [0u8; 4];
-        let err = g
-            .read_tensor_slice_into(&overflow, 0..4, &mut four)
+        let err = WeightLocator::new(g.checkpoint_id(), a.shard(), u64::MAX - 1, 4)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("overflows its shard offset"), "got: {err}");
+        assert!(err.contains("weight byte extent overflows"), "got: {err}");
+
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn generic_range_reader_enumerates_and_rejects_bad_shard_and_truncation() {
+        let d = tmpdir("generic-reader");
+        let p = d.join("m.gguf");
+        write_fixture(&p, None);
+        let g = Gguf::open(&p).unwrap();
+
+        let mut locators: Vec<_> = RangeReader::locators(&g).collect();
+        locators.sort_unstable_by_key(|locator| locator.start());
+        assert_eq!(locators.len(), 2);
+        assert_eq!(locators[0], g.get("a").unwrap().locator());
+
+        let bad = WeightLocator::new(g.checkpoint_id(), 7, 0, 1)
+            .unwrap()
+            .whole_range();
+        let error = RangeReader::read_range_into(&g, &bad, &mut [0])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("names shard 7"), "got: {error}");
+
+        let tensor = g.get("bb").unwrap();
+        let range = tensor.locator().whole_range();
+        let shortened = range.end() - 1;
+        File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_len(shortened)
+            .unwrap();
+        let mut bytes = vec![0; usize::try_from(range.nbytes()).unwrap()];
+        let error = RangeReader::read_range_into(&g, &range, &mut bytes)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("reading GGUF weight range"), "got: {error}");
 
         std::fs::remove_dir_all(&d).ok();
     }

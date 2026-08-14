@@ -1,7 +1,8 @@
 //! Residency, streaming and the fit contract.
 //!
-//! Owns: the streaming expert cache, pinning, prefetch, and `FitPolicy`
-//! (Exact/Degrade/Refuse -- see docs/adr/0001-fit-contract.md).
+//! Owns: residency, bounded weight-range caches, pinning, and `FitPolicy`
+//! (Exact/Degrade/Refuse -- see docs/adr/0001-fit-contract.md). Generic prefetch will
+//! build on the same format-neutral range seam; it is not implemented yet.
 //!
 //! Two measured rules govern the caches: LRU returns EXACTLY ZERO on a cyclic layer scan
 //! and must be pinned-prefix there; model residency is demand-driven and LRU is correct
@@ -27,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use beholdd_format::{CheckpointId, Gguf, GgufTensor};
+use beholdd_format::{CheckpointId, RangeReader, WeightLocator, WeightRange};
 
 mod fit;
 mod process;
@@ -141,30 +142,34 @@ pub trait WeightSource: Send + Sync {
     /// Identity of the checkpoint whose tensor locators this source accepts.
     fn checkpoint_id(&self) -> CheckpointId;
 
-    /// Materialise a half-open byte range relative to `tensor`.
+    /// Materialise one checked half-open checkpoint byte range.
     ///
     /// `access` selects a retention policy only. It must never change the bytes returned.
-    fn load_range(
-        &self,
-        tensor: &GgufTensor,
-        range: Range<u64>,
-        access: WeightAccess,
-    ) -> Result<ResidentWeight>;
+    fn load_range(&self, range: &WeightRange, access: WeightAccess) -> Result<ResidentWeight>;
 }
 
-/// Correctness-first direct-read source that reads every requested range from a GGUF.
+/// Correctness-first direct-read source that reads every requested checkpoint range.
 ///
 /// Despite its compatibility name, this does not keep the full checkpoint resident: it
 /// has no cache and performs a positional read for every request. Use
 /// [`FullyResidentSource`] when every tensor payload must be loaded before execution.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct ResidentSource<'a> {
-    checkpoint: &'a Gguf,
+    checkpoint: &'a dyn RangeReader,
+}
+
+impl fmt::Debug for ResidentSource<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentSource")
+            .field("checkpoint_id", &self.checkpoint.checkpoint_id())
+            .finish()
+    }
 }
 
 impl<'a> ResidentSource<'a> {
     /// Borrow a checkpoint as a direct-read source.
-    pub fn new(checkpoint: &'a Gguf) -> Self {
+    pub fn new(checkpoint: &'a dyn RangeReader) -> Self {
         Self { checkpoint }
     }
 }
@@ -174,13 +179,8 @@ impl WeightSource for ResidentSource<'_> {
         self.checkpoint.checkpoint_id()
     }
 
-    fn load_range(
-        &self,
-        tensor: &GgufTensor,
-        range: Range<u64>,
-        _access: WeightAccess,
-    ) -> Result<ResidentWeight> {
-        ResidentWeight::load_slice(self.checkpoint, tensor, range)
+    fn load_range(&self, range: &WeightRange, _access: WeightAccess) -> Result<ResidentWeight> {
+        ResidentWeight::load_range(self.checkpoint, range)
     }
 }
 
@@ -188,43 +188,94 @@ impl WeightSource for ResidentSource<'_> {
 ///
 /// Construction reads the complete checkpoint transactionally before returning. Tensor
 /// payloads are ordered by shard and disk offset while they are read, then packed without
-/// GGUF headers or alignment padding. Consequently [`Self::resident_bytes`] is exactly
+/// checkpoint headers or alignment padding. Consequently [`Self::resident_bytes`] is exactly
 /// the sum of encoded tensor bytes used by the fit planner. Requests return immutable
 /// zero-copy views into the packed allocation and perform no further checkpoint I/O.
-pub struct FullyResidentSource<'a> {
-    checkpoint: &'a Gguf,
+pub struct FullyResidentSource {
+    checkpoint_id: CheckpointId,
     bytes: Arc<Vec<u8>>,
-    tensors: HashMap<CacheKey, Range<usize>>,
+    tensors: HashMap<WeightLocator, Range<usize>>,
     resident_bytes: u64,
 }
 
-impl fmt::Debug for FullyResidentSource<'_> {
+impl fmt::Debug for FullyResidentSource {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("FullyResidentSource")
-            .field("checkpoint_id", &self.checkpoint.checkpoint_id())
+            .field("checkpoint_id", &self.checkpoint_id)
             .field("resident_bytes", &self.resident_bytes)
             .field("tensors", &self.tensors.len())
             .finish()
     }
 }
 
-impl<'a> FullyResidentSource<'a> {
+impl FullyResidentSource {
     /// Load every tensor payload from `checkpoint` into one packed allocation.
-    pub fn load(checkpoint: &'a Gguf) -> Result<Self> {
+    pub fn load(checkpoint: &dyn RangeReader) -> Result<Self> {
         let mut tensors = Vec::new();
-        tensors
-            .try_reserve_exact(checkpoint.len())
-            .map_err(|error| anyhow!("cannot allocate fully resident tensor list: {error}"))?;
-        for name in checkpoint.names() {
-            let tensor = checkpoint
-                .get(name)
-                .expect("a name from the GGUF index resolves");
-            tensors.push((name, tensor));
+        for tensor in checkpoint.locators() {
+            tensors.try_reserve(1).map_err(|error| {
+                anyhow!("cannot allocate fully resident weight-locator list: {error}")
+            })?;
+            tensors.push(tensor);
         }
-        tensors.sort_unstable_by_key(|(_, tensor)| (tensor.shard(), tensor.offset()));
+        tensors.sort_unstable_by_key(|tensor| (tensor.shard(), tensor.start(), tensor.end()));
 
-        let resident_bytes = tensors.iter().try_fold(0u64, |total, (_, tensor)| {
+        // Non-empty encoded weights must not alias or overlap. Besides making the
+        // packed-byte forecast untrustworthy, accepting overlaps lets a tiny malformed
+        // file amplify into an arbitrarily large resident allocation. Empty tensors are
+        // valid and may share the same [N,N] extent, so coalesce those harmless aliases.
+        for pair in tensors.windows(2) {
+            let previous = pair[0];
+            let current = pair[1];
+            if previous == current && current.nbytes() != 0 {
+                return Err(anyhow!(
+                    "duplicate non-empty weight locator in shard {} at {}..{}",
+                    current.shard(),
+                    current.start(),
+                    current.end()
+                ));
+            }
+        }
+        tensors.dedup();
+        let mut previous_nonempty: Option<WeightLocator> = None;
+        for tensor in &tensors {
+            if tensor.nbytes() == 0 {
+                continue;
+            }
+            if let Some(previous) = previous_nonempty {
+                if previous.shard() == tensor.shard() && tensor.start() < previous.end() {
+                    return Err(anyhow!(
+                        "overlapping weight locators in shard {}: {}..{} and {}..{}",
+                        tensor.shard(),
+                        previous.start(),
+                        previous.end(),
+                        tensor.start(),
+                        tensor.end()
+                    ));
+                }
+            }
+            previous_nonempty = Some(*tensor);
+        }
+        let tensor_count = tensors.len();
+
+        // Validate the entire index before computing or allocating the packed model.
+        // A malformed reader must not turn an eventual refusal into a model-sized
+        // speculative allocation.
+        for tensor in &tensors {
+            checkpoint
+                .validate_range(&tensor.whole_range())
+                .with_context(|| {
+                    format!(
+                        "validating weight in shard {} at {}..{} before resident allocation",
+                        tensor.shard(),
+                        tensor.start(),
+                        tensor.end()
+                    )
+                })?;
+        }
+
+        let resident_bytes = tensors.iter().try_fold(0u64, |total, tensor| {
             total
                 .checked_add(tensor.nbytes())
                 .context("fully resident checkpoint byte count overflows")
@@ -247,13 +298,15 @@ impl<'a> FullyResidentSource<'a> {
 
         let mut index = HashMap::new();
         index
-            .try_reserve(checkpoint.len())
+            .try_reserve(tensor_count)
             .map_err(|error| anyhow!("cannot allocate fully resident tensor index: {error}"))?;
         let mut packed_start = 0usize;
-        for (name, tensor) in tensors {
+        for tensor in tensors {
             let tensor_len = usize::try_from(tensor.nbytes()).with_context(|| {
                 format!(
-                    "tensor {name} has {} encoded bytes, which does not fit in this address space",
+                    "weight in shard {} at {} has {} encoded bytes, which does not fit in this address space",
+                    tensor.shard(),
+                    tensor.start(),
                     tensor.nbytes()
                 )
             })?;
@@ -261,24 +314,22 @@ impl<'a> FullyResidentSource<'a> {
                 .checked_add(tensor_len)
                 .context("fully resident packed tensor range overflows")?;
             checkpoint
-                .read_into(tensor, &mut bytes[packed_start..packed_end])
-                .with_context(|| format!("preloading tensor {name} into resident memory"))?;
+                .read_range_into(&tensor.whole_range(), &mut bytes[packed_start..packed_end])
+                .with_context(|| {
+                    format!(
+                        "preloading weight from shard {} at {}..{} into resident memory",
+                        tensor.shard(),
+                        tensor.start(),
+                        tensor.end()
+                    )
+                })?;
 
-            let locator_end = tensor
-                .offset()
-                .checked_add(tensor.nbytes())
-                .with_context(|| format!("tensor {name} locator range overflows"))?;
-            let key = CacheKey {
-                shard: tensor.shard(),
-                start: tensor.offset(),
-                end: locator_end,
-            };
-            if index.insert(key, packed_start..packed_end).is_some() {
+            if index.insert(tensor, packed_start..packed_end).is_some() {
                 return Err(anyhow!(
-                    "duplicate tensor locator in GGUF shard {} at {}..{}",
+                    "duplicate weight locator in shard {} at {}..{}",
                     tensor.shard(),
-                    tensor.offset(),
-                    locator_end
+                    tensor.start(),
+                    tensor.end()
                 ));
             }
             packed_start = packed_end;
@@ -286,7 +337,7 @@ impl<'a> FullyResidentSource<'a> {
         debug_assert_eq!(packed_start, resident_len);
 
         Ok(Self {
-            checkpoint,
+            checkpoint_id: checkpoint.checkpoint_id(),
             bytes: Arc::new(bytes),
             tensors: index,
             resident_bytes,
@@ -299,40 +350,31 @@ impl<'a> FullyResidentSource<'a> {
     }
 }
 
-impl WeightSource for FullyResidentSource<'_> {
+impl WeightSource for FullyResidentSource {
     fn checkpoint_id(&self) -> CheckpointId {
-        self.checkpoint.checkpoint_id()
+        self.checkpoint_id
     }
 
-    fn load_range(
-        &self,
-        tensor: &GgufTensor,
-        range: Range<u64>,
-        _access: WeightAccess,
-    ) -> Result<ResidentWeight> {
-        self.checkpoint
-            .resolve_tensor_slice(tensor, range.clone())
-            .context("validating fully resident tensor slice before lookup")?;
-        let locator_end = tensor
-            .offset()
-            .checked_add(tensor.nbytes())
-            .context("fully resident tensor locator range overflows")?;
-        let key = CacheKey {
-            shard: tensor.shard(),
-            start: tensor.offset(),
-            end: locator_end,
-        };
-        let packed = self.tensors.get(&key).with_context(|| {
+    fn load_range(&self, range: &WeightRange, _access: WeightAccess) -> Result<ResidentWeight> {
+        if range.checkpoint_id() != self.checkpoint_id {
+            return Err(anyhow!(
+                "weight range belongs to checkpoint {:?}, not source checkpoint {:?}",
+                range.checkpoint_id(),
+                self.checkpoint_id
+            ));
+        }
+        let locator = range.locator();
+        let packed = self.tensors.get(&locator).with_context(|| {
             format!(
-                "tensor locator in GGUF shard {} at {}..{} was not preloaded",
-                tensor.shard(),
-                tensor.offset(),
-                locator_end
+                "weight locator in shard {} at {}..{} was not preloaded",
+                locator.shard(),
+                locator.start(),
+                locator.end()
             )
         })?;
-        let relative_start = usize::try_from(range.start)
+        let relative_start = usize::try_from(range.start() - locator.start())
             .context("fully resident tensor slice start does not fit in this address space")?;
-        let relative_end = usize::try_from(range.end)
+        let relative_end = usize::try_from(range.end() - locator.start())
             .context("fully resident tensor slice end does not fit in this address space")?;
         let start = packed
             .start
@@ -553,16 +595,25 @@ impl CacheState {
 /// small reads cannot turn the cache into a misleading non-prefix sample. Demand reads
 /// use exact LRU replacement. Entries are shared with returned [`ResidentWeight`] values,
 /// so a cache hit performs no checkpoint read and no byte copy.
-#[derive(Debug)]
 pub struct StreamingSource<'a> {
-    checkpoint: &'a Gguf,
+    checkpoint: &'a dyn RangeReader,
     config: CacheConfig,
     state: Mutex<CacheState>,
 }
 
+impl fmt::Debug for StreamingSource<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StreamingSource")
+            .field("checkpoint_id", &self.checkpoint.checkpoint_id())
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a> StreamingSource<'a> {
     /// Create a streaming source with explicit pinned and demand-cache limits.
-    pub fn new(checkpoint: &'a Gguf, config: CacheConfig) -> Self {
+    pub fn new(checkpoint: &'a dyn RangeReader, config: CacheConfig) -> Self {
         Self {
             checkpoint,
             config,
@@ -584,14 +635,9 @@ impl<'a> StreamingSource<'a> {
         Ok(state.stats())
     }
 
-    fn read(
-        &self,
-        tensor: &GgufTensor,
-        range: Range<u64>,
-        state: &mut CacheState,
-    ) -> Result<ResidentWeight> {
+    fn read(&self, range: &WeightRange, state: &mut CacheState) -> Result<ResidentWeight> {
         let started = Instant::now();
-        let result = ResidentWeight::load_slice(self.checkpoint, tensor, range);
+        let result = ResidentWeight::load_range(self.checkpoint, range);
         let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         state.read_nanos = state.read_nanos.saturating_add(elapsed);
         let weight = result?;
@@ -602,8 +648,7 @@ impl<'a> StreamingSource<'a> {
     fn load_cyclic(
         &self,
         key: CacheKey,
-        tensor: &GgufTensor,
-        range: Range<u64>,
+        range: &WeightRange,
         nbytes: u64,
         state: &mut CacheState,
     ) -> Result<ResidentWeight> {
@@ -614,18 +659,18 @@ impl<'a> StreamingSource<'a> {
         state.miss();
 
         if nbytes == 0 || state.pinning_closed {
-            return self.read(tensor, range, state);
+            return self.read(range, state);
         }
         let Some(projected) = state.pinned_bytes.checked_add(nbytes) else {
             state.pinning_closed = true;
-            return self.read(tensor, range, state);
+            return self.read(range, state);
         };
         if projected > self.config.pinned_bytes {
             state.pinning_closed = true;
-            return self.read(tensor, range, state);
+            return self.read(range, state);
         }
 
-        let weight = self.read(tensor, range, state)?;
+        let weight = self.read(range, state)?;
         state.pinned.insert(key, weight.clone());
         state.pinned_bytes = projected;
         Ok(weight)
@@ -634,8 +679,7 @@ impl<'a> StreamingSource<'a> {
     fn load_demand(
         &self,
         key: CacheKey,
-        tensor: &GgufTensor,
-        range: Range<u64>,
+        range: &WeightRange,
         nbytes: u64,
         state: &mut CacheState,
     ) -> Result<ResidentWeight> {
@@ -653,7 +697,7 @@ impl<'a> StreamingSource<'a> {
             return Ok(weight);
         }
         state.miss();
-        let weight = self.read(tensor, range, state)?;
+        let weight = self.read(range, state)?;
         if nbytes == 0 || nbytes > self.config.demand_bytes {
             return Ok(weight);
         }
@@ -691,24 +735,15 @@ impl WeightSource for StreamingSource<'_> {
         self.checkpoint.checkpoint_id()
     }
 
-    fn load_range(
-        &self,
-        tensor: &GgufTensor,
-        range: Range<u64>,
-        access: WeightAccess,
-    ) -> Result<ResidentWeight> {
-        let absolute = self
-            .checkpoint
-            .resolve_tensor_slice(tensor, range.clone())
-            .context("validating streaming tensor slice before cache lookup")?;
-        let nbytes = range
-            .end
-            .checked_sub(range.start)
-            .context("validated streaming tensor range is reversed")?;
+    fn load_range(&self, range: &WeightRange, access: WeightAccess) -> Result<ResidentWeight> {
+        self.checkpoint
+            .validate_range(range)
+            .context("validating streaming weight range before cache lookup")?;
+        let nbytes = range.nbytes();
         let key = CacheKey {
-            shard: tensor.shard(),
-            start: absolute.start,
-            end: absolute.end,
+            shard: range.shard(),
+            start: range.start(),
+            end: range.end(),
         };
         let mut state = self
             .state
@@ -716,8 +751,8 @@ impl WeightSource for StreamingSource<'_> {
             .map_err(|_| anyhow!("streaming weight-cache lock is poisoned"))?;
         state.request();
         match access {
-            WeightAccess::Cyclic => self.load_cyclic(key, tensor, range, nbytes, &mut state),
-            WeightAccess::Demand => self.load_demand(key, tensor, range, nbytes, &mut state),
+            WeightAccess::Cyclic => self.load_cyclic(key, range, nbytes, &mut state),
+            WeightAccess::Demand => self.load_demand(key, range, nbytes, &mut state),
         }
     }
 }
@@ -744,33 +779,44 @@ impl fmt::Debug for ResidentWeight {
 }
 
 impl ResidentWeight {
-    /// Load the complete encoded bytes of a located GGUF tensor into resident memory.
-    pub fn load(checkpoint: &Gguf, tensor: &GgufTensor) -> Result<Self> {
-        Self::load_slice(checkpoint, tensor, 0..tensor.nbytes()).with_context(|| {
+    /// Load the complete encoded bytes of a format-neutral weight locator.
+    pub fn load(checkpoint: &dyn RangeReader, locator: WeightLocator) -> Result<Self> {
+        Self::load_range(checkpoint, &locator.whole_range()).with_context(|| {
             format!(
-                "loading {}-byte tensor from GGUF shard {} at offset {}",
-                tensor.nbytes(),
-                tensor.shard(),
-                tensor.offset()
+                "loading {}-byte weight from shard {} at offset {}",
+                locator.nbytes(),
+                locator.shard(),
+                locator.start()
             )
         })
     }
 
-    /// Load a byte subrange of a located GGUF tensor into resident memory.
+    /// Resolve and load a byte subrange of a format-neutral weight locator.
     ///
     /// `range` is half-open and relative to the tensor's start. Invalid, overflowing or
     /// out-of-bounds ranges are rejected by the checkpoint reader before any I/O.
-    pub fn load_slice(checkpoint: &Gguf, tensor: &GgufTensor, range: Range<u64>) -> Result<Self> {
+    pub fn load_slice(
+        checkpoint: &dyn RangeReader,
+        locator: WeightLocator,
+        range: Range<u64>,
+    ) -> Result<Self> {
+        let range = locator
+            .range(range)
+            .context("validating resident weight slice before allocation")?;
+        Self::load_range(checkpoint, &range)
+    }
+
+    /// Load one checked format-neutral checkpoint range into resident memory.
+    pub fn load_range(checkpoint: &dyn RangeReader, range: &WeightRange) -> Result<Self> {
         checkpoint
-            .resolve_tensor_slice(tensor, range.clone())
-            .context("validating resident tensor slice before allocation")?;
-        // The format preflight above has already established ordering, tensor bounds,
-        // source identity and absolute shard bounds without allocating.
-        let nbytes = range.end - range.start;
+            .validate_range(range)
+            .context("validating resident weight range before allocation")?;
+        let nbytes = range.nbytes();
         let len = usize::try_from(nbytes).with_context(|| {
             format!(
-                "resident tensor slice {}..{} ({nbytes} bytes) does not fit in address space",
-                range.start, range.end
+                "resident weight range {}..{} ({nbytes} bytes) does not fit in address space",
+                range.start(),
+                range.end()
             )
         })?;
 
@@ -779,15 +825,15 @@ impl ResidentWeight {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(len).map_err(|err| {
             anyhow!(
-                "cannot allocate {nbytes} resident bytes for tensor slice {}..{} in GGUF shard {}: {err}",
-                range.start,
-                range.end,
-                tensor.shard()
+                "cannot allocate {nbytes} resident bytes for weight range {}..{} in shard {}: {err}",
+                range.start(),
+                range.end(),
+                range.shard()
             )
         })?;
         bytes.resize(len, 0);
 
-        checkpoint.read_tensor_slice_into(tensor, range, &mut bytes)?;
+        checkpoint.read_range_into(range, &mut bytes)?;
         let range = 0..bytes.len();
         Ok(Self {
             bytes: Arc::new(bytes),
@@ -867,7 +913,13 @@ mod tests {
     use std::os::unix::fs::FileExt;
     use std::path::{Path, PathBuf};
 
+    use beholdd_format::{Gguf, GgufTensor, SafeTensors};
+
     use super::*;
+
+    fn gguf_range(tensor: &GgufTensor, range: Range<u64>) -> WeightRange {
+        tensor.locator().range(range).unwrap()
+    }
 
     fn write_fixture(path: &Path) {
         let mut bytes = Vec::new();
@@ -917,11 +969,241 @@ mod tests {
         File::create(path).unwrap().write_all(&bytes).unwrap();
     }
 
+    fn write_two_tensor_safetensors_fixture(path: &Path) {
+        let header = br#"{"first":{"dtype":"I8","shape":[5],"data_offsets":[0,5]},"second":{"dtype":"I8","shape":[3],"data_offsets":[5,8]}}"#;
+        let mut file = File::create(path).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(header).unwrap();
+        file.write_all(&[10, 11, 12, 13, 14, 20, 21, 22]).unwrap();
+    }
+
+    fn write_empty_alias_safetensors_fixture(path: &Path) {
+        let header = br#"{"empty_a":{"dtype":"I8","shape":[0],"data_offsets":[0,0]},"empty_b":{"dtype":"I8","shape":[0],"data_offsets":[0,0]},"value":{"dtype":"I8","shape":[1],"data_offsets":[0,1]}}"#;
+        let mut file = File::create(path).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(header).unwrap();
+        file.write_all(&[42]).unwrap();
+    }
+
     fn tmpdir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("beholdd-memory-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn assert_source_matrix(
+        checkpoint: &dyn RangeReader,
+        first: WeightLocator,
+        second: WeightLocator,
+    ) {
+        let first_full = first.whole_range();
+        let first_slice = first.range(1..4).unwrap();
+        let second_full = second.whole_range();
+        let second_slice = second.range(1..3).unwrap();
+        let requests: [(WeightRange, &[u8]); 4] = [
+            (first_full, &[10, 11, 12, 13, 14]),
+            (first_slice, &[11, 12, 13]),
+            (second_full, &[20, 21, 22]),
+            (second_slice, &[21, 22]),
+        ];
+
+        let assert_all = |source: &dyn WeightSource| {
+            for access in [WeightAccess::Cyclic, WeightAccess::Demand] {
+                for (range, expected) in requests {
+                    assert_eq!(
+                        source.load_range(&range, access).unwrap().bytes(),
+                        expected,
+                        "wrong bytes for {range:?} with {access:?}"
+                    );
+                }
+            }
+        };
+
+        let direct = ResidentSource::new(checkpoint);
+        assert_all(&direct);
+
+        let resident = FullyResidentSource::load(checkpoint).unwrap();
+        assert_eq!(resident.resident_bytes(), 8);
+        assert_all(&resident);
+
+        let streamed = StreamingSource::new(checkpoint, CacheConfig::new(16, 16).unwrap());
+        assert_all(&streamed);
+        let initial = streamed
+            .load_range(&first_full, WeightAccess::Cyclic)
+            .unwrap();
+        let hit = streamed
+            .load_range(&first_full, WeightAccess::Cyclic)
+            .unwrap();
+        assert_eq!(initial.bytes(), &[10, 11, 12, 13, 14]);
+        assert!(Arc::ptr_eq(&initial.bytes, &hit.bytes));
+        assert!(streamed.stats().unwrap().hits() >= 1);
+        assert!(streamed.stats().unwrap().cached_bytes() <= streamed.config().total_bytes());
+    }
+
+    fn assert_failure_matrix(
+        checkpoint: &dyn RangeReader,
+        local: WeightLocator,
+        foreign: WeightLocator,
+        path: &Path,
+    ) {
+        let direct = ResidentSource::new(checkpoint);
+        let resident = FullyResidentSource::load(checkpoint).unwrap();
+        let streamed = StreamingSource::new(checkpoint, CacheConfig::new(16, 16).unwrap());
+        for source in [
+            &direct as &dyn WeightSource,
+            &resident as &dyn WeightSource,
+            &streamed as &dyn WeightSource,
+        ] {
+            let foreign_error = source
+                .load_range(&foreign.whole_range(), WeightAccess::Demand)
+                .unwrap_err();
+            let foreign_error = format!("{foreign_error:#}");
+            assert!(
+                foreign_error.contains("belongs to checkpoint"),
+                "got: {foreign_error}"
+            );
+        }
+        assert_eq!(streamed.stats().unwrap(), CacheStats::default());
+
+        let reversed = local
+            .range(Range { start: 2, end: 1 })
+            .unwrap_err()
+            .to_string();
+        assert!(reversed.contains("invalid weight-relative byte range"));
+        let oob = local
+            .range(local.nbytes()..local.nbytes() + 1)
+            .unwrap_err()
+            .to_string();
+        assert!(oob.contains("outside the"), "got: {oob}");
+        assert_eq!(streamed.stats().unwrap(), CacheStats::default());
+
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(local.end() - 1)
+            .unwrap();
+        let truncated = direct
+            .load_range(&local.whole_range(), WeightAccess::Demand)
+            .unwrap_err();
+        let truncated = format!("{truncated:#}");
+        assert!(
+            truncated.contains("failed to fill whole buffer"),
+            "got: {truncated}"
+        );
+
+        let failed_stream = StreamingSource::new(checkpoint, CacheConfig::new(16, 16).unwrap());
+        let truncated = failed_stream
+            .load_range(&local.whole_range(), WeightAccess::Demand)
+            .unwrap_err();
+        assert!(
+            format!("{truncated:#}").contains("failed to fill whole buffer"),
+            "got: {truncated:#}"
+        );
+        let stats = failed_stream.stats().unwrap();
+        assert_eq!(stats.requests(), 1);
+        assert_eq!(stats.misses(), 1);
+        assert_eq!(stats.hits(), 0);
+        assert_eq!(stats.read_bytes(), 0);
+        assert_eq!(stats.cached_bytes(), 0);
+
+        let truncated = FullyResidentSource::load(checkpoint).unwrap_err();
+        assert!(
+            format!("{truncated:#}").contains("failed to fill whole buffer"),
+            "got: {truncated:#}"
+        );
+    }
+
+    #[test]
+    fn gguf_and_safetensors_share_the_same_direct_resident_and_streaming_contract() {
+        let gguf_dir = tmpdir("format-matrix-gguf");
+        let gguf_path = gguf_dir.join("m.gguf");
+        write_two_tensor_fixture(&gguf_path);
+        let gguf = Gguf::open(&gguf_path).unwrap();
+        assert_source_matrix(
+            &gguf,
+            gguf.get("first").unwrap().locator(),
+            gguf.get("second").unwrap().locator(),
+        );
+
+        let safetensors_dir = tmpdir("format-matrix-safetensors");
+        let safetensors_path = safetensors_dir.join("m.safetensors");
+        write_two_tensor_safetensors_fixture(&safetensors_path);
+        let safetensors = SafeTensors::open(&safetensors_path).unwrap();
+        assert_source_matrix(
+            &safetensors,
+            safetensors.get("first").unwrap().locator(),
+            safetensors.get("second").unwrap().locator(),
+        );
+
+        std::fs::remove_dir_all(gguf_dir).ok();
+        std::fs::remove_dir_all(safetensors_dir).ok();
+    }
+
+    #[test]
+    fn gguf_and_safetensors_share_the_same_range_refusal_contract() {
+        let gguf_dir = tmpdir("format-refusal-gguf");
+        let gguf_path = gguf_dir.join("m.gguf");
+        write_two_tensor_fixture(&gguf_path);
+        let gguf = Gguf::open(&gguf_path).unwrap();
+        let gguf_foreign = Gguf::open(&gguf_path).unwrap();
+        assert_failure_matrix(
+            &gguf,
+            gguf.get("second").unwrap().locator(),
+            gguf_foreign.get("second").unwrap().locator(),
+            &gguf_path,
+        );
+
+        let safetensors_dir = tmpdir("format-refusal-safetensors");
+        let safetensors_path = safetensors_dir.join("m.safetensors");
+        write_two_tensor_safetensors_fixture(&safetensors_path);
+        let safetensors = SafeTensors::open(&safetensors_path).unwrap();
+        let safetensors_foreign = SafeTensors::open(&safetensors_path).unwrap();
+        assert_failure_matrix(
+            &safetensors,
+            safetensors.get("second").unwrap().locator(),
+            safetensors_foreign.get("second").unwrap().locator(),
+            &safetensors_path,
+        );
+
+        std::fs::remove_dir_all(gguf_dir).ok();
+        std::fs::remove_dir_all(safetensors_dir).ok();
+    }
+
+    #[test]
+    fn fully_resident_source_coalesces_valid_empty_safetensors_aliases() {
+        let dir = tmpdir("empty-safetensors-aliases");
+        let path = dir.join("m.safetensors");
+        write_empty_alias_safetensors_fixture(&path);
+        let checkpoint = SafeTensors::open(&path).unwrap();
+        let first = checkpoint.get("empty_a").unwrap().locator();
+        let second = checkpoint.get("empty_b").unwrap().locator();
+        assert_eq!(first, second);
+
+        let source = FullyResidentSource::load(&checkpoint).unwrap();
+        assert_eq!(source.resident_bytes(), 1);
+        assert!(source
+            .load_range(&first.whole_range(), WeightAccess::Demand)
+            .unwrap()
+            .is_empty());
+        assert!(source
+            .load_range(&second.whole_range(), WeightAccess::Cyclic)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            source
+                .load_range(
+                    &checkpoint.get("value").unwrap().locator().whole_range(),
+                    WeightAccess::Demand,
+                )
+                .unwrap()
+                .bytes(),
+            &[42]
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -932,16 +1214,16 @@ mod tests {
         let checkpoint = Gguf::open(&path).unwrap();
         let tensor = checkpoint.get("weight").unwrap();
 
-        let full = ResidentWeight::load(&checkpoint, tensor).unwrap();
+        let full = ResidentWeight::load(&checkpoint, tensor.locator()).unwrap();
         assert_eq!(full.bytes(), &[10, 11, 12, 13, 14, 15, 16, 17]);
         assert_eq!(full.len(), 8);
         assert!(!full.is_empty());
         assert_eq!(full.as_ref(), full.bytes());
 
-        let slice = ResidentWeight::load_slice(&checkpoint, tensor, 2..6).unwrap();
+        let slice = ResidentWeight::load_slice(&checkpoint, tensor.locator(), 2..6).unwrap();
         assert_eq!(slice.into_bytes(), vec![12, 13, 14, 15]);
 
-        let empty = ResidentWeight::load_slice(&checkpoint, tensor, 8..8).unwrap();
+        let empty = ResidentWeight::load_slice(&checkpoint, tensor.locator(), 8..8).unwrap();
         assert!(empty.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -956,16 +1238,19 @@ mod tests {
 
         let err = format!(
             "{:#}",
-            ResidentWeight::load_slice(&checkpoint, tensor, 7..9).unwrap_err()
+            ResidentWeight::load_slice(&checkpoint, tensor.locator(), 7..9).unwrap_err()
         );
-        assert!(err.contains("outside a 8-byte tensor"), "got: {err}");
+        assert!(err.contains("outside the 8-byte weight"), "got: {err}");
 
         let reversed = Range { start: 9, end: 7 };
         let err = format!(
             "{:#}",
-            ResidentWeight::load_slice(&checkpoint, tensor, reversed).unwrap_err()
+            ResidentWeight::load_slice(&checkpoint, tensor.locator(), reversed).unwrap_err()
         );
-        assert!(err.contains("invalid tensor byte slice 9..7"), "got: {err}");
+        assert!(
+            err.contains("invalid weight-relative byte range 9..7"),
+            "got: {err}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -984,17 +1269,21 @@ mod tests {
 
         let first = checkpoint.get("first").unwrap();
         let second = checkpoint.get("second").unwrap();
+        let first_full = gguf_range(first, 0..5);
+        let first_slice = gguf_range(first, 1..4);
+        let second_full = gguf_range(second, 0..3);
+        let second_empty = gguf_range(second, 3..3);
         let full = source
-            .load_range(first, 0..5, WeightAccess::Cyclic)
+            .load_range(&first_full, WeightAccess::Cyclic)
             .unwrap();
         let slice = source
-            .load_range(first, 1..4, WeightAccess::Demand)
+            .load_range(&first_slice, WeightAccess::Demand)
             .unwrap();
         let other = source
-            .load_range(second, 0..3, WeightAccess::Cyclic)
+            .load_range(&second_full, WeightAccess::Cyclic)
             .unwrap();
         let empty = source
-            .load_range(second, 3..3, WeightAccess::Demand)
+            .load_range(&second_empty, WeightAccess::Demand)
             .unwrap();
 
         assert_eq!(full.bytes(), &[10, 11, 12, 13, 14]);
@@ -1007,7 +1296,7 @@ mod tests {
         assert_ne!(full, slice);
         assert_eq!(
             slice,
-            ResidentWeight::load_slice(&checkpoint, first, 1..4).unwrap()
+            ResidentWeight::load_slice(&checkpoint, first.locator(), 1..4).unwrap()
         );
         std::fs::remove_dir_all(dir).ok();
     }
@@ -1027,19 +1316,19 @@ mod tests {
         file.sync_all().unwrap();
 
         let resident = source
-            .load_range(tensor, 0..8, WeightAccess::Demand)
+            .load_range(&gguf_range(tensor, 0..8), WeightAccess::Demand)
             .unwrap();
         assert_eq!(resident.bytes(), &[10, 11, 12, 13, 14, 15, 16, 17]);
 
         let direct = ResidentSource::new(&checkpoint)
-            .load_range(tensor, 0..8, WeightAccess::Demand)
+            .load_range(&gguf_range(tensor, 0..8), WeightAccess::Demand)
             .unwrap();
         assert_eq!(direct.bytes(), replacement);
         std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
-    fn fully_resident_source_refuses_foreign_reversed_and_oob_ranges() {
+    fn fully_resident_source_refuses_foreign_ranges_and_locators_refuse_invalid_slices() {
         let first_dir = tmpdir("fully-resident-source-first");
         let second_dir = tmpdir("fully-resident-source-second");
         let first_path = first_dir.join("m.gguf");
@@ -1053,31 +1342,27 @@ mod tests {
         let foreign = format!(
             "{:#}",
             source
-                .load_range(second.get("weight").unwrap(), 0..2, WeightAccess::Demand)
+                .load_range(
+                    &gguf_range(second.get("weight").unwrap(), 0..2),
+                    WeightAccess::Demand,
+                )
                 .unwrap_err()
         );
         assert!(
-            foreign.contains("validating fully resident tensor slice before lookup"),
+            foreign.contains("weight range belongs to checkpoint"),
             "got: {foreign}"
         );
-        assert!(foreign.contains("tensor locator belongs to checkpoint"));
 
         let tensor = first.get("weight").unwrap();
-        let reversed = format!(
-            "{:#}",
-            source
-                .load_range(tensor, Range { start: 3, end: 2 }, WeightAccess::Cyclic)
-                .unwrap_err()
-        );
-        assert!(reversed.contains("invalid tensor byte slice 3..2"));
+        let reversed = tensor
+            .locator()
+            .range(Range { start: 3, end: 2 })
+            .unwrap_err()
+            .to_string();
+        assert!(reversed.contains("invalid weight-relative byte range 3..2"));
 
-        let oob = format!(
-            "{:#}",
-            source
-                .load_range(tensor, 7..9, WeightAccess::Demand)
-                .unwrap_err()
-        );
-        assert!(oob.contains("outside a 8-byte tensor"), "got: {oob}");
+        let oob = tensor.locator().range(7..9).unwrap_err().to_string();
+        assert!(oob.contains("outside the 8-byte weight"), "got: {oob}");
         std::fs::remove_dir_all(first_dir).ok();
         std::fs::remove_dir_all(second_dir).ok();
     }
@@ -1089,12 +1374,9 @@ mod tests {
         write_fixture(&path);
         let checkpoint = Gguf::open(&path).unwrap();
         let source = FullyResidentSource::load(&checkpoint).unwrap();
+        let retained_range = gguf_range(checkpoint.get("weight").unwrap(), 2..6);
         let retained = source
-            .load_range(
-                checkpoint.get("weight").unwrap(),
-                2..6,
-                WeightAccess::Demand,
-            )
+            .load_range(&retained_range, WeightAccess::Demand)
             .unwrap();
 
         drop(source);
@@ -1146,24 +1428,24 @@ mod tests {
 
         assert_eq!(
             source
-                .load_range(tensor, 0..2, WeightAccess::Cyclic)
+                .load_range(&gguf_range(tensor, 0..2), WeightAccess::Cyclic)
                 .unwrap()
                 .bytes(),
             &[10, 11]
         );
         source
-            .load_range(tensor, 0..2, WeightAccess::Cyclic)
+            .load_range(&gguf_range(tensor, 0..2), WeightAccess::Cyclic)
             .unwrap();
         // This does not fit the two remaining bytes, so it closes the pinned prefix.
         source
-            .load_range(tensor, 2..5, WeightAccess::Cyclic)
+            .load_range(&gguf_range(tensor, 2..5), WeightAccess::Cyclic)
             .unwrap();
         // A later small request would fit, but caching it would no longer be a prefix.
         source
-            .load_range(tensor, 5..6, WeightAccess::Cyclic)
+            .load_range(&gguf_range(tensor, 5..6), WeightAccess::Cyclic)
             .unwrap();
         source
-            .load_range(tensor, 5..6, WeightAccess::Cyclic)
+            .load_range(&gguf_range(tensor, 5..6), WeightAccess::Cyclic)
             .unwrap();
 
         let stats = source.stats().unwrap();
@@ -1190,25 +1472,25 @@ mod tests {
         let source = StreamingSource::new(&checkpoint, CacheConfig::new(0, 4).unwrap());
 
         let a = source
-            .load_range(tensor, 0..2, WeightAccess::Demand)
+            .load_range(&gguf_range(tensor, 0..2), WeightAccess::Demand)
             .unwrap();
         let b = source
-            .load_range(tensor, 2..4, WeightAccess::Demand)
+            .load_range(&gguf_range(tensor, 2..4), WeightAccess::Demand)
             .unwrap();
         assert_eq!(a.bytes(), &[10, 11]);
         assert_eq!(b.bytes(), &[12, 13]);
         let a_hit = source
-            .load_range(tensor, 0..2, WeightAccess::Demand)
+            .load_range(&gguf_range(tensor, 0..2), WeightAccess::Demand)
             .unwrap(); // A is newest.
         assert!(Arc::ptr_eq(&a.bytes, &a_hit.bytes));
         source
-            .load_range(tensor, 4..6, WeightAccess::Demand)
+            .load_range(&gguf_range(tensor, 4..6), WeightAccess::Demand)
             .unwrap(); // evicts B.
         source
-            .load_range(tensor, 0..2, WeightAccess::Demand)
+            .load_range(&gguf_range(tensor, 0..2), WeightAccess::Demand)
             .unwrap(); // A survived.
         source
-            .load_range(tensor, 2..4, WeightAccess::Demand)
+            .load_range(&gguf_range(tensor, 2..4), WeightAccess::Demand)
             .unwrap(); // B was evicted.
         assert_eq!(a.bytes(), &[10, 11], "an evicted handle remains valid");
 
@@ -1234,13 +1516,13 @@ mod tests {
         let source = StreamingSource::new(&checkpoint, CacheConfig::new(0, 2).unwrap());
 
         source
-            .load_range(tensor, 0..2, WeightAccess::Demand)
+            .load_range(&gguf_range(tensor, 0..2), WeightAccess::Demand)
             .unwrap();
         source
-            .load_range(tensor, 2..5, WeightAccess::Demand)
+            .load_range(&gguf_range(tensor, 2..5), WeightAccess::Demand)
             .unwrap();
         source
-            .load_range(tensor, 0..2, WeightAccess::Demand)
+            .load_range(&gguf_range(tensor, 0..2), WeightAccess::Demand)
             .unwrap();
 
         let stats = source.stats().unwrap();
@@ -1265,18 +1547,24 @@ mod tests {
         let source = StreamingSource::new(&first, CacheConfig::new(8, 8).unwrap());
 
         let error = source
-            .load_range(second.get("weight").unwrap(), 0..2, WeightAccess::Demand)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("validating streaming tensor slice"));
+            .load_range(
+                &gguf_range(second.get("weight").unwrap(), 0..2),
+                WeightAccess::Demand,
+            )
+            .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("weight range belongs to checkpoint"));
         assert_eq!(source.stats().unwrap(), CacheStats::default());
 
         let reversed = Range { start: 3, end: 2 };
-        let error = source
-            .load_range(first.get("weight").unwrap(), reversed, WeightAccess::Demand)
+        let error = first
+            .get("weight")
+            .unwrap()
+            .locator()
+            .range(reversed)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("validating streaming tensor slice"));
+        assert!(error.contains("invalid weight-relative byte range"));
         assert_eq!(source.stats().unwrap(), CacheStats::default());
         std::fs::remove_dir_all(&first_dir).ok();
         std::fs::remove_dir_all(&second_dir).ok();

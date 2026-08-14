@@ -990,8 +990,13 @@ impl Qwen3Moe {
         label: &str,
     ) -> Result<ResidentTensor> {
         let nbytes = encoded_matrix_bytes(bound.tensor.kind(), bound.rows, bound.cols)?;
+        let range = bound
+            .tensor
+            .locator()
+            .range(0..nbytes)
+            .with_context(|| format!("locating encoded bytes for {label}"))?;
         let storage = source
-            .load_range(&bound.tensor, 0..nbytes, WeightAccess::Cyclic)
+            .load_range(&range, WeightAccess::Cyclic)
             .with_context(|| format!("loading {label}"))?;
         Ok(ResidentTensor {
             storage,
@@ -1036,8 +1041,13 @@ impl Qwen3Moe {
         let end = start
             .checked_add(row_bytes)
             .with_context(|| format!("{label} row end overflows"))?;
+        let range = bound
+            .tensor
+            .locator()
+            .range(start..end)
+            .with_context(|| format!("locating {label} row {row}"))?;
         let storage = source
-            .load_range(&bound.tensor, start..end, WeightAccess::Demand)
+            .load_range(&range, WeightAccess::Demand)
             .with_context(|| format!("loading {label} row {row}"))?;
         Ok(ResidentTensor {
             storage,
@@ -1067,8 +1077,13 @@ impl Qwen3Moe {
         let end = start
             .checked_add(stride)
             .with_context(|| format!("{label} {expert} end overflows"))?;
+        let range = bound
+            .tensor
+            .locator()
+            .range(start..end)
+            .with_context(|| format!("locating {label} {expert}"))?;
         let storage = source
-            .load_range(&bound.tensor, start..end, WeightAccess::Demand)
+            .load_range(&range, WeightAccess::Demand)
             .with_context(|| format!("loading {label} {expert}"))?;
         Ok(ResidentTensor {
             storage,
@@ -1216,7 +1231,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use beholdd_backend::cpu::Cpu;
-    use beholdd_format::{CheckpointId, Gguf, GgufTensor};
+    use beholdd_format::{CheckpointId, Gguf, WeightRange};
     use beholdd_memory::{CacheConfig, FullyResidentSource, ResidentSource, StreamingSource};
 
     use super::*;
@@ -1231,16 +1246,14 @@ mod tests {
             self.inner.checkpoint_id()
         }
 
-        fn load_range(
-            &self,
-            tensor: &GgufTensor,
-            range: std::ops::Range<u64>,
-            access: WeightAccess,
-        ) -> Result<ResidentWeight> {
-            if tensor.offset() == self.refused_offset {
-                bail!("injected tensor load failure at offset {}", tensor.offset());
+        fn load_range(&self, range: &WeightRange, access: WeightAccess) -> Result<ResidentWeight> {
+            if range.locator().start() == self.refused_offset {
+                bail!(
+                    "injected tensor load failure at offset {}",
+                    range.locator().start()
+                );
             }
-            self.inner.load_range(tensor, range, access)
+            self.inner.load_range(range, access)
         }
     }
 

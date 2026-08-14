@@ -13,47 +13,82 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use beholdd_core::DType;
+
+use crate::{validate_range_read, CheckpointId, RangeReader, WeightLocator, WeightRange};
 
 /// One tensor, located.
 #[derive(Debug, Clone)]
 pub struct TensorInfo {
-    /// Index into [`SafeTensors::shards`].
-    pub shard: usize,
-    /// Storage format.
-    pub dtype: DType,
+    locator: WeightLocator,
+    dtype: DType,
     /// Logical shape as the checkpoint declares it. For MXFP4 payloads the last
     /// dimension counts BYTES, so the logical width is twice this.
-    pub shape: Vec<i64>,
-    /// Absolute byte offset within the shard file.
-    pub offset: u64,
-    /// Byte length.
-    pub nbytes: u64,
+    shape: Vec<u64>,
 }
 
 impl TensorInfo {
+    /// Index into the checkpoint's ordered shard list.
+    pub fn shard(&self) -> usize {
+        self.locator.shard()
+    }
+
+    /// Storage format.
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    /// Logical shape as non-negative checkpoint dimensions.
+    pub fn shape(&self) -> &[u64] {
+        &self.shape
+    }
+
+    /// Absolute byte offset within the shard file.
+    pub fn offset(&self) -> u64 {
+        self.locator.start()
+    }
+
+    /// Exact encoded byte length.
+    pub fn nbytes(&self) -> u64 {
+        self.locator.nbytes()
+    }
+
+    /// The opened checkpoint that issued this tensor locator.
+    pub fn checkpoint_id(&self) -> CheckpointId {
+        self.locator.checkpoint_id()
+    }
+
+    /// Format-neutral, checkpoint-bound location of this tensor's encoded bytes.
+    pub fn locator(&self) -> WeightLocator {
+        self.locator
+    }
+
     /// Number of stored elements, which for sub-byte formats is not the element count.
-    pub fn numel(&self) -> i64 {
-        self.shape.iter().product()
+    pub fn numel(&self) -> Option<u64> {
+        self.shape
+            .iter()
+            .try_fold(1u64, |count, &dim| count.checked_mul(dim))
     }
 
     /// Byte range `[offset, offset + nbytes)`.
     pub fn end(&self) -> u64 {
-        self.offset + self.nbytes
+        self.locator.end()
     }
 }
 
 /// An opened checkpoint: one file or a directory of shards.
 #[derive(Debug)]
 pub struct SafeTensors {
-    /// Shard paths, in the order they were discovered.
-    pub shards: Vec<PathBuf>,
+    shards: Vec<PathBuf>,
     files: Vec<File>,
+    shard_lens: Vec<u64>,
     tensors: HashMap<String, TensorInfo>,
+    checkpoint_id: CheckpointId,
 }
 
 impl SafeTensors {
@@ -78,29 +113,69 @@ impl SafeTensors {
         }
         shards.dedup();
 
-        let mut files = Vec::with_capacity(shards.len());
+        let checkpoint_id = CheckpointId::fresh()?;
+        let mut files = Vec::new();
+        files
+            .try_reserve_exact(shards.len())
+            .map_err(|error| anyhow::anyhow!("cannot allocate safetensors file table: {error}"))?;
+        let mut shard_lens = Vec::new();
+        shard_lens
+            .try_reserve_exact(shards.len())
+            .map_err(|error| {
+                anyhow::anyhow!("cannot allocate safetensors shard-size table: {error}")
+            })?;
         let mut tensors: HashMap<String, TensorInfo> = HashMap::new();
         for (idx, sp) in shards.iter().enumerate() {
             let mut f = File::open(sp).with_context(|| format!("opening {}", sp.display()))?;
+            let shard_len = f
+                .metadata()
+                .with_context(|| format!("reading size of {}", sp.display()))?
+                .len();
             let (header, base) = read_header(&mut f)
                 .with_context(|| format!("parsing header of {}", sp.display()))?;
+            if base > shard_len {
+                bail!(
+                    "safetensors payload starts at {base}, beyond {}-byte shard {}",
+                    shard_len,
+                    sp.display()
+                );
+            }
             for (name, v) in header {
                 if name == "__metadata__" {
                     continue;
                 }
-                let info = parse_entry(&name, &v, idx, base)
+                let info = parse_entry(&name, &v, checkpoint_id, idx, base, shard_len)
                     .with_context(|| format!("tensor {name} in {}", sp.display()))?;
                 if let Some(prev) = tensors.insert(name.clone(), info) {
                     bail!(
                         "tensor {name} appears in two shards ({} and {})",
-                        shards[prev.shard].display(),
+                        shards[prev.shard()].display(),
                         sp.display()
                     );
                 }
             }
+            validate_shard_layout(&tensors, idx, base, shard_len)
+                .with_context(|| format!("validating tensor layout of {}", sp.display()))?;
+            shard_lens.push(shard_len);
             files.push(f);
         }
-        Ok(SafeTensors { shards, files, tensors })
+        Ok(SafeTensors {
+            shards,
+            files,
+            shard_lens,
+            tensors,
+            checkpoint_id,
+        })
+    }
+
+    /// Identity shared by this opened checkpoint and all tensor locators it issued.
+    pub fn checkpoint_id(&self) -> CheckpointId {
+        self.checkpoint_id
+    }
+
+    /// Shard paths in deterministic lexical order.
+    pub fn shards(&self) -> &[PathBuf] {
+        &self.shards
     }
 
     /// Look up a tensor. Absence is fatal for a caller that needs it: a missing weight
@@ -130,18 +205,27 @@ impl SafeTensors {
     /// threads on the same file -- which is the whole point when a streaming engine
     /// wants every miss in flight at once.
     pub fn read_into(&self, info: &TensorInfo, buf: &mut [u8]) -> Result<()> {
-        if buf.len() as u64 != info.nbytes {
-            bail!("buffer is {} bytes, tensor is {}", buf.len(), info.nbytes);
-        }
-        self.files[info.shard]
-            .read_exact_at(buf, info.offset)
-            .with_context(|| format!("reading {} bytes at {}", info.nbytes, info.offset))?;
-        Ok(())
+        RangeReader::read_range_into(self, &info.locator().whole_range(), buf)
+    }
+
+    /// Read a tensor-relative byte slice into an equally sized buffer.
+    pub fn read_tensor_slice_into(
+        &self,
+        info: &TensorInfo,
+        range: Range<u64>,
+        buf: &mut [u8],
+    ) -> Result<()> {
+        let range = info.locator().range(range)?;
+        RangeReader::read_range_into(self, &range, buf)
     }
 
     /// Read a tensor into a fresh `Vec`.
     pub fn read(&self, info: &TensorInfo) -> Result<Vec<u8>> {
-        let mut v = vec![0u8; info.nbytes as usize];
+        let len = usize::try_from(info.nbytes()).context("tensor length does not fit this host")?;
+        let mut v = Vec::new();
+        v.try_reserve_exact(len)
+            .map_err(|error| anyhow::anyhow!("cannot allocate {len}-byte tensor: {error}"))?;
+        v.resize(len, 0);
         self.read_into(info, &mut v)?;
         Ok(v)
     }
@@ -157,17 +241,90 @@ impl SafeTensors {
     /// speed.
     pub fn contiguous_run(&self, names: &[&str]) -> Option<(usize, u64, u64)> {
         let first = self.get(names.first()?)?;
-        let mut end = first.offset;
+        let mut end = first.offset();
         let mut total = 0u64;
         for n in names {
             let t = self.get(n)?;
-            if t.shard != first.shard || t.offset != end {
+            if t.shard() != first.shard() || t.offset() != end {
                 return None;
             }
             end = t.end();
-            total += t.nbytes;
+            total = total.checked_add(t.nbytes())?;
         }
-        Some((first.shard, first.offset, total))
+        Some((first.shard(), first.offset(), total))
+    }
+}
+
+fn validate_shard_layout(
+    tensors: &HashMap<String, TensorInfo>,
+    shard: usize,
+    payload_start: u64,
+    shard_len: u64,
+) -> Result<()> {
+    let mut ordered = Vec::new();
+    for (name, tensor) in tensors {
+        if tensor.shard() == shard {
+            ordered
+                .try_reserve(1)
+                .map_err(|error| anyhow::anyhow!("cannot allocate layout index: {error}"))?;
+            ordered.push((name.as_str(), tensor));
+        }
+    }
+    ordered.sort_unstable_by_key(|(name, tensor)| (tensor.offset(), tensor.end(), *name));
+
+    let mut expected = payload_start;
+    for (name, tensor) in ordered {
+        if tensor.offset() != expected {
+            let problem = if tensor.offset() < expected {
+                "overlaps an earlier tensor"
+            } else {
+                "leaves a hole after the earlier tensor"
+            };
+            bail!(
+                "tensor {name} starts at {}, expected {expected}; its range {problem}",
+                tensor.offset()
+            );
+        }
+        expected = tensor.end();
+    }
+    if expected != shard_len {
+        bail!(
+            "tensor payload ends at {expected}, but shard ends at {shard_len}; trailing payload bytes are not indexed"
+        );
+    }
+    Ok(())
+}
+
+impl RangeReader for SafeTensors {
+    fn checkpoint_id(&self) -> CheckpointId {
+        self.checkpoint_id
+    }
+
+    fn locators(&self) -> Box<dyn Iterator<Item = WeightLocator> + '_> {
+        Box::new(self.tensors.values().map(TensorInfo::locator))
+    }
+
+    fn shard_count(&self) -> usize {
+        self.files.len()
+    }
+
+    fn shard_len(&self, shard: usize) -> Option<u64> {
+        self.shard_lens.get(shard).copied()
+    }
+
+    fn read_range_into(&self, range: &WeightRange, buf: &mut [u8]) -> Result<()> {
+        validate_range_read(self, range, buf)?;
+        self.files[range.shard()]
+            .read_exact_at(buf, range.start())
+            .with_context(|| {
+                format!(
+                    "reading safetensors weight range {}..{} from shard {}",
+                    range.start(),
+                    range.end(),
+                    range.shard()
+                )
+            })?;
+        Ok(())
     }
 }
 
@@ -193,21 +350,34 @@ fn read_header(f: &mut File) -> Result<(Vec<(String, serde_json::Value)>, u64)> 
 fn parse_entry(
     name: &str,
     v: &serde_json::Value,
+    checkpoint_id: CheckpointId,
     shard: usize,
     base: u64,
+    shard_len: u64,
 ) -> Result<TensorInfo> {
-    let dt_str = v.get("dtype").and_then(|d| d.as_str()).context("no dtype")?;
+    let dt_str = v
+        .get("dtype")
+        .and_then(|d| d.as_str())
+        .context("no dtype")?;
     let dtype = DType::from_safetensors(dt_str)
         // Refusing an unknown dtype is deliberate. Skipping it would leave a tensor
         // silently absent, and an absent weight reads as zeros and still generates text.
         .with_context(|| format!("unsupported dtype {dt_str} on {name}"))?;
-    let shape: Vec<i64> = v
+    let shape_values = v
         .get("shape")
         .and_then(|s| s.as_array())
-        .context("no shape")?
-        .iter()
-        .map(|x| x.as_i64().unwrap_or(0))
-        .collect();
+        .context("no shape")?;
+    let mut shape = Vec::new();
+    shape
+        .try_reserve_exact(shape_values.len())
+        .map_err(|error| anyhow::anyhow!("cannot allocate tensor shape: {error}"))?;
+    for (axis, value) in shape_values.iter().enumerate() {
+        shape.push(
+            value
+                .as_u64()
+                .with_context(|| format!("shape axis {axis} is not a non-negative integer"))?,
+        );
+    }
     let offs = v
         .get("data_offsets")
         .and_then(|o| o.as_array())
@@ -220,12 +390,36 @@ fn parse_entry(
     if end < start {
         bail!("data_offsets are reversed: {start}..{end}");
     }
+    let offset = base
+        .checked_add(start)
+        .context("absolute tensor start offset overflows")?;
+    let absolute_end = base
+        .checked_add(end)
+        .context("absolute tensor end offset overflows")?;
+    if absolute_end > shard_len {
+        bail!("encoded range {offset}..{absolute_end} is beyond {shard_len}-byte shard");
+    }
+    let nbytes = end - start;
+    let numel = shape.iter().try_fold(1u64, |count, &dim| {
+        count
+            .checked_mul(dim)
+            .with_context(|| format!("element count overflows for shape {shape:?}"))
+    })?;
+    if let Some(element_bytes) = dtype.size() {
+        let expected = numel
+            .checked_mul(u64::try_from(element_bytes).expect("dtype size fits u64"))
+            .context("encoded tensor byte count overflows")?;
+        if nbytes != expected {
+            bail!(
+                "dtype {dtype:?} and shape {shape:?} require {expected} bytes, data_offsets declare {nbytes}"
+            );
+        }
+    }
+    let locator = WeightLocator::new(checkpoint_id, shard, offset, nbytes)?;
     Ok(TensorInfo {
-        shard,
+        locator,
         dtype,
         shape,
-        offset: base + start,
-        nbytes: end - start,
     })
 }
 
@@ -259,6 +453,21 @@ mod tests {
         p
     }
 
+    fn write_raw_fixture(
+        dir: &Path,
+        name: &str,
+        header: serde_json::Value,
+        payload: &[u8],
+    ) -> PathBuf {
+        let json = serde_json::to_vec(&header).unwrap();
+        let p = dir.join(name);
+        let mut f = File::create(&p).unwrap();
+        f.write_all(&(json.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&json).unwrap();
+        f.write_all(payload).unwrap();
+        p
+    }
+
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("beholdd-st-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -280,8 +489,8 @@ mod tests {
         let w = st.get("w").unwrap();
         assert_eq!(w.dtype, DType::Bf16);
         assert_eq!(w.shape, vec![2, 4]);
-        assert_eq!(w.nbytes, 16);
-        assert_eq!(w.numel(), 8);
+        assert_eq!(w.nbytes(), 16);
+        assert_eq!(w.numel(), Some(8));
 
         // The payload must actually be where we said it was.
         let bytes = st.read(w).unwrap();
@@ -290,7 +499,7 @@ mod tests {
 
         // And the second tensor starts exactly where the first ends.
         let s = st.get("s").unwrap();
-        assert_eq!(s.offset, w.end());
+        assert_eq!(s.offset(), w.end());
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -363,8 +572,243 @@ mod tests {
         write_fixture(&d, "model-00002.safetensors", &[("b", "F32", vec![1], 4)]);
         write_fixture(&d, "model-00001.safetensors", &[("a", "F32", vec![1], 4)]);
         let st = SafeTensors::open(&d).unwrap();
-        assert_eq!(st.get("a").unwrap().shard, 0, "shard 0 must be model-00001");
-        assert_eq!(st.get("b").unwrap().shard, 1);
+        assert_eq!(
+            st.get("a").unwrap().shard(),
+            0,
+            "shard 0 must be model-00001"
+        );
+        assert_eq!(st.get("b").unwrap().shard(), 1);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn checkpoint_bound_ranges_reject_foreign_locators_and_bad_shards() {
+        let d = tmpdir("range-identity");
+        let p = write_fixture(&d, "a.safetensors", &[("w", "I8", vec![8], 8)]);
+        let first = SafeTensors::open(&p).unwrap();
+        let second = SafeTensors::open(&p).unwrap();
+        let info = first.get("w").unwrap();
+
+        let error = second.read_into(info, &mut [0; 8]).unwrap_err().to_string();
+        assert!(error.contains("belongs to checkpoint"), "got: {error}");
+        assert!(error.contains("not source checkpoint"), "got: {error}");
+
+        let bad = WeightLocator::new(first.checkpoint_id(), 9, 0, 1)
+            .unwrap()
+            .whole_range();
+        let error = RangeReader::read_range_into(&first, &bad, &mut [0])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("names shard 9"), "got: {error}");
+
+        let overflow = WeightLocator::new(first.checkpoint_id(), 0, u64::MAX - 1, 4)
+            .unwrap_err()
+            .to_string();
+        assert!(overflow.contains("weight byte extent overflows"));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn tensor_slices_reject_reversed_out_of_bounds_and_wrong_buffer_lengths() {
+        let d = tmpdir("range-errors");
+        let p = write_fixture(&d, "a.safetensors", &[("w", "I8", vec![8], 8)]);
+        let st = SafeTensors::open(&p).unwrap();
+        let info = st.get("w").unwrap();
+
+        let error = st
+            .read_tensor_slice_into(info, Range { start: 7, end: 3 }, &mut [])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("invalid weight-relative byte range 7..3"));
+
+        let error = st
+            .read_tensor_slice_into(info, 7..9, &mut [0; 2])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("outside the 8-byte weight"), "got: {error}");
+
+        let error = st
+            .read_tensor_slice_into(info, 2..6, &mut [0; 3])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("buffer is 3 bytes"), "got: {error}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn declared_truncation_is_rejected_during_open() {
+        let d = tmpdir("truncated-open");
+        let p = write_fixture(&d, "a.safetensors", &[("w", "I8", vec![8], 8)]);
+        let len = std::fs::metadata(&p).unwrap().len();
+        File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_len(len - 1)
+            .unwrap();
+
+        let error = format!("{:#}", SafeTensors::open(&p).unwrap_err());
+        assert!(error.contains("encoded range"), "got: {error}");
+        assert!(error.contains("beyond"), "got: {error}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_file_truncated_after_open_produces_a_short_read_error() {
+        let d = tmpdir("truncated-read");
+        let p = write_fixture(&d, "a.safetensors", &[("w", "I8", vec![8], 8)]);
+        let st = SafeTensors::open(&p).unwrap();
+        let info = st.get("w").unwrap();
+        File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_len(info.end() - 1)
+            .unwrap();
+
+        let error = st.read_into(info, &mut [0; 8]).unwrap_err().to_string();
+        assert!(
+            error.contains("reading safetensors weight range"),
+            "got: {error}"
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn absolute_offset_overflow_and_invalid_shapes_are_rejected() {
+        let d = tmpdir("header-arithmetic");
+        let overflow = write_raw_fixture(
+            &d,
+            "overflow.safetensors",
+            serde_json::json!({
+                "w": {"dtype": "I8", "shape": [1], "data_offsets": [u64::MAX - 1, u64::MAX]}
+            }),
+            &[],
+        );
+        let error = format!("{:#}", SafeTensors::open(&overflow).unwrap_err());
+        assert!(
+            error.contains("absolute tensor start offset overflows"),
+            "got: {error}"
+        );
+
+        let negative = write_raw_fixture(
+            &d,
+            "negative.safetensors",
+            serde_json::json!({
+                "w": {"dtype": "I8", "shape": [-1], "data_offsets": [0, 1]}
+            }),
+            &[0],
+        );
+        let error = format!("{:#}", SafeTensors::open(&negative).unwrap_err());
+        assert!(error.contains("shape axis 0"), "got: {error}");
+        assert!(error.contains("non-negative integer"), "got: {error}");
+
+        let shape_overflow = write_raw_fixture(
+            &d,
+            "shape-overflow.safetensors",
+            serde_json::json!({
+                "w": {"dtype": "I8", "shape": [u64::MAX, 2], "data_offsets": [0, 0]}
+            }),
+            &[],
+        );
+        let error = format!("{:#}", SafeTensors::open(&shape_overflow).unwrap_err());
+        assert!(error.contains("element count overflows"), "got: {error}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn dtype_shape_and_declared_byte_count_must_agree() {
+        let d = tmpdir("byte-count");
+        let p = write_raw_fixture(
+            &d,
+            "bad.safetensors",
+            serde_json::json!({
+                "w": {"dtype": "F32", "shape": [2], "data_offsets": [0, 4]}
+            }),
+            &[0; 4],
+        );
+        let error = format!("{:#}", SafeTensors::open(&p).unwrap_err());
+        assert!(error.contains("require 8 bytes"), "got: {error}");
+        assert!(error.contains("declare 4"), "got: {error}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn layout_accepts_empty_aliases_and_refuses_overlap_holes_and_trailing_bytes() {
+        let d = tmpdir("layout-integrity");
+        let valid = write_raw_fixture(
+            &d,
+            "valid-empty.safetensors",
+            serde_json::json!({
+                "empty_a": {"dtype": "I8", "shape": [0], "data_offsets": [0, 0]},
+                "empty_b": {"dtype": "I8", "shape": [0], "data_offsets": [0, 0]},
+                "value": {"dtype": "I8", "shape": [1], "data_offsets": [0, 1]}
+            }),
+            &[7],
+        );
+        let checkpoint = SafeTensors::open(&valid).unwrap();
+        assert_eq!(checkpoint.len(), 3);
+        assert_eq!(checkpoint.get("empty_a").unwrap().nbytes(), 0);
+        assert_eq!(checkpoint.get("empty_b").unwrap().nbytes(), 0);
+
+        let overlap = write_raw_fixture(
+            &d,
+            "overlap.safetensors",
+            serde_json::json!({
+                "a": {"dtype": "I8", "shape": [2], "data_offsets": [0, 2]},
+                "b": {"dtype": "I8", "shape": [2], "data_offsets": [1, 3]}
+            }),
+            &[1, 2, 3],
+        );
+        let error = format!("{:#}", SafeTensors::open(&overlap).unwrap_err());
+        assert!(error.contains("overlaps an earlier tensor"), "got: {error}");
+
+        let hole = write_raw_fixture(
+            &d,
+            "hole.safetensors",
+            serde_json::json!({
+                "a": {"dtype": "I8", "shape": [1], "data_offsets": [0, 1]},
+                "b": {"dtype": "I8", "shape": [1], "data_offsets": [2, 3]}
+            }),
+            &[1, 2, 3],
+        );
+        let error = format!("{:#}", SafeTensors::open(&hole).unwrap_err());
+        assert!(error.contains("leaves a hole"), "got: {error}");
+
+        let trailing = write_raw_fixture(
+            &d,
+            "trailing.safetensors",
+            serde_json::json!({
+                "a": {"dtype": "I8", "shape": [1], "data_offsets": [0, 1]}
+            }),
+            &[1, 2],
+        );
+        let error = format!("{:#}", SafeTensors::open(&trailing).unwrap_err());
+        assert!(
+            error.contains("trailing payload bytes are not indexed"),
+            "got: {error}"
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn generic_reader_enumerates_all_locators() {
+        let d = tmpdir("locator-enumeration");
+        let p = write_fixture(
+            &d,
+            "a.safetensors",
+            &[("a", "I8", vec![4], 4), ("b", "I8", vec![8], 8)],
+        );
+        let st = SafeTensors::open(&p).unwrap();
+        let mut locators: Vec<_> = RangeReader::locators(&st).collect();
+        locators.sort_unstable_by_key(|locator| locator.start());
+        assert_eq!(
+            locators,
+            [
+                st.get("a").unwrap().locator(),
+                st.get("b").unwrap().locator()
+            ]
+        );
         std::fs::remove_dir_all(&d).ok();
     }
 }

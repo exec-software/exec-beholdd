@@ -21,7 +21,7 @@ fn main() -> Result<()> {
     println!(
         "{}\n  {} shards, {} tensors, indexed in {:.2}s",
         dir,
-        st.shards.len(),
+        st.shards().len(),
         st.len(),
         t0.elapsed().as_secs_f64()
     );
@@ -29,16 +29,21 @@ fn main() -> Result<()> {
     let mut by_dtype: BTreeMap<String, (usize, u64)> = BTreeMap::new();
     for n in st.names() {
         let t = st.get(n).unwrap();
-        let e = by_dtype.entry(format!("{:?}", t.dtype)).or_default();
+        let e = by_dtype.entry(format!("{:?}", t.dtype())).or_default();
         e.0 += 1;
-        e.1 += t.nbytes;
+        e.1 += t.nbytes();
     }
     println!("\n  {:<10} {:>8}  {:>12}", "dtype", "tensors", "GB");
     for (d, (n, bytes)) in &by_dtype {
         println!("  {:<10} {:>8}  {:>12.2}", d, n, *bytes as f64 / 1e9);
     }
     let total: u64 = by_dtype.values().map(|v| v.1).sum();
-    println!("  {:<10} {:>8}  {:>12.2}", "TOTAL", st.len(), total as f64 / 1e9);
+    println!(
+        "  {:<10} {:>8}  {:>12.2}",
+        "TOTAL",
+        st.len(),
+        total as f64 / 1e9
+    );
 
     // Reproduce the expert-geometry finding through this reader: on DeepSeek-V4 an
     // expert's three weight blobs are one contiguous run and its three scale blobs are
@@ -72,8 +77,13 @@ fn main() -> Result<()> {
     if let Some(name) = args.next() {
         match st.get(&name) {
             Some(t) => {
-                println!("\n  {name}\n    {:?} {:?}", t.dtype, t.shape);
-                println!("    shard {} offset {} nbytes {}", t.shard, t.offset, t.nbytes);
+                println!("\n  {name}\n    {:?} {:?}", t.dtype(), t.shape());
+                println!(
+                    "    shard {} offset {} nbytes {}",
+                    t.shard(),
+                    t.offset(),
+                    t.nbytes()
+                );
                 let bytes = st.read(t)?;
                 println!("    first 16 bytes: {:02x?}", &bytes[..bytes.len().min(16)]);
             }
