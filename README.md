@@ -15,8 +15,14 @@ real Qwen3-MoE block agrees with an independent f64 oracle to 8.56e-7 relative L
 full 48-layer model greedily decodes coherent text with incremental KV caches. Exact-byte
 streaming now has bounded cyclic/demand caches, checked fit planning, cgroup-aware memory
 budgets, measured RSS/I/O reporting, and default refusal of unsafe checkpoint storage.
-The larger-than-memory real decode remains the next gate. Nothing here serves traffic yet;
-the previous generation (`exec-bog`) continues to do that while this is built.
+GGUF and Safetensors now feed those memory modes through the same checked, format-neutral
+weight-range contract.
+A 166.8 GB Qwen3-235B checkpoint has decoded coherently under a hard 12 GiB no-swap
+cgroup, and streamed and resident execution are byte-identical on the 30B checkpoint.
+The literal several-times-larger-than-physical-RAM gate remains open. The next work is the
+[model-agnostic streaming program](docs/research/model-streaming.md), developed on
+Qwen3-MoE before Kimi K3 stresses the same path. Nothing here serves traffic yet; the
+previous generation (`exec-bog`) continues to do that while this is built.
 
 ---
 
@@ -166,8 +172,8 @@ and each is independently testable with no model, no GPU, and no network.
 | `beholdd-format` | checkpoint readers — safetensors, GGUF — and tensor discovery | what the tensors mean |
 | `beholdd-kernel` | matmul, matvec, norms, rope, softmax, per ISA (AVX-512, NEON, scalar) | scheduling, threading policy |
 | `beholdd-backend` | the `Device` trait and its implementations — `cpu`, `vulkan`, `hag` | which model is running |
-| `beholdd-model` | architectures — declarative specs and composed modules, behind a `Model` trait | where weights come from |
-| `beholdd-memory` | residency, the streaming cache, pinning, prefetch, the fit contract | model semantics |
+| `beholdd-model` | the concrete Qwen3-MoE architecture today; common composed/declarative architecture interfaces are planned | where weights come from |
+| `beholdd-memory` | residency, bounded weight-range caches and the fit contract today; generic prefetch is planned | model semantics |
 | `beholdd-runtime` | `.beholdd` layout, config, registry, request scheduling | HTTP |
 | `beholdd-server` | OpenAI-compatible HTTP, SSE, tool-call translation | inference |
 | `beholdd-embed` | in-process API for games and Liz — no server, no ports | anything requiring a daemon |
@@ -287,9 +293,10 @@ These are undecided, and should be decided by measurement rather than by argumen
    developed alongside this, so the question is not whether but how: its 3,588 lines of
    AMDGPU DRM work are ours and real, and its tests do not currently compile. Reconnect
    and verify is cheaper than rewriting — *if* it verifies.
-2. **How much does a hand-rolled expert cache beat the page cache?** The kernel's LRU over
-   `mmap` is the incumbent and it is not stupid. Ours must be measured against it, on a
-   model several times larger than RAM, before it earns its complexity.
+2. **How much does a hand-rolled weight-range cache beat the page cache?** The kernel's
+   LRU over `mmap` is the incumbent and it is not stupid. Routed experts are the first
+   demand-driven workload, not a special cache type. Ours must be measured on a model
+   several times larger than RAM before it earns its complexity.
 3. **Where does the threading abstraction live?** The region-granularity result says the
    scheduler must know about region size. That may belong in `beholdd-kernel` rather than
    above it.

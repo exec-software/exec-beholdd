@@ -1,8 +1,9 @@
-# Kimi K3 streaming target
+# Kimi K3 stress-target profile
 
 Research snapshot: 2026-08-14. This note separates facts published by Moonshot from
-engineering estimates derived from the published checkpoint. It is a target contract,
-not a claim that beholdd can execute K3 yet.
+engineering estimates derived from the published checkpoint. K3 is one adversarial target
+for the [model-agnostic streaming program](model-streaming.md), not a separate streaming
+implementation. This profile is not a claim that beholdd can execute K3 yet.
 
 ## Verified target
 
@@ -56,25 +57,35 @@ MLA cache over 24 layers and the full one-million-token context is roughly 12 Gi
 byte per element or 24 GiB at two bytes per element, before implementation-specific
 metadata and auxiliary state.
 
-## Beholdd gaps and implementation order
+## Relationship to the generic program
 
-The next work should stay architecture-neutral while being shaped by this data plane:
+K3's layout establishes demanding inputs for the shared program: multiple tensors may be
+one useful physical range, selected ranges become known only after routing, and request
+state is not always an append-only KV cache. Those facts shape generic contracts without
+putting KDA, MLA, routing or expert concepts into `beholdd-memory`.
 
-1. Make the weight-source locator format-neutral. The existing Safetensors reader can
-   index shards and detect contiguous runs, but `WeightSource` currently accepts only a
-   `GgufTensor`. Add checked checkpoint identity, shard bounds and partial range reads for
-   Safetensors, then expose both formats through the same immutable range contract.
-2. Add an explicit two-phase MoE execution plan: route using common weights first, then
-   request only the selected expert spans. The plan must expose future ranges so bounded
-   prefetch can overlap I/O without guessing model semantics.
-3. Generalize decode state behind a checked interface that can hold fixed recurrent state
-   and token-linear KV/latent state together. Prefix reuse must restore both at the same
-   boundary.
-4. Extend quantization dispatch for compressed-tensors MXFP4 packing and scale tensors,
-   reusing the existing independent MXFP4 scalar/vector kernel checks rather than adding
-   an architecture-specific numeric shortcut.
-5. Only then add K3 semantics: KDA, Gated MLA, Block AttnRes, Stable LatentMoE/SiTU, and
-   later MoonViT-V2. Each stage needs a synthetic fixture before real weights.
+The generic prerequisites and their executable gates live in
+[`model-streaming.md`](model-streaming.md): format-neutral checked locators, ordered range
+phases with data-dependent barriers, bounded prefetch and paired Qwen performance runs.
+Qwen3-MoE remains the implementation and tuning foundation. K3 tests whether the result
+actually transfers.
+
+## Additional K3 enablement work
+
+After the shared streaming gates, K3 still requires model and encoding support:
+
+1. The official Safetensors checkpoint must bind through the format-neutral source proven
+   by M2.4; it does not get a Kimi-only reader or cache.
+2. Quantization dispatch must represent compressed-tensors MXFP4 packed values and scale
+   tensors, reusing the independent MXFP4 scalar/vector kernel checks.
+3. Decode state must support checked snapshot, restore and rollback for KDA's fixed
+   recurrent state together with MLA's token-linear state. Prefix reuse restores both at
+   one validated boundary.
+4. K3 semantics then add KDA, Gated MLA, Block AttnRes and Stable LatentMoE/SiTU, each with
+   a synthetic fixture before real weights. MoonViT-V2 follows after text-only execution.
+
+None of these items authorizes changes to the generic range scheduler, fit policy or
+telemetry solely for K3.
 
 The current internal NVMe has about 145 GB free, far below the 1.56 TB checkpoint. Until
 at least roughly 1.6 TB of additional fast storage is available, K3 work must use parser,

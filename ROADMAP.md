@@ -20,8 +20,8 @@ The bottom of the stack: what a number is, how it is stored, and how it is multi
 - `beholdd-kernel` — a scalar reference for every operator, then vectorised paths that are
   diffed against it. Decode in the register file from day one: `vpermps` is a 16-entry
   float table and E2M1 has exactly 16 values.
-- `beholdd-format` — safetensors reader: header parse, tensor index, byte ranges,
-  contiguity detection.
+- `beholdd-format` — Safetensors and GGUF readers: header parse, tensor index, byte
+  ranges and contiguity detection.
 
 **Gate M0.1** — PASSED. Every quant format is checked against an independent
 transcription of its spec, not against its own decoder. Caught three bugs on the first
@@ -36,24 +36,21 @@ checkpoint, cross-checked three ways. Reproduces the two-pread expert geometry.
 > softmax, SwiGLU and rope. Each has a scalar definition, a vectorised path, and a test
 > that they agree within a tolerance justified by input precision.
 >
-> **Open, and it affects M1.** The roadmap names Qwen3-MoE as the first architecture
-> because it is the plainest thing we run. But our Qwen checkpoints are GGUF K-quants
-> (Q6_K, Q4_K), and `beholdd-format` reads safetensors — the only *safetensors* Qwen at
-> this scale is the 480B in bf16 at 960 GB, which does not fit. So M1 is really a choice
-> between adding a GGUF reader and K-quant kernels, or starting with DeepSeek-V4-Flash,
-> whose safetensors are already local, whose formats these kernels already handle, and
-> for which an f64 oracle already exists. The second is less work and a harder
-> architecture; the first is more work and a plainer one. Not yet decided.
+> The earlier GGUF-versus-Safetensors choice is resolved. Qwen3-MoE became the first
+> architecture, and the GGUF reader plus the required K-quant kernels landed for its real
+> checkpoints. Safetensors remains a first-class format reader; both formats now feed the
+> checked memory-source contract proven by Gate M2.4.
 
 ---
 
 ## M1 — One forward pass, on real weights, provably correct
 
 - `beholdd-backend` — the `Device` trait and the `cpu` implementation.
-- `beholdd-model` — the `Model` trait, the declarative spec loader, and **Qwen3-MoE** as
-  the first concrete architecture. Chosen deliberately: it is the plainest thing we run —
-  GQA, RMSNorm, RoPE, SwiGLU, top-k router — so any difficulty is our seam being wrong
-  rather than the architecture being hard.
+- `beholdd-model` — **Qwen3-MoE** as the first concrete architecture. Chosen deliberately:
+  it is the plainest thing we run — GQA, RMSNorm, RoPE, SwiGLU, top-k router — so any
+  difficulty is our seam being wrong rather than the architecture being hard. A common
+  model interface and declarative spec loader remain planned; the passed M1 gates do not
+  claim that they exist.
 - `beholdd-memory` — resident loading only. No streaming yet.
 
 **Gate M1.1 — PASSED.** Four positions through block 0 match an independent f64 NumPy
@@ -103,17 +100,52 @@ python3 tools/compare_logits.py /tmp/run-a.bin /tmp/run-b.bin
 
 ## M2 — Streaming: models larger than memory
 
-- `beholdd-memory` — the expert cache, pinned-prefix for cyclic scans, LRU for demand,
-  prefetch, O_DIRECT fetch, and the `FitPolicy` contract from ADR-0001.
+- `beholdd-memory` — bounded weight-range caches, pinned-prefix for cyclic scans, LRU for
+  demand, generic prefetch and direct-I/O experiments, and the `FitPolicy` contract from
+  ADR-0001.
 - Layer-major prefill: a layer's working set is fetched once, however many tokens want it.
 
+The streaming research is model- and checkpoint-format-neutral. Qwen3-MoE is the
+foundation because its conventional structure makes byte demand, routing and exactness
+easy to inspect from the 30B resident oracle through the 235B run and the 400B-class
+Qwen3-Coder-480B target. Kimi K3 is a later stress target for the same substrate, not a
+second streaming engine. `beholdd-format` may name GGUF and Safetensors, and
+`beholdd-model` may name architecture concepts; `beholdd-memory` must receive only checked
+locators, byte ranges and reuse information.
+
 **Gate M2.1** — a model several times larger than RAM generates coherent text.
+
 **Gate M2.2 — PASSED.** Streamed output is **byte-identical** to resident output on a
 model that fits both ways. `Exact` means exact; if it is not identical it is `Degrade`
 and must say so.
-**Gate M2.3** — the engine reports device, achieved GB/s, cache hit rate and measured
-resident bytes, and refuses to start on a rotational or network-backed checkpoint without
-an explicit override.
+
+**Gate M2.3 — PASSED.** The engine reports device, achieved GB/s, cache hit rate and
+measured resident bytes, and refuses to start on a rotational or network-backed checkpoint
+without an explicit override.
+
+**Gate M2.4 — PASSED.** GGUF and Safetensors locators feed the same direct, fully
+resident and streaming range-source contract. A shared test matrix proves identical bytes
+through every source mode and refuses a locator from another checkpoint, a nonexistent
+shard, reversed or overflowing ranges, out-of-bounds slices and truncated payloads before
+returning bytes. The public `beholdd-memory` range API names no concrete checkpoint format.
+
+**Gate M2.5 — PENDING.** A model can expose ordered future weight ranges and a barrier
+after which additional data-dependent ranges become known. An instrumented fixture blocks
+backend computation after one weight is delivered and proves that I/O for a known future
+range begins before the foreground load asks for it. Execution remains byte-identical to
+the synchronous path, never exceeds its cache or in-flight byte limits and never reads an
+unselected demand range. The scheduler sees no layer, attention, router or expert
+semantics. Adjacent ranges can be combined only through a checked, checkpoint- and
+shard-bound physical span; coalescing never accepts an unchecked offset tuple or crosses
+a shard boundary.
+
+**Gate M2.6 — PENDING.** On a fixed, SHA-256-recorded Qwen 400B-class checkpoint, at
+least three paired prefetch-off/prefetch-on runs use the same prompt, token count, device,
+storage-cache state and hard memory limit. Tokens and complete logits are byte-identical;
+prefetch-on has lower median decode time per token and stays within its declared cache and
+in-flight budgets. The report includes demanded, useful and physically read bytes, read
+amplification, byte-weighted cache hits, exposed weight-wait time, overlap, queue depth,
+prefetch useful/late/wasted counts, achieved GB/s and peak process/cgroup residency.
 
 > Status: M2's exact-byte source seam and preflight boundary are active. Cyclic weight
 > reads fill a strictly bounded pinned prefix; embedding rows and routed experts use a
@@ -131,6 +163,19 @@ an explicit override.
 > supplied path is refused before GGUF parsing unless the caller passes the explicit
 > unsafe-storage override; every shard discovered afterward is rechecked before tensor
 > payload reads, including mixed-storage layouts.
+>
+> **Gate M2.4: PASSED** on `5c9fc4e` (2026-08-14). `beholdd-format` now mints opaque,
+> checkpoint-bound `WeightLocator` and checked `WeightRange` values for both GGUF and
+> Safetensors behind one concurrent positional `RangeReader`. `beholdd-memory` consumes
+> only that format-neutral contract for direct, fully resident and streaming sources.
+> The shared matrix checks both formats through all three sources, full and partial
+> ranges, and both reuse classes. It also proves foreign, reversed, overflowing,
+> out-of-bounds, missing-shard and post-open-truncation refusals without cache
+> publication or weight-sized allocation before validation. Safetensors additionally
+> rejects overlapping, gapped or trailing payload layouts while preserving valid empty
+> tensor aliases. The gate passed 36 format tests, 44 memory tests, the complete
+> 169-test workspace run (one real-checkpoint tokenizer probe ignored), doctests and
+> warning-denied Clippy.
 >
 > **Gate M2.3: PASSED; M2.1: cgroup-qualified evidence, literal gate still open** on
 > `3dfb07f` (2026-08-14). The four SHA-256-verified Qwen3-235B-A22B Q5_K_M shards total
@@ -198,8 +243,9 @@ an explicit override.
 >
 > M2.1 still needs a model several times larger than the host's physical RAM (or an explicit
 > roadmap decision that the enforced cgroup limit is the gate's RAM boundary). Prefetch
-> and O_DIRECT also remain open. The Kimi K3 research target and the generic substrate it
-> requires are scoped in `docs/research/kimi-k3-streaming.md`.
+> and direct-I/O experiments also remain open. The generic work is scoped in
+> `docs/research/model-streaming.md`; `docs/research/kimi-k3-streaming.md` records K3 only
+> as a stress-target profile for that shared path.
 
 ---
 
