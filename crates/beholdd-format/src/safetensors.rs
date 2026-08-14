@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use beholdd_core::DType;
 
-use crate::{validate_range_read, CheckpointId, RangeReader, WeightLocator, WeightRange};
+use crate::{validate_span_read, CheckpointId, CheckpointSpan, RangeReader, WeightLocator};
 
 /// One tensor, located.
 #[derive(Debug, Clone)]
@@ -312,16 +312,16 @@ impl RangeReader for SafeTensors {
         self.shard_lens.get(shard).copied()
     }
 
-    fn read_range_into(&self, range: &WeightRange, buf: &mut [u8]) -> Result<()> {
-        validate_range_read(self, range, buf)?;
-        self.files[range.shard()]
-            .read_exact_at(buf, range.start())
+    fn read_span_into(&self, span: &CheckpointSpan, buf: &mut [u8]) -> Result<()> {
+        validate_span_read(self, span, buf)?;
+        self.files[span.shard()]
+            .read_exact_at(buf, span.start())
             .with_context(|| {
                 format!(
-                    "reading safetensors weight range {}..{} from shard {}",
-                    range.start(),
-                    range.end(),
-                    range.shard()
+                    "reading safetensors weight range or checkpoint span {}..{} from shard {}",
+                    span.start(),
+                    span.end(),
+                    span.shard()
                 )
             })?;
         Ok(())
@@ -532,6 +532,56 @@ mod tests {
     }
 
     #[test]
+    fn coalesced_checkpoint_spans_read_exact_bytes_through_a_dyn_reader() {
+        let d = tmpdir("checkpoint-span");
+        let p = write_raw_fixture(
+            &d,
+            "a.safetensors",
+            serde_json::json!({
+                "a": {"dtype": "I8", "shape": [2], "data_offsets": [0, 2]},
+                "b": {"dtype": "I8", "shape": [3], "data_offsets": [2, 5]}
+            }),
+            &[1, 2, 3, 4, 5],
+        );
+        let st = SafeTensors::open(&p).unwrap();
+        let a = st.get("a").unwrap();
+        let b = st.get("b").unwrap();
+        let mut span = CheckpointSpan::from(a.locator().whole_range());
+        span.extend(b.locator().whole_range()).unwrap();
+
+        let reader: &dyn RangeReader = &st;
+        let mut bytes = [0u8; 5];
+        reader.read_span_into(&span, &mut bytes).unwrap();
+        assert_eq!(bytes, [1, 2, 3, 4, 5]);
+
+        let error = reader
+            .read_span_into(&span, &mut [0u8; 4])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("buffer is 4 bytes"), "got: {error}");
+        assert!(error.contains("checkpoint span"), "got: {error}");
+
+        let empty = CheckpointSpan::from(b.locator().range(b.nbytes()..b.nbytes()).unwrap());
+        reader.read_span_into(&empty, &mut []).unwrap();
+
+        File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_len(span.end() - 1)
+            .unwrap();
+        let error = reader
+            .read_span_into(&span, &mut bytes)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("reading safetensors weight range"),
+            "got: {error}"
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
     fn duplicate_tensor_across_shards_is_an_error() {
         let d = tmpdir("dupe");
         write_fixture(&d, "a.safetensors", &[("w", "F32", vec![1], 4)]);
@@ -596,6 +646,12 @@ mod tests {
         let error = second.read_into(info, &mut [0; 8]).unwrap_err().to_string();
         assert!(error.contains("belongs to checkpoint"), "got: {error}");
         assert!(error.contains("not source checkpoint"), "got: {error}");
+
+        let foreign_span = CheckpointSpan::from(info.locator().range(0..1).unwrap());
+        let error = RangeReader::read_span_into(&second, &foreign_span, &mut [0])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("checkpoint span belongs"), "got: {error}");
 
         let bad = WeightLocator::new(first.checkpoint_id(), 9, 0, 1)
             .unwrap()

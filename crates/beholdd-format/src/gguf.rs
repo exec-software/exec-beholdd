@@ -30,7 +30,7 @@ use anyhow::{bail, Context, Result};
 use beholdd_core::ggml_block_geometry;
 
 pub use crate::CheckpointId;
-use crate::{validate_range_read, RangeReader, WeightLocator, WeightRange};
+use crate::{validate_span_read, CheckpointSpan, RangeReader, WeightLocator};
 
 /// A GGUF metadata value.
 #[derive(Debug, Clone, PartialEq)]
@@ -436,16 +436,16 @@ impl RangeReader for Gguf {
         self.shard_lens.get(shard).copied()
     }
 
-    fn read_range_into(&self, range: &WeightRange, buf: &mut [u8]) -> Result<()> {
-        validate_range_read(self, range, buf)?;
-        self.files[range.shard()]
-            .read_exact_at(buf, range.start())
+    fn read_span_into(&self, span: &CheckpointSpan, buf: &mut [u8]) -> Result<()> {
+        validate_span_read(self, span, buf)?;
+        self.files[span.shard()]
+            .read_exact_at(buf, span.start())
             .with_context(|| {
                 format!(
-                    "reading GGUF weight range {}..{} from shard {}",
-                    range.start(),
-                    range.end(),
-                    range.shard()
+                    "reading GGUF weight range or checkpoint span {}..{} from shard {}",
+                    span.start(),
+                    span.end(),
+                    span.shard()
                 )
             })?;
         Ok(())
@@ -1003,6 +1003,57 @@ mod tests {
     }
 
     #[test]
+    fn coalesced_checkpoint_spans_read_exact_bytes_through_a_dyn_reader() {
+        let d = tmpdir("checkpoint-span");
+        let p = d.join("m.gguf");
+        write_fixture(&p, None);
+        let g = Gguf::open(&p).unwrap();
+        let a = g.get("a").unwrap();
+        let bb = g.get("bb").unwrap();
+
+        let mut span = CheckpointSpan::from(a.locator().whole_range());
+        span.extend(bb.locator().whole_range()).unwrap();
+        assert_eq!(span.start(), a.offset());
+        assert_eq!(span.end(), bb.offset() + bb.nbytes());
+        assert_eq!(span.nbytes(), 128);
+
+        let reader: &dyn RangeReader = &g;
+        let mut bytes = [0u8; 128];
+        reader.read_span_into(&span, &mut bytes).unwrap();
+        assert_eq!(bytes.as_slice(), (0u8..128).collect::<Vec<_>>());
+
+        let error = reader
+            .read_span_into(&span, &mut [0u8; 127])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("buffer is 127 bytes"), "got: {error}");
+        assert!(error.contains("checkpoint span"), "got: {error}");
+
+        let error = reader
+            .read_span_into(&span, &mut [0u8; 129])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("buffer is 129 bytes"), "got: {error}");
+        assert!(error.contains("checkpoint span"), "got: {error}");
+
+        let empty = CheckpointSpan::from(bb.locator().range(bb.nbytes()..bb.nbytes()).unwrap());
+        reader.read_span_into(&empty, &mut []).unwrap();
+
+        File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_len(span.end() - 1)
+            .unwrap();
+        let error = reader
+            .read_span_into(&span, &mut bytes)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("reading GGUF weight range"), "got: {error}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
     fn tensor_locators_cannot_be_reused_with_another_open_checkpoint() {
         let d = tmpdir("locator-identity");
         let p = d.join("m.gguf");
@@ -1018,6 +1069,12 @@ mod tests {
             .to_string();
         assert!(error.contains("belongs to checkpoint"), "got: {error}");
         assert!(error.contains("not source checkpoint"), "got: {error}");
+
+        let foreign_span = CheckpointSpan::from(tensor.locator().range(0..1).unwrap());
+        let error = RangeReader::read_span_into(&second, &foreign_span, &mut byte)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("checkpoint span belongs"), "got: {error}");
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -1092,6 +1149,12 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("names shard 7"), "got: {error}");
+
+        let bad_span = CheckpointSpan::from(bad);
+        let error = RangeReader::read_span_into(&g, &bad_span, &mut [0])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("span names shard 7"), "got: {error}");
 
         let tensor = g.get("bb").unwrap();
         let range = tensor.locator().whole_range();
