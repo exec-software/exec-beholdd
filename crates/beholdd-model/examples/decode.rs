@@ -3,13 +3,14 @@
 //! The Qwen2 tokenizer is loaded from the same GGUF as the model. This example accepts a
 //! plain completion prompt; it does not interpret the checkpoint's Jinja chat template.
 //!
-//! usage: cargo run -p beholdd-model --release --example decode -- <model.gguf> <new_tokens> <prompt text> [--weight-mode <streaming|resident>] [--logits-out <path>] [--fit-policy <exact|degrade|refuse>] [--memory-budget-bytes <bytes>] [--runtime-headroom-bytes <bytes>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>] [--allow-unsafe-storage] [--plan-only]
+//! usage: cargo run -p beholdd-model --release --example decode -- <model.gguf> <new_tokens> <prompt text> [--weight-mode <streaming|resident>] [--logits-out <path>] [--fit-policy <exact|degrade|refuse>] [--memory-budget-bytes <bytes>] [--runtime-headroom-bytes <bytes>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>] [--prefetch-bytes <bytes>] [--prefetch-queue-depth <requests>] [--allow-unsafe-storage] [--plan-only]
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -29,7 +30,7 @@ const LOGITS_VERSION: u16 = 1;
 const LOGITS_HEADER_LEN: u16 = 64;
 const LOGITS_SCALAR_F32: u32 = 1;
 const DEFAULT_RUNTIME_HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-const USAGE: &str = "usage: decode <model.gguf> <new_tokens> <prompt text> [--weight-mode <streaming|resident>] [--logits-out <path>] [--fit-policy <exact|degrade|refuse>] [--memory-budget-bytes <bytes>] [--runtime-headroom-bytes <bytes>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>] [--allow-unsafe-storage] [--plan-only]";
+const USAGE: &str = "usage: decode <model.gguf> <new_tokens> <prompt text> [--weight-mode <streaming|resident>] [--logits-out <path>] [--fit-policy <exact|degrade|refuse>] [--memory-budget-bytes <bytes>] [--runtime-headroom-bytes <bytes>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>] [--prefetch-bytes <bytes>] [--prefetch-queue-depth <requests>] [--allow-unsafe-storage] [--plan-only]";
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum WeightMode {
@@ -87,10 +88,10 @@ enum ExecutionPlan {
     Resident(FullyResidentPlan),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum ExecutionReport {
     Streaming {
-        stats: CacheStats,
+        stats: Box<CacheStats>,
         cache: CacheConfig,
     },
     Resident {
@@ -112,6 +113,8 @@ fn main() -> Result<()> {
     let mut weight_mode = None;
     let mut pinned_cache_bytes = None;
     let mut demand_cache_bytes = None;
+    let mut prefetch_bytes = None;
+    let mut prefetch_queue_depth = None;
     let mut fit_policy = None;
     let mut memory_budget_bytes = None;
     let mut runtime_headroom_bytes = None;
@@ -146,6 +149,19 @@ fn main() -> Result<()> {
                     "--demand-cache-bytes",
                 )?,
                 "--demand-cache-bytes",
+            )?,
+            "--prefetch-bytes" => set_once(
+                &mut prefetch_bytes,
+                parse_byte_count(
+                    &option_value(&mut args, "--prefetch-bytes")?,
+                    "--prefetch-bytes",
+                )?,
+                "--prefetch-bytes",
+            )?,
+            "--prefetch-queue-depth" => set_once(
+                &mut prefetch_queue_depth,
+                parse_queue_depth(&option_value(&mut args, "--prefetch-queue-depth")?)?,
+                "--prefetch-queue-depth",
             )?,
             "--fit-policy" => set_once(
                 &mut fit_policy,
@@ -185,6 +201,10 @@ fn main() -> Result<()> {
     let requested_cache = CacheConfig::new(
         pinned_cache_bytes.unwrap_or(0),
         demand_cache_bytes.unwrap_or(0),
+    )?
+    .with_prefetch(
+        prefetch_bytes.unwrap_or(0),
+        prefetch_queue_depth.unwrap_or(0),
     )?;
     let weight_mode = weight_mode.unwrap_or_default();
 
@@ -196,7 +216,7 @@ fn main() -> Result<()> {
     check_checkpoint_storage([Path::new(&model_path)], storage_override).with_context(|| {
         "preflighting the checkpoint path; pass --allow-unsafe-storage to explicitly permit network, rotational, mixed, or unknown storage"
     })?;
-    let checkpoint = Gguf::open(&model_path)?;
+    let checkpoint = Arc::new(Gguf::open(&model_path)?);
     let storage = check_checkpoint_storage(checkpoint.shards(), storage_override).with_context(|| {
         "checking every checkpoint shard; pass --allow-unsafe-storage to explicitly permit network, rotational, mixed, or unknown storage"
     })?;
@@ -262,7 +282,7 @@ fn main() -> Result<()> {
 
     let (output, elapsed, report, process_memory) = match execution_plan {
         ExecutionPlan::Streaming { cache, .. } => {
-            let weights = StreamingSource::new(&checkpoint, cache);
+            let weights = StreamingSource::new(checkpoint.clone(), cache)?;
             let started = Instant::now();
             let output = model.greedy_decode(&device, &weights, &prompt, max_new_tokens)?;
             let elapsed = started.elapsed();
@@ -271,13 +291,16 @@ fn main() -> Result<()> {
             (
                 output,
                 elapsed,
-                ExecutionReport::Streaming { stats, cache },
+                ExecutionReport::Streaming {
+                    stats: Box::new(stats),
+                    cache,
+                },
                 memory,
             )
         }
         ExecutionPlan::Resident(_) => {
             let load_started = Instant::now();
-            let weights = FullyResidentSource::load(&checkpoint)?;
+            let weights = FullyResidentSource::load(checkpoint.as_ref())?;
             let load_seconds = load_started.elapsed().as_secs_f64();
             if weights.resident_bytes() != weight_memory.checkpoint_bytes() {
                 bail!(
@@ -321,26 +344,94 @@ fn main() -> Result<()> {
     let decoded = tokenizer.decode_bytes(&output.generated, false)?;
     println!("  text:       {:?}", String::from_utf8_lossy(&decoded));
     println!("  device:     {}", device.name());
-    println!("  decode:     {:.2}s", elapsed.as_secs_f64());
+    if output.generated.is_empty() {
+        println!(
+            "  decode:     {:.2}s (no generated tokens)",
+            elapsed.as_secs_f64()
+        );
+    } else {
+        println!(
+            "  decode:     {:.2}s ({:.3}s / generated token)",
+            elapsed.as_secs_f64(),
+            elapsed.as_secs_f64() / output.generated.len() as f64,
+        );
+    }
     match report {
         ExecutionReport::Streaming { stats, cache } => {
+            let byte_hit_rate = ratio(stats.hit_bytes(), stats.foreground_demanded_bytes());
+            let read_amplification = ratio(stats.read_bytes(), stats.foreground_demanded_bytes());
+            let exposed_weight_wait = stats
+                .read_duration()
+                .saturating_sub(stats.prefetch_physical_read_duration())
+                .saturating_add(stats.foreground_wait_duration());
+            let wall_read_rate = if elapsed.is_zero() {
+                0.0
+            } else {
+                stats.read_bytes() as f64 / elapsed.as_secs_f64()
+            };
             println!(
-                "  weight I/O: {} bytes in {} misses over {:.3}s ({:.3} GB/s); {} / {} requests hit ({:.2}%)",
+                "  weight I/O: {} bytes in {} physical reads ({} failures) over {:.3}s ({:.3} GB/s read service, {:.3} GB/s over decode wall)",
                 stats.read_bytes(),
-                stats.misses(),
+                stats.physical_reads(),
+                stats.physical_read_failures(),
                 stats.read_duration().as_secs_f64(),
                 stats.read_bytes_per_second() / 1e9,
-                stats.hits(),
-                stats.requests(),
-                stats.hit_rate() * 100.0
+                wall_read_rate / 1e9,
             );
             println!(
-                "  cache:      {} / {} bytes retained ({} pinned, {} demand, {} evictions)",
+                "  demand:     {} bytes; {} hit bytes ({:.2}%); {:.3}x physical read amplification",
+                stats.foreground_demanded_bytes(),
+                stats.hit_bytes(),
+                byte_hit_rate * 100.0,
+                read_amplification,
+            );
+            println!(
+                "  requests:   {} / {} hit ({:.2}%); {} misses; {:.3}s foreground weight stall",
+                stats.hits(),
+                stats.requests(),
+                stats.hit_rate() * 100.0,
+                stats.misses(),
+                exposed_weight_wait.as_secs_f64(),
+            );
+            println!(
+                "  prefetch:   {} submitted, {} admitted, {} skipped; {} useful / {} late / {} wasted / {} cancelled",
+                stats.prefetch_submitted(),
+                stats.prefetch_admitted(),
+                stats.prefetch_skipped(),
+                stats.prefetch_useful(),
+                stats.prefetch_late(),
+                stats.prefetch_wasted(),
+                stats.prefetch_cancelled(),
+            );
+            println!(
+                "  prefetch I/O: {} useful bytes, {} wasted bytes; {} bytes in {} reads ({} failures) over {:.3}s, {:.3}s hidden",
+                stats.prefetch_useful_bytes(),
+                stats.prefetch_wasted_bytes(),
+                stats.prefetch_physical_read_bytes(),
+                stats.prefetch_physical_reads(),
+                stats.prefetch_physical_read_failures(),
+                stats.prefetch_physical_read_duration().as_secs_f64(),
+                stats.prefetch_hidden_duration().as_secs_f64(),
+            );
+            println!(
+                "  prefetch peak: {} attached + {} detached, {} queued, {} reading, {} ready; {} / {} reserved bytes",
+                stats.prefetch_outstanding_peak(),
+                stats.prefetch_detached_peak(),
+                stats.prefetch_queued_peak(),
+                stats.prefetch_reading_peak(),
+                stats.prefetch_ready_peak(),
+                stats.prefetch_reserved_bytes_peak(),
+                cache.prefetch_bytes(),
+            );
+            println!(
+                "  cache:      {} / {} retained bytes ({} pinned, {} demand, {} evictions); prefetch budget {} bytes / {} attached requests",
                 stats.cached_bytes(),
-                cache.total_bytes(),
+                cache.pinned_bytes() + cache.demand_bytes(),
                 stats.pinned_bytes(),
                 stats.demand_bytes(),
-                stats.evictions()
+                stats.evictions(),
+                cache.prefetch_bytes(),
+                cache.prefetch_queue_depth(),
             );
         }
         ExecutionReport::Resident {
@@ -366,6 +457,14 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn ratio(numerator: u64, denominator: u64) -> f64 {
+    if denominator == 0 {
+        0.0
+    } else {
+        numerator as f64 / denominator as f64
+    }
+}
+
 fn plan_execution(
     weight_mode: WeightMode,
     estimate: FitEstimate,
@@ -375,7 +474,7 @@ fn plan_execution(
 ) -> Result<ExecutionPlan> {
     if matches!(weight_mode, WeightMode::Resident) && requested_cache.total_bytes() != 0 {
         bail!(
-            "resident weight mode does not use streaming caches; omit --pinned-cache-bytes and --demand-cache-bytes or set both to zero"
+            "resident weight mode does not use streaming caches; omit the pinned, demand, and prefetch options or set their byte and queue limits to zero"
         );
     }
     Ok(match weight_mode {
@@ -442,12 +541,30 @@ fn parse_byte_count(value: &str, flag: &str) -> Result<u64> {
         .with_context(|| format!("{flag} must be a non-negative integer byte count, got {value:?}"))
 }
 
+fn parse_queue_depth(value: &str) -> Result<usize> {
+    value.parse().with_context(|| {
+        format!(
+            "--prefetch-queue-depth must be a non-negative integer request count, got {value:?}"
+        )
+    })
+}
+
 fn cap_cache(requested: CacheConfig, authorized_bytes: u64) -> Result<CacheConfig> {
     let pinned = requested.pinned_bytes().min(authorized_bytes);
     let demand = requested
         .demand_bytes()
         .min(authorized_bytes.saturating_sub(pinned));
-    CacheConfig::new(pinned, demand)
+    let prefetch = requested.prefetch_bytes().min(
+        authorized_bytes
+            .saturating_sub(pinned)
+            .saturating_sub(demand),
+    );
+    let queue_depth = if prefetch == 0 {
+        0
+    } else {
+        requested.prefetch_queue_depth()
+    };
+    CacheConfig::new(pinned, demand)?.with_prefetch(prefetch, queue_depth)
 }
 
 fn refuse_fit<T>(refusal: FitRefusal) -> Result<T> {
@@ -523,11 +640,13 @@ fn print_preflight(
                 plan.budget_bytes()
             );
             println!(
-                "  cache plan:      {} requested, {} authorized ({} pinned, {} demand)",
+                "  cache plan:      {} requested, {} authorized ({} pinned, {} demand, {} prefetch / {} queued)",
                 requested_cache.total_bytes(),
                 cache.total_bytes(),
                 cache.pinned_bytes(),
-                cache.demand_bytes()
+                cache.demand_bytes(),
+                cache.prefetch_bytes(),
+                cache.prefetch_queue_depth()
             );
         }
         ExecutionPlan::Resident(plan) => {
@@ -959,6 +1078,10 @@ mod tests {
         );
         assert!(parse_byte_count("-1", "--cache").is_err());
         assert!(parse_byte_count("1GiB", "--cache").is_err());
+        assert_eq!(parse_queue_depth("0").unwrap(), 0);
+        assert_eq!(parse_queue_depth("17").unwrap(), 17);
+        assert!(parse_queue_depth("-1").is_err());
+        assert!(parse_queue_depth("many").is_err());
 
         let mut value = None;
         set_once(&mut value, 1u64, "--cache").unwrap();
@@ -975,6 +1098,23 @@ mod tests {
         assert_eq!(
             cap_cache(requested, 4).unwrap(),
             CacheConfig::new(4, 0).unwrap()
+        );
+
+        let requested = CacheConfig::new(7, 11)
+            .unwrap()
+            .with_prefetch(13, 5)
+            .unwrap();
+        assert_eq!(cap_cache(requested, 100).unwrap(), requested);
+        assert_eq!(
+            cap_cache(requested, 24).unwrap(),
+            CacheConfig::new(7, 11)
+                .unwrap()
+                .with_prefetch(6, 5)
+                .unwrap()
+        );
+        assert_eq!(
+            cap_cache(requested, 18).unwrap(),
+            CacheConfig::new(7, 11).unwrap()
         );
 
         let mut flag = false;

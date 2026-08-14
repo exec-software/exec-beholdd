@@ -9,9 +9,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use beholdd_backend::{AttentionConfig, Device, IncrementalAttentionConfig, RopeLayout, Weight};
 use beholdd_core::ggml_block_geometry;
 use beholdd_format::GgmlType;
-use beholdd_memory::{ResidentWeight, WeightAccess, WeightSource};
+use beholdd_memory::{ResidentWeight, WeightAccess, WeightRequest, WeightSource};
 
-use super::{Bound, Qwen3Moe};
+use super::{Bound, Layer, Qwen3Moe};
 
 /// Observable results from one transformer block.
 ///
@@ -329,17 +329,20 @@ impl Qwen3Moe {
         layer_index: usize,
         tokens: &[u32],
     ) -> Result<BlockOutput> {
-        self.validate_execution(device, weights, tokens, "a block forward")?;
-        let mut hidden = self.embed_tokens(device, weights, tokens)?;
-        let routes = self.forward_layer(device, weights, layer_index, tokens.len(), &mut hidden)?;
-        Ok(BlockOutput {
-            n_positions: tokens.len(),
-            dim: self.cfg.dim,
-            top_k: self.cfg.n_experts_used,
-            tokens: copy_slice(tokens, "output token IDs")?,
-            experts: routes.experts,
-            expert_weights: routes.expert_weights,
-            hidden,
+        Self::with_prefetch_cleanup(weights, || {
+            self.validate_execution(device, weights, tokens, "a block forward")?;
+            let mut hidden = self.embed_tokens(device, weights, tokens)?;
+            let routes =
+                self.forward_layer(device, weights, layer_index, tokens.len(), &mut hidden)?;
+            Ok(BlockOutput {
+                n_positions: tokens.len(),
+                dim: self.cfg.dim,
+                top_k: self.cfg.n_experts_used,
+                tokens: copy_slice(tokens, "output token IDs")?,
+                experts: routes.experts,
+                expert_weights: routes.expert_weights,
+                hidden,
+            })
         })
     }
 
@@ -351,21 +354,23 @@ impl Qwen3Moe {
         weights: &dyn WeightSource,
         tokens: &[u32],
     ) -> Result<ForwardOutput> {
-        self.validate_execution(device, weights, tokens, "a full forward")?;
-        let n_positions = tokens.len();
-        let mut hidden = self.embed_tokens(device, weights, tokens)?;
-        for layer_index in 0..self.layers.len() {
-            self.forward_layer(device, weights, layer_index, n_positions, &mut hidden)
-                .with_context(|| format!("executing transformer layer {layer_index}"))?;
-        }
-        let logits = self.project_logits(device, weights, n_positions, &hidden)?;
-        Ok(ForwardOutput {
-            n_positions,
-            dim: self.cfg.dim,
-            vocab: self.cfg.vocab,
-            tokens: copy_slice(tokens, "forward token IDs")?,
-            hidden,
-            logits,
+        Self::with_prefetch_cleanup(weights, || {
+            self.validate_execution(device, weights, tokens, "a full forward")?;
+            let n_positions = tokens.len();
+            let mut hidden = self.embed_tokens(device, weights, tokens)?;
+            for layer_index in 0..self.layers.len() {
+                self.forward_layer(device, weights, layer_index, n_positions, &mut hidden)
+                    .with_context(|| format!("executing transformer layer {layer_index}"))?;
+            }
+            let logits = self.project_logits(device, weights, n_positions, &hidden)?;
+            Ok(ForwardOutput {
+                n_positions,
+                dim: self.cfg.dim,
+                vocab: self.cfg.vocab,
+                tokens: copy_slice(tokens, "forward token IDs")?,
+                hidden,
+                logits,
+            })
         })
     }
 
@@ -376,6 +381,18 @@ impl Qwen3Moe {
     /// how to turn them into text. Each choice and the exact logits that produced it are
     /// returned for Gate M1.3 reproducibility checks.
     pub fn greedy_decode(
+        &self,
+        device: &dyn Device,
+        weights: &dyn WeightSource,
+        prompt: &[u32],
+        max_new_tokens: usize,
+    ) -> Result<DecodeOutput> {
+        Self::with_prefetch_cleanup(weights, || {
+            self.greedy_decode_inner(device, weights, prompt, max_new_tokens)
+        })
+    }
+
+    fn greedy_decode_inner(
         &self,
         device: &dyn Device,
         weights: &dyn WeightSource,
@@ -444,6 +461,24 @@ impl Qwen3Moe {
             generated,
             step_logits,
         })
+    }
+
+    fn with_prefetch_cleanup<T>(
+        weights: &dyn WeightSource,
+        operation: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let result = operation();
+        let cleanup = weights
+            .cancel_prefetch()
+            .context("cancelling speculative weight reads");
+        match (result, cleanup) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Ok(_), Err(error)) => Err(error),
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(cleanup)) => Err(anyhow!(
+                "{error:#}; additionally failed to cancel speculative weight reads: {cleanup:#}"
+            )),
+        }
     }
 
     fn forward_cached_chunk(
@@ -569,6 +604,7 @@ impl Qwen3Moe {
     ) -> Result<Vec<f32>> {
         let hidden_len = checked_product(tokens.len(), self.cfg.dim, "embedded hidden state")?;
         let mut hidden = zeroed_f32(hidden_len, "embedded hidden state")?;
+        self.prefetch_embeddings(weights, tokens)?;
         for (position, &token) in tokens.iter().enumerate() {
             let token = usize::try_from(token).context("token ID does not fit usize")?;
             let embedding = self.load_row(weights, &self.embed, token, "token embedding")?;
@@ -660,6 +696,7 @@ impl Qwen3Moe {
         }
         let q_len = checked_product(n_positions, q_width, "projected queries")?;
         let kv_len = checked_product(n_positions, kv_width, "projected keys/values")?;
+        self.prefetch_layer_weights(weights, layer)?;
 
         let attn_norm = self.decode_bound(device, weights, &layer.attn_norm, "attention norm")?;
         let q_norm = self.decode_bound(device, weights, &layer.q_norm, "query norm")?;
@@ -891,6 +928,7 @@ impl Qwen3Moe {
             }
         }
         drop(probabilities);
+        self.prefetch_selected_experts(weights, layer, &experts)?;
 
         let mut moe = zeroed_f32(hidden_len, "MoE output")?;
         let mut gate = zeroed_f32(self.cfg.expert_ff, "expert gate scratch")?;
@@ -957,6 +995,7 @@ impl Qwen3Moe {
                 hidden.len()
             );
         }
+        self.prefetch_output(weights)?;
         let out_norm = self.decode_bound(device, weights, &self.out_norm, "output norm")?;
         let position = n_positions
             .checked_sub(1)
@@ -983,20 +1022,75 @@ impl Qwen3Moe {
         Ok(logits)
     }
 
+    fn prefetch_embeddings(&self, source: &dyn WeightSource, tokens: &[u32]) -> Result<()> {
+        let mut requests = reserved_vec(tokens.len(), "embedding prefetch requests")?;
+        for &token in tokens {
+            let row = usize::try_from(token).context("token ID does not fit usize")?;
+            requests.push(self.row_request(&self.embed, row, "token embedding")?);
+        }
+        source
+            .prefetch_phase(&requests)
+            .context("submitting token-embedding prefetch phase")
+    }
+
+    fn prefetch_layer_weights(&self, source: &dyn WeightSource, layer: &Layer) -> Result<()> {
+        let ordered = [
+            (&layer.attn_norm, "attention norm"),
+            (&layer.q_norm, "query norm"),
+            (&layer.k_norm, "key norm"),
+            (&layer.wq, "query projection"),
+            (&layer.wk, "key projection"),
+            (&layer.wv, "value projection"),
+            (&layer.wo, "attention output projection"),
+            (&layer.ffn_norm, "FFN norm"),
+            (&layer.router, "expert router"),
+        ];
+        let mut requests = reserved_vec(ordered.len(), "layer-weight prefetch requests")?;
+        for (bound, label) in ordered {
+            requests.push(self.bound_request(bound, label)?);
+        }
+        source
+            .prefetch_phase(&requests)
+            .context("submitting deterministic layer-weight prefetch phase")
+    }
+
+    fn prefetch_selected_experts(
+        &self,
+        source: &dyn WeightSource,
+        layer: &Layer,
+        experts: &[usize],
+    ) -> Result<()> {
+        let capacity = checked_product(experts.len(), 3, "selected-expert prefetch requests")?;
+        let mut requests = reserved_vec(capacity, "selected-expert prefetch requests")?;
+        for &expert in experts {
+            requests.push(self.expert_request(&layer.gate_exps, expert, "expert gate")?);
+            requests.push(self.expert_request(&layer.up_exps, expert, "expert up")?);
+            requests.push(self.expert_request(&layer.down_exps, expert, "expert down")?);
+        }
+        source
+            .prefetch_phase(&requests)
+            .context("submitting selected-expert prefetch phase")
+    }
+
+    fn prefetch_output(&self, source: &dyn WeightSource) -> Result<()> {
+        let requests = [
+            self.bound_request(&self.out_norm, "output norm")?,
+            self.bound_request(&self.output, "language-model head")?,
+        ];
+        source
+            .prefetch_phase(&requests)
+            .context("submitting output-weight prefetch phase")
+    }
+
     fn load_bound(
         &self,
         source: &dyn WeightSource,
         bound: &Bound,
         label: &str,
     ) -> Result<ResidentTensor> {
-        let nbytes = encoded_matrix_bytes(bound.tensor.kind(), bound.rows, bound.cols)?;
-        let range = bound
-            .tensor
-            .locator()
-            .range(0..nbytes)
-            .with_context(|| format!("locating encoded bytes for {label}"))?;
+        let request = self.bound_request(bound, label)?;
         let storage = source
-            .load_range(&range, WeightAccess::Cyclic)
+            .load_range(&request.range(), request.access())
             .with_context(|| format!("loading {label}"))?;
         Ok(ResidentTensor {
             storage,
@@ -1031,23 +1125,9 @@ impl Qwen3Moe {
         row: usize,
         label: &str,
     ) -> Result<ResidentTensor> {
-        if row >= bound.rows {
-            bail!("{label} row {row} is outside {} rows", bound.rows);
-        }
-        let row_bytes = encoded_matrix_bytes(bound.tensor.kind(), 1, bound.cols)?;
-        let start = row_bytes
-            .checked_mul(row as u64)
-            .with_context(|| format!("{label} row offset overflows"))?;
-        let end = start
-            .checked_add(row_bytes)
-            .with_context(|| format!("{label} row end overflows"))?;
-        let range = bound
-            .tensor
-            .locator()
-            .range(start..end)
-            .with_context(|| format!("locating {label} row {row}"))?;
+        let request = self.row_request(bound, row, label)?;
         let storage = source
-            .load_range(&range, WeightAccess::Demand)
+            .load_range(&request.range(), request.access())
             .with_context(|| format!("loading {label} row {row}"))?;
         Ok(ResidentTensor {
             storage,
@@ -1064,6 +1144,49 @@ impl Qwen3Moe {
         expert: usize,
         label: &str,
     ) -> Result<ResidentTensor> {
+        let request = self.expert_request(bound, expert, label)?;
+        let storage = source
+            .load_range(&request.range(), request.access())
+            .with_context(|| format!("loading {label} {expert}"))?;
+        Ok(ResidentTensor {
+            storage,
+            kind: bound.tensor.kind(),
+            rows: bound.rows,
+            cols: bound.cols,
+        })
+    }
+
+    fn bound_request(&self, bound: &Bound, label: &str) -> Result<WeightRequest> {
+        let nbytes = encoded_matrix_bytes(bound.tensor.kind(), bound.rows, bound.cols)?;
+        let range = bound
+            .tensor
+            .locator()
+            .range(0..nbytes)
+            .with_context(|| format!("locating encoded bytes for {label}"))?;
+        Ok(WeightRequest::new(range, WeightAccess::Cyclic))
+    }
+
+    fn row_request(&self, bound: &Bound, row: usize, label: &str) -> Result<WeightRequest> {
+        if row >= bound.rows {
+            bail!("{label} row {row} is outside {} rows", bound.rows);
+        }
+        let row_bytes = encoded_matrix_bytes(bound.tensor.kind(), 1, bound.cols)?;
+        let row = u64::try_from(row).with_context(|| format!("{label} row does not fit u64"))?;
+        let start = row_bytes
+            .checked_mul(row)
+            .with_context(|| format!("{label} row offset overflows"))?;
+        let end = start
+            .checked_add(row_bytes)
+            .with_context(|| format!("{label} row end overflows"))?;
+        let range = bound
+            .tensor
+            .locator()
+            .range(start..end)
+            .with_context(|| format!("locating {label} row {row}"))?;
+        Ok(WeightRequest::new(range, WeightAccess::Demand))
+    }
+
+    fn expert_request(&self, bound: &Bound, expert: usize, label: &str) -> Result<WeightRequest> {
         if expert >= self.cfg.n_experts {
             bail!(
                 "{label} index {expert} is outside {} experts",
@@ -1071,8 +1194,10 @@ impl Qwen3Moe {
             );
         }
         let stride = encoded_matrix_bytes(bound.tensor.kind(), bound.rows, bound.cols)?;
+        let expert =
+            u64::try_from(expert).with_context(|| format!("{label} index does not fit u64"))?;
         let start = stride
-            .checked_mul(expert as u64)
+            .checked_mul(expert)
             .with_context(|| format!("{label} {expert} offset overflows"))?;
         let end = start
             .checked_add(stride)
@@ -1082,15 +1207,7 @@ impl Qwen3Moe {
             .locator()
             .range(start..end)
             .with_context(|| format!("locating {label} {expert}"))?;
-        let storage = source
-            .load_range(&range, WeightAccess::Demand)
-            .with_context(|| format!("loading {label} {expert}"))?;
-        Ok(ResidentTensor {
-            storage,
-            kind: bound.tensor.kind(),
-            rows: bound.rows,
-            cols: bound.cols,
-        })
+        Ok(WeightRequest::new(range, WeightAccess::Demand))
     }
 }
 
@@ -1229,16 +1346,288 @@ mod tests {
     use std::fs::File;
     use std::io::Write;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
 
-    use beholdd_backend::cpu::Cpu;
-    use beholdd_format::{CheckpointId, Gguf, WeightRange};
+    use beholdd_backend::{cpu::Cpu, DeviceError};
+    use beholdd_format::{
+        CheckpointId, CheckpointSpan, Gguf, RangeReader, WeightLocator, WeightRange,
+    };
     use beholdd_memory::{CacheConfig, FullyResidentSource, ResidentSource, StreamingSource};
 
     use super::*;
 
+    #[derive(Debug, Default)]
+    struct OverlapState {
+        backend_blocked: bool,
+        release_backend: bool,
+        future_io_completed: bool,
+    }
+
+    #[derive(Debug, Default)]
+    struct OverlapGate {
+        state: Mutex<OverlapState>,
+        changed: Condvar,
+    }
+
+    impl OverlapGate {
+        fn wait_for(&self, predicate: impl Fn(&OverlapState) -> bool, label: &str) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut state = self.state.lock().unwrap();
+            while !predicate(&state) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let (next, timeout) = self.changed.wait_timeout(state, remaining).unwrap();
+                state = next;
+                assert!(
+                    !timeout.timed_out() || predicate(&state),
+                    "timed out waiting for {label}"
+                );
+            }
+        }
+
+        fn block_backend(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.backend_blocked = true;
+            self.changed.notify_all();
+            while !state.release_backend {
+                let (next, timeout) = self
+                    .changed
+                    .wait_timeout(state, Duration::from_secs(10))
+                    .unwrap();
+                state = next;
+                assert!(
+                    !timeout.timed_out() || state.release_backend,
+                    "timed out waiting to release the blocked backend"
+                );
+            }
+        }
+
+        fn wait_for_backend(&self) {
+            self.wait_for(|state| state.backend_blocked, "the backend compute barrier");
+        }
+
+        fn finish_future_io(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.future_io_completed = true;
+            self.changed.notify_all();
+        }
+
+        fn wait_for_future_io(&self) {
+            self.wait_for(
+                |state| state.future_io_completed,
+                "future weight I/O to complete",
+            );
+        }
+
+        fn release_backend(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.release_backend = true;
+            self.changed.notify_all();
+        }
+    }
+
+    struct ReleaseBackendOnDrop(Arc<OverlapGate>);
+
+    impl Drop for ReleaseBackendOnDrop {
+        fn drop(&mut self) {
+            self.0.release_backend();
+        }
+    }
+
+    struct CoordinatedReader {
+        inner: Arc<Gguf>,
+        gate: Arc<OverlapGate>,
+        future: CheckpointSpan,
+        future_reads: AtomicUsize,
+    }
+
+    impl RangeReader for CoordinatedReader {
+        fn checkpoint_id(&self) -> CheckpointId {
+            self.inner.checkpoint_id()
+        }
+
+        fn locators(&self) -> Box<dyn Iterator<Item = WeightLocator> + '_> {
+            self.inner.locators()
+        }
+
+        fn shard_count(&self) -> usize {
+            self.inner.shard_count()
+        }
+
+        fn shard_len(&self, shard: usize) -> Option<u64> {
+            self.inner.shard_len(shard)
+        }
+
+        fn read_span_into(&self, span: &CheckpointSpan, buf: &mut [u8]) -> Result<()> {
+            if *span == self.future {
+                self.gate.wait_for_backend();
+                self.inner.read_span_into(span, buf)?;
+                self.future_reads.fetch_add(1, Ordering::SeqCst);
+                self.gate.finish_future_io();
+                Ok(())
+            } else {
+                self.inner.read_span_into(span, buf)
+            }
+        }
+    }
+
+    struct BlockingCpu {
+        inner: Cpu,
+        gate: Arc<OverlapGate>,
+        blocked_first_dequantize: AtomicBool,
+    }
+
+    impl Device for BlockingCpu {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+
+        fn supports(&self, kind: GgmlType) -> bool {
+            self.inner.supports(kind)
+        }
+
+        fn dequantize(&self, out: &mut [f32], weight: &Weight<'_>) -> Result<(), DeviceError> {
+            if !self.blocked_first_dequantize.swap(true, Ordering::SeqCst) {
+                self.gate.block_backend();
+            }
+            self.inner.dequantize(out, weight)
+        }
+
+        fn matvec(&self, y: &mut [f32], x: &[f32], weight: &Weight<'_>) -> Result<(), DeviceError> {
+            self.inner.matvec(y, x, weight)
+        }
+
+        fn matvec_add(
+            &self,
+            y: &mut [f32],
+            x: &[f32],
+            weight: &Weight<'_>,
+            scale: f32,
+        ) -> Result<(), DeviceError> {
+            self.inner.matvec_add(y, x, weight, scale)
+        }
+
+        fn rmsnorm(
+            &self,
+            y: &mut [f32],
+            x: &[f32],
+            weight: Option<&[f32]>,
+            eps: f32,
+        ) -> Result<(), DeviceError> {
+            self.inner.rmsnorm(y, x, weight, eps)
+        }
+
+        fn softmax(&self, values: &mut [f32]) -> Result<(), DeviceError> {
+            self.inner.softmax(values)
+        }
+
+        fn causal_attention(
+            &self,
+            out: &mut [f32],
+            q: &[f32],
+            k: &[f32],
+            v: &[f32],
+            config: AttentionConfig,
+        ) -> Result<(), DeviceError> {
+            self.inner.causal_attention(out, q, k, v, config)
+        }
+
+        fn incremental_causal_attention(
+            &self,
+            out: &mut [f32],
+            q: &[f32],
+            k_cache: &[f32],
+            v_cache: &[f32],
+            config: IncrementalAttentionConfig,
+        ) -> Result<(), DeviceError> {
+            self.inner
+                .incremental_causal_attention(out, q, k_cache, v_cache, config)
+        }
+
+        fn add_in_place(&self, output: &mut [f32], residual: &[f32]) -> Result<(), DeviceError> {
+            self.inner.add_in_place(output, residual)
+        }
+
+        fn swiglu(&self, gate: &mut [f32], up: &[f32], limit: f32) -> Result<(), DeviceError> {
+            self.inner.swiglu(gate, up, limit)
+        }
+
+        fn rope(
+            &self,
+            values: &mut [f32],
+            cos: &[f32],
+            sin: &[f32],
+            layout: RopeLayout,
+            inverse: bool,
+        ) -> Result<(), DeviceError> {
+            self.inner.rope(values, cos, sin, layout, inverse)
+        }
+    }
+
     struct RefusingTensorSource<'a> {
         inner: ResidentSource<'a>,
         refused_offset: u64,
+    }
+
+    struct RecordingSource<'a> {
+        inner: ResidentSource<'a>,
+        phases: Mutex<Vec<Vec<WeightRequest>>>,
+        loads: Mutex<Vec<WeightRequest>>,
+        cancellations: AtomicUsize,
+        refused: Option<WeightRange>,
+    }
+
+    impl<'a> RecordingSource<'a> {
+        fn new(checkpoint: &'a Gguf, refused: Option<WeightRange>) -> Self {
+            Self {
+                inner: ResidentSource::new(checkpoint),
+                phases: Mutex::new(Vec::new()),
+                loads: Mutex::new(Vec::new()),
+                cancellations: AtomicUsize::new(0),
+                refused,
+            }
+        }
+    }
+
+    impl WeightSource for RecordingSource<'_> {
+        fn checkpoint_id(&self) -> CheckpointId {
+            self.inner.checkpoint_id()
+        }
+
+        fn load_range(&self, range: &WeightRange, access: WeightAccess) -> Result<ResidentWeight> {
+            self.loads
+                .lock()
+                .map_err(|_| anyhow!("recording-source load lock is poisoned"))?
+                .push(WeightRequest::new(*range, access));
+            if self.refused == Some(*range) {
+                bail!(
+                    "injected recorded-range load failure at shard {} offset {}..{}",
+                    range.shard(),
+                    range.start(),
+                    range.end()
+                );
+            }
+            self.inner.load_range(range, access)
+        }
+
+        fn prefetch_phase(&self, requests: &[WeightRequest]) -> Result<()> {
+            for request in requests {
+                if request.range().checkpoint_id() != self.checkpoint_id() {
+                    bail!("recorded prefetch request belongs to another checkpoint");
+                }
+            }
+            self.phases
+                .lock()
+                .map_err(|_| anyhow!("recording-source phase lock is poisoned"))?
+                .push(copy_slice(requests, "recorded prefetch phase")?);
+            Ok(())
+        }
+
+        fn cancel_prefetch(&self) -> Result<()> {
+            self.cancellations.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
     }
 
     impl WeightSource for RefusingTensorSource<'_> {
@@ -1362,6 +1751,162 @@ mod tests {
                 "hidden[{index}] {actual} != {expected}"
             );
         }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn qwen_prefetch_phases_match_foreground_order_and_only_selected_experts() {
+        let dir = tempdir("prefetch-phases");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint(&path, true);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let model = Qwen3Moe::load(&checkpoint).unwrap();
+        let source = RecordingSource::new(&checkpoint, None);
+        let output = model.forward_block(&Cpu::new(), &source, 0, &[0]).unwrap();
+
+        assert_eq!(output.experts, vec![0]);
+        let phases = source.phases.lock().unwrap().clone();
+        assert_eq!(phases.len(), 3);
+        assert_eq!(phases[0].len(), 1, "one token embedding row");
+        assert_eq!(phases[1].len(), 9, "nine deterministic layer weights");
+        assert_eq!(phases[2].len(), 3, "gate/up/down for top-one routing");
+        let scheduled = phases.into_iter().flatten().collect::<Vec<_>>();
+        let loaded = source.loads.lock().unwrap().clone();
+        assert_eq!(scheduled, loaded);
+
+        let layer = &model.layers[0];
+        for request in [
+            model
+                .expert_request(&layer.gate_exps, 1, "unselected expert gate")
+                .unwrap(),
+            model
+                .expert_request(&layer.up_exps, 1, "unselected expert up")
+                .unwrap(),
+            model
+                .expert_request(&layer.down_exps, 1, "unselected expert down")
+                .unwrap(),
+        ] {
+            assert!(
+                !scheduled.contains(&request),
+                "an unselected expert range was submitted"
+            );
+        }
+        assert_eq!(source.cancellations.load(Ordering::Relaxed), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn qwen_prefetch_reads_the_next_weight_while_prior_weight_compute_is_blocked() {
+        let dir = tempdir("prefetch-compute-overlap");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint(&path, true);
+        let checkpoint = Arc::new(Gguf::open(&path).unwrap());
+        let model = Arc::new(Qwen3Moe::load(&checkpoint).unwrap());
+
+        let synchronous =
+            StreamingSource::new(checkpoint.clone(), CacheConfig::new(0, 0).unwrap()).unwrap();
+        let expected = model
+            .forward_block(&Cpu::new(), &synchronous, 0, &[0, 1])
+            .unwrap();
+
+        let future = model
+            .row_request(&model.embed, 1, "future token embedding")
+            .unwrap()
+            .range();
+        let gate = Arc::new(OverlapGate::default());
+        let reader = Arc::new(CoordinatedReader {
+            inner: checkpoint,
+            gate: gate.clone(),
+            future: CheckpointSpan::from_range(future),
+            future_reads: AtomicUsize::new(0),
+        });
+        let config = CacheConfig::new(0, 0)
+            .unwrap()
+            .with_prefetch(32, 2)
+            .unwrap();
+        let source = Arc::new(StreamingSource::new(reader.clone(), config).unwrap());
+        let device = BlockingCpu {
+            inner: Cpu::new(),
+            gate: gate.clone(),
+            blocked_first_dequantize: AtomicBool::new(false),
+        };
+        let _release = ReleaseBackendOnDrop(gate.clone());
+        let running_model = model.clone();
+        let running_source = source.clone();
+        let run = std::thread::spawn(move || {
+            running_model.forward_block(&device, running_source.as_ref(), 0, &[0, 1])
+        });
+
+        gate.wait_for_backend();
+        gate.wait_for_future_io();
+        let overlapped = source.stats().unwrap();
+        assert_eq!(
+            overlapped.requests(),
+            1,
+            "the second embedding was physically read before its foreground request"
+        );
+        assert_eq!(reader.future_reads.load(Ordering::SeqCst), 1);
+        assert!(overlapped.prefetch_reserved_bytes_peak() <= config.prefetch_bytes());
+        assert!(overlapped.prefetch_outstanding_peak() <= config.prefetch_queue_depth());
+
+        gate.release_backend();
+        let actual = run.join().unwrap().unwrap();
+        assert_eq!(actual.n_positions, expected.n_positions);
+        assert_eq!(actual.dim, expected.dim);
+        assert_eq!(actual.top_k, expected.top_k);
+        assert_eq!(actual.tokens, expected.tokens);
+        assert_eq!(actual.experts, expected.experts);
+        assert_eq!(
+            actual
+                .expert_weights
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            expected
+                .expert_weights
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            actual
+                .hidden
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            expected
+                .hidden
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(reader.future_reads.load(Ordering::SeqCst), 1);
+        drop(source);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn qwen_cancels_submitted_prefetch_after_a_foreground_failure() {
+        let dir = tempdir("prefetch-failure-cleanup");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint(&path, true);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let model = Qwen3Moe::load(&checkpoint).unwrap();
+        let refused = model
+            .expert_request(&model.layers[0].down_exps, 0, "selected expert down")
+            .unwrap()
+            .range();
+        let source = RecordingSource::new(&checkpoint, Some(refused));
+
+        let error = model
+            .forward_block(&Cpu::new(), &source, 0, &[0])
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("injected recorded-range load failure"),
+            "got: {error:#}"
+        );
+        assert_eq!(source.phases.lock().unwrap().len(), 3);
+        assert_eq!(source.cancellations.load(Ordering::Relaxed), 1);
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1612,17 +2157,38 @@ mod tests {
         let dir = tempdir("streamed-decode");
         let path = dir.join("tiny-qwen3moe.gguf");
         write_tiny_checkpoint_layers(&path, true, 2);
-        let checkpoint = Gguf::open(&path).unwrap();
+        let checkpoint = Arc::new(Gguf::open(&path).unwrap());
         let model = Qwen3Moe::load(&checkpoint).unwrap();
-        let resident = FullyResidentSource::load(&checkpoint).unwrap();
+        let resident = FullyResidentSource::load(checkpoint.as_ref()).unwrap();
         let config = CacheConfig::new(128, 128).unwrap();
-        let streamed = StreamingSource::new(&checkpoint, config);
+        let streamed = StreamingSource::new(checkpoint.clone(), config).unwrap();
+        let prefetch_config = config.with_prefetch(128, 32).unwrap();
+        let prefetched = StreamingSource::new(checkpoint, prefetch_config).unwrap();
         let device = Cpu::new();
 
         let expected = model.greedy_decode(&device, &resident, &[0, 1], 3).unwrap();
         let actual = model.greedy_decode(&device, &streamed, &[0, 1], 3).unwrap();
+        let prefetched_actual = model
+            .greedy_decode(&device, &prefetched, &[0, 1], 3)
+            .unwrap();
 
         assert_eq!(actual, expected);
+        assert_eq!(prefetched_actual.prompt_len, expected.prompt_len);
+        assert_eq!(prefetched_actual.vocab, expected.vocab);
+        assert_eq!(prefetched_actual.tokens, expected.tokens);
+        assert_eq!(prefetched_actual.generated, expected.generated);
+        assert_eq!(
+            prefetched_actual
+                .step_logits
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            expected
+                .step_logits
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        );
         let stats = streamed.stats().unwrap();
         assert!(
             stats.hits() > 0,
@@ -1633,6 +2199,14 @@ mod tests {
         assert!(stats.demand_bytes() <= config.demand_bytes());
         assert!(stats.cached_bytes() <= config.total_bytes());
         assert_eq!(stats.hits() + stats.misses(), stats.requests());
+        let prefetch_stats = prefetched.stats().unwrap();
+        assert!(prefetch_stats.prefetch_submitted() > 0);
+        assert!(prefetch_stats.prefetch_admitted() > 0);
+        assert!(prefetch_stats.prefetch_reserved_bytes_peak() <= prefetch_config.prefetch_bytes());
+        assert_eq!(
+            prefetch_stats.hits() + prefetch_stats.misses(),
+            prefetch_stats.requests()
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 

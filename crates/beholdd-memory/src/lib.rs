@@ -1,8 +1,8 @@
 //! Residency, streaming and the fit contract.
 //!
-//! Owns: residency, bounded weight-range caches, pinning, and `FitPolicy`
-//! (Exact/Degrade/Refuse -- see docs/adr/0001-fit-contract.md). Generic prefetch will
-//! build on the same format-neutral range seam; it is not implemented yet.
+//! Owns: residency, bounded weight-range caches, pinning, single-worker prefetch, and
+//! `FitPolicy` (Exact/Degrade/Refuse -- see docs/adr/0001-fit-contract.md). Prefetch uses
+//! the same format-neutral checked-range seam as foreground streaming.
 //!
 //! Two measured rules govern the caches: LRU returns EXACTLY ZERO on a cyclic layer scan
 //! and must be pinned-prefix there; model residency is demand-driven and LRU is correct
@@ -20,11 +20,12 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -146,6 +147,55 @@ pub trait WeightSource: Send + Sync {
     ///
     /// `access` selects a retention policy only. It must never change the bytes returned.
     fn load_range(&self, range: &WeightRange, access: WeightAccess) -> Result<ResidentWeight>;
+
+    /// Submit one ordered phase of speculative reads.
+    ///
+    /// Sources without a prefetch implementation deliberately accept this as a no-op.
+    /// Callers may therefore expose one model-level schedule without branching on the
+    /// concrete residency policy.
+    fn prefetch_phase(&self, requests: &[WeightRequest]) -> Result<()> {
+        for request in requests {
+            if request.range.checkpoint_id() != self.checkpoint_id() {
+                return Err(anyhow!(
+                    "prefetch range belongs to checkpoint {:?}, not source checkpoint {:?}",
+                    request.range.checkpoint_id(),
+                    self.checkpoint_id()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Cancel speculative work that has not become a foreground demand.
+    ///
+    /// Sources without a prefetch implementation deliberately accept this as a no-op.
+    fn cancel_prefetch(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// One format-neutral request in an ordered prefetch phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WeightRequest {
+    range: WeightRange,
+    access: WeightAccess,
+}
+
+impl WeightRequest {
+    /// Pair a checked checkpoint byte range with its eventual retention policy.
+    pub const fn new(range: WeightRange, access: WeightAccess) -> Self {
+        Self { range, access }
+    }
+
+    /// Checked byte range to fetch.
+    pub const fn range(self) -> WeightRange {
+        self.range
+    }
+
+    /// Retention policy to apply when the foreground consumes this request.
+    pub const fn access(self) -> WeightAccess {
+        self.access
+    }
 }
 
 /// Correctness-first direct-read source that reads every requested checkpoint range.
@@ -395,14 +445,19 @@ impl WeightSource for FullyResidentSource {
     }
 }
 
-/// Independent byte limits for the two weight-cache policies.
+/// Independent byte limits for retained weights and speculative reads.
 ///
-/// The sum is checked when the configuration is constructed so every reported total is
-/// exact. Neither cache allocates its budget up front.
+/// The sum is checked whenever the configuration is constructed or extended so every
+/// reported total is exact. No cache allocates its budget up front. Queue depth bounds
+/// attached/current-generation speculative-request metadata. Because an active system
+/// read cannot be interrupted, cancellation may leave at most one detached worker-owned
+/// record until that read returns; [`CacheStats::prefetch_detached`] exposes it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CacheConfig {
     pinned_bytes: u64,
     demand_bytes: u64,
+    prefetch_bytes: u64,
+    prefetch_queue_depth: usize,
 }
 
 impl CacheConfig {
@@ -414,7 +469,28 @@ impl CacheConfig {
         Ok(Self {
             pinned_bytes,
             demand_bytes,
+            prefetch_bytes: 0,
+            prefetch_queue_depth: 0,
         })
+    }
+
+    /// Add bounded speculative-read storage and queue metadata to this configuration.
+    ///
+    /// Both limits must be zero (disabled) or nonzero (enabled); mismatched limits are
+    /// rejected so [`Self::total_bytes`] remains an exact actionable memory budget.
+    pub fn with_prefetch(mut self, prefetch_bytes: u64, queue_depth: usize) -> Result<Self> {
+        if (prefetch_bytes == 0) != (queue_depth == 0) {
+            return Err(anyhow!(
+                "prefetch byte and queue-depth limits must both be zero or both be nonzero"
+            ));
+        }
+        self.pinned_bytes
+            .checked_add(self.demand_bytes)
+            .and_then(|total| total.checked_add(prefetch_bytes))
+            .context("combined weight-cache and prefetch budget overflows u64")?;
+        self.prefetch_bytes = prefetch_bytes;
+        self.prefetch_queue_depth = queue_depth;
+        Ok(self)
     }
 
     /// Maximum bytes retained by the pinned cyclic prefix.
@@ -427,10 +503,25 @@ impl CacheConfig {
         self.demand_bytes
     }
 
+    /// Maximum bytes reserved by speculative reads and ready results.
+    pub fn prefetch_bytes(self) -> u64 {
+        self.prefetch_bytes
+    }
+
+    /// Maximum number of attached/current-generation speculative request records.
+    pub fn prefetch_queue_depth(self) -> usize {
+        self.prefetch_queue_depth
+    }
+
+    /// Whether a worker should be started for this configuration.
+    pub fn prefetch_enabled(self) -> bool {
+        self.prefetch_bytes != 0 && self.prefetch_queue_depth != 0
+    }
+
     /// Combined maximum retained bytes.
     pub fn total_bytes(self) -> u64 {
         // Construction established that this cannot overflow.
-        self.pinned_bytes + self.demand_bytes
+        self.pinned_bytes + self.demand_bytes + self.prefetch_bytes
     }
 }
 
@@ -440,13 +531,47 @@ pub struct CacheStats {
     requests: u64,
     hits: u64,
     misses: u64,
+    foreground_demanded_bytes: u64,
+    hit_bytes: u64,
+    physical_reads: u64,
     read_bytes: u64,
     read_nanos: u64,
+    physical_read_failures: u64,
+    foreground_wait_nanos: u64,
     evictions: u64,
     pinned_bytes: u64,
     demand_bytes: u64,
     pinned_entries: usize,
     demand_entries: usize,
+    prefetch_submitted: u64,
+    prefetch_admitted: u64,
+    prefetch_skipped: u64,
+    prefetch_cancelled: u64,
+    prefetch_useful: u64,
+    prefetch_late: u64,
+    prefetch_wasted: u64,
+    prefetch_useful_bytes: u64,
+    prefetch_wasted_bytes: u64,
+    prefetch_physical_reads: u64,
+    prefetch_physical_read_bytes: u64,
+    prefetch_physical_read_nanos: u64,
+    prefetch_physical_read_failures: u64,
+    prefetch_hidden_nanos: u64,
+    prefetch_outstanding: usize,
+    prefetch_outstanding_peak: usize,
+    prefetch_detached: usize,
+    prefetch_detached_peak: usize,
+    prefetch_queued: usize,
+    prefetch_queued_peak: usize,
+    prefetch_reading: usize,
+    prefetch_reading_peak: usize,
+    prefetch_reading_bytes: u64,
+    prefetch_reading_bytes_peak: u64,
+    prefetch_ready: usize,
+    prefetch_ready_peak: usize,
+    prefetch_ready_bytes: u64,
+    prefetch_ready_bytes_peak: u64,
+    prefetch_reserved_bytes_peak: u64,
 }
 
 impl CacheStats {
@@ -455,14 +580,31 @@ impl CacheStats {
         self.requests
     }
 
-    /// Requests served from either cache, saturating at `u64::MAX`.
+    /// Requests returned immediately from retained or ready-prefetched bytes.
     pub fn hits(self) -> u64 {
         self.hits
     }
 
-    /// Requests that required, or attempted, a checkpoint read.
+    /// Validated foreground requests not returned immediately from retained or ready
+    /// bytes. This includes callers that wait for an active read, so together with
+    /// [`Self::hits`] it partitions [`Self::requests`].
     pub fn misses(self) -> u64 {
         self.misses
+    }
+
+    /// Bytes named by foreground requests, whether those requests succeed or fail.
+    pub fn foreground_demanded_bytes(self) -> u64 {
+        self.foreground_demanded_bytes
+    }
+
+    /// Foreground bytes returned immediately from a retained cache or ready prefetch.
+    pub fn hit_bytes(self) -> u64 {
+        self.hit_bytes
+    }
+
+    /// Completed positional checkpoint-read attempts from foreground and worker paths.
+    pub fn physical_reads(self) -> u64 {
+        self.physical_reads
     }
 
     /// Bytes successfully fetched from the checkpoint, including uncached reads.
@@ -470,12 +612,17 @@ impl CacheStats {
         self.read_bytes
     }
 
-    /// Wall time spent allocating and filling buffers on cache misses.
+    /// Positional checkpoint reads that returned an error.
+    pub fn physical_read_failures(self) -> u64 {
+        self.physical_read_failures
+    }
+
+    /// Wall time spent in all foreground and speculative physical reads.
     pub fn read_duration(self) -> Duration {
         Duration::from_nanos(self.read_nanos)
     }
 
-    /// Bytes fetched per second during measured miss reads, or zero before any timed
+    /// Bytes fetched per second during measured physical reads, or zero before any timed
     /// read completes.
     pub fn read_bytes_per_second(self) -> f64 {
         if self.read_nanos == 0 {
@@ -483,6 +630,11 @@ impl CacheStats {
         } else {
             self.read_bytes as f64 * 1_000_000_000.0 / self.read_nanos as f64
         }
+    }
+
+    /// Wall time foreground callers spent waiting for an already-active physical read.
+    pub fn foreground_wait_duration(self) -> Duration {
+        Duration::from_nanos(self.foreground_wait_nanos)
     }
 
     /// Demand entries removed by LRU replacement.
@@ -515,7 +667,161 @@ impl CacheStats {
         self.demand_entries
     }
 
-    /// Fraction of requests served from cache, or zero before the first request.
+    /// Requests offered to the prefetch hook after range validation.
+    pub fn prefetch_submitted(self) -> u64 {
+        self.prefetch_submitted
+    }
+
+    /// Requests admitted to the bounded speculative queue.
+    pub fn prefetch_admitted(self) -> u64 {
+        self.prefetch_admitted
+    }
+
+    /// Submitted requests skipped because they were empty, oversized, duplicate,
+    /// already retained, or beyond the outstanding-request limit.
+    pub fn prefetch_skipped(self) -> u64 {
+        self.prefetch_skipped
+    }
+
+    /// Speculative requests discarded by an explicit cancellation or source shutdown.
+    pub fn prefetch_cancelled(self) -> u64 {
+        self.prefetch_cancelled
+    }
+
+    /// Prefetch reads whose bytes were consumed by a foreground request.
+    pub fn prefetch_useful(self) -> u64 {
+        self.prefetch_useful
+    }
+
+    /// Speculative jobs first demanded while still queued or reading.
+    pub fn prefetch_late(self) -> u64 {
+        self.prefetch_late
+    }
+
+    /// Successful prefetch reads discarded without foreground consumption.
+    pub fn prefetch_wasted(self) -> u64 {
+        self.prefetch_wasted
+    }
+
+    /// Bytes delivered by useful prefetch reads.
+    pub fn prefetch_useful_bytes(self) -> u64 {
+        self.prefetch_useful_bytes
+    }
+
+    /// Successfully read speculative bytes discarded unused.
+    pub fn prefetch_wasted_bytes(self) -> u64 {
+        self.prefetch_wasted_bytes
+    }
+
+    /// Completed physical read attempts started by the speculative worker.
+    pub fn prefetch_physical_reads(self) -> u64 {
+        self.prefetch_physical_reads
+    }
+
+    /// Bytes successfully returned by speculative-worker physical reads.
+    pub fn prefetch_physical_read_bytes(self) -> u64 {
+        self.prefetch_physical_read_bytes
+    }
+
+    /// Wall time spent in speculative-worker physical reads.
+    pub fn prefetch_physical_read_duration(self) -> Duration {
+        Duration::from_nanos(self.prefetch_physical_read_nanos)
+    }
+
+    /// Speculative-worker physical reads that returned an error.
+    pub fn prefetch_physical_read_failures(self) -> u64 {
+        self.prefetch_physical_read_failures
+    }
+
+    /// Useful speculative-read time completed before the first foreground waiter.
+    pub fn prefetch_hidden_duration(self) -> Duration {
+        Duration::from_nanos(self.prefetch_hidden_nanos)
+    }
+
+    /// Attached/current-generation speculative request records in all states.
+    pub fn prefetch_outstanding(self) -> usize {
+        self.prefetch_outstanding
+    }
+
+    /// Largest observed outstanding speculative-request count.
+    pub fn prefetch_outstanding_peak(self) -> usize {
+        self.prefetch_outstanding_peak
+    }
+
+    /// Cancelled active reads detached from the current generation.
+    ///
+    /// The single-worker design makes this value at most one. Its bytes remain included
+    /// in the reading and reserved-byte counters until the system read returns.
+    pub fn prefetch_detached(self) -> usize {
+        self.prefetch_detached
+    }
+
+    /// Largest observed detached active-read count; at most one.
+    pub fn prefetch_detached_peak(self) -> usize {
+        self.prefetch_detached_peak
+    }
+
+    /// Speculative requests currently waiting for the single worker.
+    pub fn prefetch_queued(self) -> usize {
+        self.prefetch_queued
+    }
+
+    /// Largest observed speculative queue length.
+    pub fn prefetch_queued_peak(self) -> usize {
+        self.prefetch_queued_peak
+    }
+
+    /// Speculative reads currently executing; zero or one for this source.
+    pub fn prefetch_reading(self) -> usize {
+        self.prefetch_reading
+    }
+
+    /// Largest observed count of executing speculative reads.
+    pub fn prefetch_reading_peak(self) -> usize {
+        self.prefetch_reading_peak
+    }
+
+    /// Bytes reserved by the currently executing speculative read.
+    pub fn prefetch_reading_bytes(self) -> u64 {
+        self.prefetch_reading_bytes
+    }
+
+    /// Largest observed executing speculative byte reservation.
+    pub fn prefetch_reading_bytes_peak(self) -> u64 {
+        self.prefetch_reading_bytes_peak
+    }
+
+    /// Completed speculative buffers waiting for foreground consumption.
+    pub fn prefetch_ready(self) -> usize {
+        self.prefetch_ready
+    }
+
+    /// Largest observed count of ready speculative buffers.
+    pub fn prefetch_ready_peak(self) -> usize {
+        self.prefetch_ready_peak
+    }
+
+    /// Bytes retained in completed speculative buffers.
+    pub fn prefetch_ready_bytes(self) -> u64 {
+        self.prefetch_ready_bytes
+    }
+
+    /// Largest observed ready speculative byte retention.
+    pub fn prefetch_ready_bytes_peak(self) -> u64 {
+        self.prefetch_ready_bytes_peak
+    }
+
+    /// Bytes reserved by executing and ready speculative reads.
+    pub fn prefetch_reserved_bytes(self) -> u64 {
+        self.prefetch_reading_bytes + self.prefetch_ready_bytes
+    }
+
+    /// Largest simultaneous reading-plus-ready speculative byte reservation.
+    pub fn prefetch_reserved_bytes_peak(self) -> u64 {
+        self.prefetch_reserved_bytes_peak
+    }
+
+    /// Fraction of requests returned immediately, or zero before the first request.
     pub fn hit_rate(self) -> f64 {
         if self.requests == 0 {
             0.0
@@ -542,16 +848,54 @@ struct DemandEntry {
 struct CacheState {
     pinned: HashMap<CacheKey, ResidentWeight>,
     demand: HashMap<CacheKey, DemandEntry>,
+    flights: HashMap<CacheKey, Arc<Flight>>,
+    prefetch_queue: VecDeque<Arc<Flight>>,
     pinning_closed: bool,
+    shutdown: bool,
     clock: u64,
+    next_generation: u64,
     requests: u64,
     hits: u64,
     misses: u64,
+    foreground_demanded_bytes: u64,
+    hit_bytes: u64,
+    physical_reads: u64,
     read_bytes: u64,
     read_nanos: u64,
+    physical_read_failures: u64,
+    foreground_wait_nanos: u64,
     evictions: u64,
     pinned_bytes: u64,
     demand_bytes: u64,
+    prefetch_submitted: u64,
+    prefetch_admitted: u64,
+    prefetch_skipped: u64,
+    prefetch_cancelled: u64,
+    prefetch_useful: u64,
+    prefetch_late: u64,
+    prefetch_wasted: u64,
+    prefetch_useful_bytes: u64,
+    prefetch_wasted_bytes: u64,
+    prefetch_physical_reads: u64,
+    prefetch_physical_read_bytes: u64,
+    prefetch_physical_read_nanos: u64,
+    prefetch_physical_read_failures: u64,
+    prefetch_hidden_nanos: u64,
+    prefetch_outstanding: usize,
+    prefetch_outstanding_peak: usize,
+    prefetch_detached: usize,
+    prefetch_detached_peak: usize,
+    prefetch_queued: usize,
+    prefetch_queued_peak: usize,
+    prefetch_reading: usize,
+    prefetch_reading_peak: usize,
+    prefetch_reading_bytes: u64,
+    prefetch_reading_bytes_peak: u64,
+    prefetch_ready: usize,
+    prefetch_ready_peak: usize,
+    prefetch_ready_bytes: u64,
+    prefetch_ready_bytes_peak: u64,
+    prefetch_reserved_bytes_peak: u64,
 }
 
 impl CacheState {
@@ -560,22 +904,58 @@ impl CacheState {
             requests: self.requests,
             hits: self.hits,
             misses: self.misses,
+            foreground_demanded_bytes: self.foreground_demanded_bytes,
+            hit_bytes: self.hit_bytes,
+            physical_reads: self.physical_reads,
             read_bytes: self.read_bytes,
             read_nanos: self.read_nanos,
+            physical_read_failures: self.physical_read_failures,
+            foreground_wait_nanos: self.foreground_wait_nanos,
             evictions: self.evictions,
             pinned_bytes: self.pinned_bytes,
             demand_bytes: self.demand_bytes,
             pinned_entries: self.pinned.len(),
             demand_entries: self.demand.len(),
+            prefetch_submitted: self.prefetch_submitted,
+            prefetch_admitted: self.prefetch_admitted,
+            prefetch_skipped: self.prefetch_skipped,
+            prefetch_cancelled: self.prefetch_cancelled,
+            prefetch_useful: self.prefetch_useful,
+            prefetch_late: self.prefetch_late,
+            prefetch_wasted: self.prefetch_wasted,
+            prefetch_useful_bytes: self.prefetch_useful_bytes,
+            prefetch_wasted_bytes: self.prefetch_wasted_bytes,
+            prefetch_physical_reads: self.prefetch_physical_reads,
+            prefetch_physical_read_bytes: self.prefetch_physical_read_bytes,
+            prefetch_physical_read_nanos: self.prefetch_physical_read_nanos,
+            prefetch_physical_read_failures: self.prefetch_physical_read_failures,
+            prefetch_hidden_nanos: self.prefetch_hidden_nanos,
+            prefetch_outstanding: self.prefetch_outstanding,
+            prefetch_outstanding_peak: self.prefetch_outstanding_peak,
+            prefetch_detached: self.prefetch_detached,
+            prefetch_detached_peak: self.prefetch_detached_peak,
+            prefetch_queued: self.prefetch_queued,
+            prefetch_queued_peak: self.prefetch_queued_peak,
+            prefetch_reading: self.prefetch_reading,
+            prefetch_reading_peak: self.prefetch_reading_peak,
+            prefetch_reading_bytes: self.prefetch_reading_bytes,
+            prefetch_reading_bytes_peak: self.prefetch_reading_bytes_peak,
+            prefetch_ready: self.prefetch_ready,
+            prefetch_ready_peak: self.prefetch_ready_peak,
+            prefetch_ready_bytes: self.prefetch_ready_bytes,
+            prefetch_ready_bytes_peak: self.prefetch_ready_bytes_peak,
+            prefetch_reserved_bytes_peak: self.prefetch_reserved_bytes_peak,
         }
     }
 
-    fn request(&mut self) {
+    fn request(&mut self, nbytes: u64) {
         self.requests = self.requests.saturating_add(1);
+        self.foreground_demanded_bytes = self.foreground_demanded_bytes.saturating_add(nbytes);
     }
 
-    fn hit(&mut self) {
+    fn hit(&mut self, nbytes: u64) {
         self.hits = self.hits.saturating_add(1);
+        self.hit_bytes = self.hit_bytes.saturating_add(nbytes);
     }
 
     fn miss(&mut self) {
@@ -586,22 +966,410 @@ impl CacheState {
         self.clock = self.clock.saturating_add(1);
         self.clock
     }
+
+    fn record_physical_read(&mut self, result_bytes: Option<u64>, nanos: u64, prefetch: bool) {
+        self.physical_reads = self.physical_reads.saturating_add(1);
+        self.read_nanos = self.read_nanos.saturating_add(nanos);
+        if let Some(bytes) = result_bytes {
+            self.read_bytes = self.read_bytes.saturating_add(bytes);
+        } else {
+            self.physical_read_failures = self.physical_read_failures.saturating_add(1);
+        }
+        if prefetch {
+            self.prefetch_physical_reads = self.prefetch_physical_reads.saturating_add(1);
+            self.prefetch_physical_read_nanos =
+                self.prefetch_physical_read_nanos.saturating_add(nanos);
+            if let Some(bytes) = result_bytes {
+                self.prefetch_physical_read_bytes =
+                    self.prefetch_physical_read_bytes.saturating_add(bytes);
+            } else {
+                self.prefetch_physical_read_failures =
+                    self.prefetch_physical_read_failures.saturating_add(1);
+            }
+        }
+    }
+
+    fn reserve_prefetch_read(&mut self, nbytes: u64) {
+        self.prefetch_queued -= 1;
+        self.prefetch_reading += 1;
+        self.prefetch_reading_bytes += nbytes;
+        self.prefetch_reading_peak = self.prefetch_reading_peak.max(self.prefetch_reading);
+        self.prefetch_reading_bytes_peak = self
+            .prefetch_reading_bytes_peak
+            .max(self.prefetch_reading_bytes);
+        self.prefetch_reserved_bytes_peak = self
+            .prefetch_reserved_bytes_peak
+            .max(self.prefetch_reading_bytes + self.prefetch_ready_bytes);
+    }
+
+    fn finish_prefetch_reading(&mut self, nbytes: u64) {
+        self.prefetch_reading -= 1;
+        self.prefetch_reading_bytes -= nbytes;
+    }
+
+    fn forget_prefetch(&mut self) {
+        self.prefetch_outstanding -= 1;
+    }
 }
 
-/// Exact positional-read source with a bounded two-policy cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadOrigin {
+    Foreground,
+    Prefetch,
+}
+
+#[derive(Debug)]
+enum FlightState {
+    Queued,
+    Reading {
+        origin: ReadOrigin,
+        started: Instant,
+        demand_access: Option<WeightAccess>,
+        demanded_after_nanos: Option<u64>,
+        cancel_requested: bool,
+    },
+    Ready {
+        weight: ResidentWeight,
+        prefetched: bool,
+        consumed: bool,
+        read_nanos: u64,
+    },
+    Failed {
+        message: Arc<str>,
+        prefetched: bool,
+    },
+    Cancelled,
+}
+
+#[derive(Debug)]
+struct Flight {
+    key: CacheKey,
+    generation: u64,
+    range: WeightRange,
+    state: Mutex<FlightState>,
+    ready: Condvar,
+}
+
+impl Flight {
+    fn queued(key: CacheKey, generation: u64, range: WeightRange) -> Self {
+        Self {
+            key,
+            generation,
+            range,
+            state: Mutex::new(FlightState::Queued),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn foreground(
+        key: CacheKey,
+        generation: u64,
+        range: WeightRange,
+        access: WeightAccess,
+    ) -> Self {
+        Self {
+            key,
+            generation,
+            range,
+            state: Mutex::new(FlightState::Reading {
+                origin: ReadOrigin::Foreground,
+                started: Instant::now(),
+                demand_access: Some(access),
+                demanded_after_nanos: Some(0),
+                cancel_requested: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct SharedState {
+    cache: Mutex<CacheState>,
+    worker_wake: Condvar,
+}
+
+struct PhysicalRead {
+    result: Result<ResidentWeight>,
+    nanos: u64,
+}
+
+fn physical_read(checkpoint: &dyn RangeReader, range: &WeightRange) -> PhysicalRead {
+    let started = Instant::now();
+    let result = ResidentWeight::load_range(checkpoint, range);
+    PhysicalRead {
+        result,
+        nanos: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+    }
+}
+
+fn same_flight(state: &CacheState, flight: &Arc<Flight>) -> bool {
+    state.flights.get(&flight.key).is_some_and(|current| {
+        Arc::ptr_eq(current, flight) && current.generation == flight.generation
+    })
+}
+
+fn cached_weight(
+    state: &mut CacheState,
+    key: CacheKey,
+    access: WeightAccess,
+) -> Option<ResidentWeight> {
+    match access {
+        WeightAccess::Cyclic => state.pinned.get(&key).cloned(),
+        WeightAccess::Demand => {
+            if !state.demand.contains_key(&key) {
+                return None;
+            }
+            let stamp = state.next_stamp();
+            let entry = state
+                .demand
+                .get_mut(&key)
+                .expect("demand key was checked while the cache lock is held");
+            entry.last_used = stamp;
+            Some(entry.weight.clone())
+        }
+    }
+}
+
+fn retain_weight(
+    config: CacheConfig,
+    state: &mut CacheState,
+    key: CacheKey,
+    access: WeightAccess,
+    nbytes: u64,
+    weight: &ResidentWeight,
+) {
+    if nbytes == 0 {
+        return;
+    }
+    match access {
+        WeightAccess::Cyclic => {
+            if state.pinning_closed || state.pinned.contains_key(&key) {
+                return;
+            }
+            let Some(projected) = state.pinned_bytes.checked_add(nbytes) else {
+                state.pinning_closed = true;
+                return;
+            };
+            if projected > config.pinned_bytes {
+                state.pinning_closed = true;
+                return;
+            }
+            state.pinned.insert(key, weight.clone());
+            state.pinned_bytes = projected;
+        }
+        WeightAccess::Demand => {
+            if nbytes > config.demand_bytes {
+                return;
+            }
+            while state.demand_bytes > config.demand_bytes - nbytes {
+                let victim = state
+                    .demand
+                    .iter()
+                    .min_by_key(|(candidate, entry)| (entry.last_used, **candidate))
+                    .map(|(candidate, _)| *candidate)
+                    .expect("a non-empty demand cache has an LRU entry");
+                let removed = state
+                    .demand
+                    .remove(&victim)
+                    .expect("the selected demand-cache victim still exists");
+                state.demand_bytes -= removed.weight.len() as u64;
+                state.evictions = state.evictions.saturating_add(1);
+            }
+            let stamp = state.next_stamp();
+            if let Some(previous) = state.demand.insert(
+                key,
+                DemandEntry {
+                    weight: weight.clone(),
+                    last_used: stamp,
+                },
+            ) {
+                state.demand_bytes -= previous.weight.len() as u64;
+            }
+            state.demand_bytes += nbytes;
+        }
+    }
+}
+
+fn prefetch_worker(
+    checkpoint: Arc<dyn RangeReader>,
+    config: CacheConfig,
+    shared: Arc<SharedState>,
+) {
+    loop {
+        let flight = {
+            let mut state = match shared.cache.lock() {
+                Ok(state) => state,
+                Err(_) => return,
+            };
+            loop {
+                if state.shutdown {
+                    return;
+                }
+                let Some(candidate) = state.prefetch_queue.front().cloned() else {
+                    state = match shared.worker_wake.wait(state) {
+                        Ok(state) => state,
+                        Err(_) => return,
+                    };
+                    continue;
+                };
+                let reserved = state
+                    .prefetch_reading_bytes
+                    .saturating_add(state.prefetch_ready_bytes);
+                if candidate.range.nbytes() > config.prefetch_bytes.saturating_sub(reserved) {
+                    state = match shared.worker_wake.wait(state) {
+                        Ok(state) => state,
+                        Err(_) => return,
+                    };
+                    continue;
+                }
+
+                state.prefetch_queue.pop_front();
+                let mut flight_state = match candidate.state.lock() {
+                    Ok(state) => state,
+                    Err(_) => return,
+                };
+                if !matches!(*flight_state, FlightState::Queued) {
+                    state.prefetch_queued -= 1;
+                    continue;
+                }
+                *flight_state = FlightState::Reading {
+                    origin: ReadOrigin::Prefetch,
+                    started: Instant::now(),
+                    demand_access: None,
+                    demanded_after_nanos: None,
+                    cancel_requested: false,
+                };
+                state.reserve_prefetch_read(candidate.range.nbytes());
+                drop(flight_state);
+                break candidate;
+            }
+        };
+
+        let physical = physical_read(checkpoint.as_ref(), &flight.range);
+        let mut state = match shared.cache.lock() {
+            Ok(state) => state,
+            Err(_) => return,
+        };
+        let mut flight_state = match flight.state.lock() {
+            Ok(state) => state,
+            Err(_) => return,
+        };
+        let (demand_access, demanded_after_nanos, cancel_requested) = match *flight_state {
+            FlightState::Reading {
+                origin: ReadOrigin::Prefetch,
+                demand_access,
+                demanded_after_nanos,
+                cancel_requested,
+                ..
+            } => (demand_access, demanded_after_nanos, cancel_requested),
+            _ => return,
+        };
+        let result_bytes = physical
+            .result
+            .as_ref()
+            .ok()
+            .map(|weight| weight.len() as u64);
+        state.record_physical_read(result_bytes, physical.nanos, true);
+        state.finish_prefetch_reading(flight.range.nbytes());
+
+        if (cancel_requested || state.shutdown) && demand_access.is_none() {
+            if cancel_requested {
+                state.prefetch_detached -= 1;
+            }
+            state.prefetch_cancelled = state.prefetch_cancelled.saturating_add(1);
+            if let Some(bytes) = result_bytes {
+                state.prefetch_wasted = state.prefetch_wasted.saturating_add(1);
+                state.prefetch_wasted_bytes = state.prefetch_wasted_bytes.saturating_add(bytes);
+            }
+            if same_flight(&state, &flight) {
+                state.flights.remove(&flight.key);
+                state.forget_prefetch();
+            }
+            *flight_state = FlightState::Cancelled;
+        } else {
+            match physical.result {
+                Ok(weight) => {
+                    if let Some(access) = demand_access {
+                        if same_flight(&state, &flight) {
+                            state.flights.remove(&flight.key);
+                            state.forget_prefetch();
+                        }
+                        state.prefetch_useful = state.prefetch_useful.saturating_add(1);
+                        state.prefetch_useful_bytes = state
+                            .prefetch_useful_bytes
+                            .saturating_add(weight.len() as u64);
+                        state.prefetch_hidden_nanos = state.prefetch_hidden_nanos.saturating_add(
+                            demanded_after_nanos
+                                .unwrap_or(physical.nanos)
+                                .min(physical.nanos),
+                        );
+                        retain_weight(
+                            config,
+                            &mut state,
+                            flight.key,
+                            access,
+                            flight.range.nbytes(),
+                            &weight,
+                        );
+                        *flight_state = FlightState::Ready {
+                            weight,
+                            prefetched: true,
+                            consumed: true,
+                            read_nanos: physical.nanos,
+                        };
+                    } else {
+                        state.prefetch_ready += 1;
+                        state.prefetch_ready_bytes += flight.range.nbytes();
+                        state.prefetch_ready_peak =
+                            state.prefetch_ready_peak.max(state.prefetch_ready);
+                        state.prefetch_ready_bytes_peak = state
+                            .prefetch_ready_bytes_peak
+                            .max(state.prefetch_ready_bytes);
+                        state.prefetch_reserved_bytes_peak = state
+                            .prefetch_reserved_bytes_peak
+                            .max(state.prefetch_reading_bytes + state.prefetch_ready_bytes);
+                        *flight_state = FlightState::Ready {
+                            weight,
+                            prefetched: true,
+                            consumed: false,
+                            read_nanos: physical.nanos,
+                        };
+                    }
+                }
+                Err(error) => {
+                    let message: Arc<str> = format!("{error:#}").into();
+                    if demand_access.is_some() && same_flight(&state, &flight) {
+                        state.flights.remove(&flight.key);
+                        state.forget_prefetch();
+                    }
+                    *flight_state = FlightState::Failed {
+                        message,
+                        prefetched: true,
+                    };
+                }
+            }
+        }
+        flight.ready.notify_all();
+        shared.worker_wake.notify_all();
+    }
+}
+
+/// Exact positional-read source with a bounded two-policy cache and optional prefetch.
 ///
 /// A cyclic request fills the pinned cache only while it extends the initial request
 /// prefix. Once the next unique request does not fit, pinning closes permanently; later
 /// small reads cannot turn the cache into a misleading non-prefix sample. Demand reads
 /// use exact LRU replacement. Entries are shared with returned [`ResidentWeight`] values,
 /// so a cache hit performs no checkpoint read and no byte copy.
-pub struct StreamingSource<'a> {
-    checkpoint: &'a dyn RangeReader,
+pub struct StreamingSource {
+    checkpoint: Arc<dyn RangeReader>,
     config: CacheConfig,
-    state: Mutex<CacheState>,
+    shared: Arc<SharedState>,
+    worker: Option<JoinHandle<()>>,
 }
 
-impl fmt::Debug for StreamingSource<'_> {
+impl fmt::Debug for StreamingSource {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("StreamingSource")
@@ -611,14 +1379,28 @@ impl fmt::Debug for StreamingSource<'_> {
     }
 }
 
-impl<'a> StreamingSource<'a> {
+impl StreamingSource {
     /// Create a streaming source with explicit pinned and demand-cache limits.
-    pub fn new(checkpoint: &'a dyn RangeReader, config: CacheConfig) -> Self {
-        Self {
+    pub fn new(checkpoint: Arc<dyn RangeReader>, config: CacheConfig) -> Result<Self> {
+        let shared = Arc::new(SharedState::default());
+        let worker = if config.prefetch_enabled() {
+            let worker_checkpoint = checkpoint.clone();
+            let worker_shared = shared.clone();
+            Some(
+                thread::Builder::new()
+                    .name("beholdd-prefetch".to_owned())
+                    .spawn(move || prefetch_worker(worker_checkpoint, config, worker_shared))
+                    .context("spawning bounded checkpoint-prefetch worker")?,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
             checkpoint,
             config,
-            state: Mutex::new(CacheState::default()),
-        }
+            shared,
+            worker,
+        })
     }
 
     /// Configured cache limits.
@@ -629,108 +1411,204 @@ impl<'a> StreamingSource<'a> {
     /// Snapshot counters and currently retained bytes.
     pub fn stats(&self) -> Result<CacheStats> {
         let state = self
-            .state
+            .shared
+            .cache
             .lock()
             .map_err(|_| anyhow!("streaming weight-cache lock is poisoned"))?;
         Ok(state.stats())
     }
 
-    fn read(&self, range: &WeightRange, state: &mut CacheState) -> Result<ResidentWeight> {
-        let started = Instant::now();
-        let result = ResidentWeight::load_range(self.checkpoint, range);
-        let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        state.read_nanos = state.read_nanos.saturating_add(elapsed);
-        let weight = result?;
-        state.read_bytes = state.read_bytes.saturating_add(weight.len() as u64);
-        Ok(weight)
+    #[cfg(test)]
+    fn wait_for_stats_for_test(
+        &self,
+        predicate: impl Fn(CacheStats) -> bool,
+    ) -> Result<CacheStats> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut state = self
+            .shared
+            .cache
+            .lock()
+            .map_err(|_| anyhow!("streaming weight-cache lock is poisoned"))?;
+        loop {
+            let stats = state.stats();
+            if predicate(stats) {
+                return Ok(stats);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let (next, timeout) = self
+                .shared
+                .worker_wake
+                .wait_timeout(state, remaining)
+                .map_err(|_| anyhow!("streaming weight-cache lock is poisoned"))?;
+            state = next;
+            if timeout.timed_out() && !predicate(state.stats()) {
+                return Err(anyhow!("timed out waiting for streaming test state"));
+            }
+        }
     }
 
-    fn load_cyclic(
+    fn finish_foreground_read(
         &self,
-        key: CacheKey,
-        range: &WeightRange,
-        nbytes: u64,
-        state: &mut CacheState,
-    ) -> Result<ResidentWeight> {
-        if let Some(weight) = state.pinned.get(&key).cloned() {
-            state.hit();
-            return Ok(weight);
-        }
-        state.miss();
-
-        if nbytes == 0 || state.pinning_closed {
-            return self.read(range, state);
-        }
-        let Some(projected) = state.pinned_bytes.checked_add(nbytes) else {
-            state.pinning_closed = true;
-            return self.read(range, state);
-        };
-        if projected > self.config.pinned_bytes {
-            state.pinning_closed = true;
-            return self.read(range, state);
-        }
-
-        let weight = self.read(range, state)?;
-        state.pinned.insert(key, weight.clone());
-        state.pinned_bytes = projected;
-        Ok(weight)
-    }
-
-    fn load_demand(
-        &self,
-        key: CacheKey,
-        range: &WeightRange,
-        nbytes: u64,
-        state: &mut CacheState,
-    ) -> Result<ResidentWeight> {
-        if state.demand.contains_key(&key) {
-            let stamp = state.next_stamp();
-            let weight = {
-                let entry = state
-                    .demand
-                    .get_mut(&key)
-                    .expect("demand key was checked while the cache lock is held");
-                entry.last_used = stamp;
-                entry.weight.clone()
-            };
-            state.hit();
-            return Ok(weight);
-        }
-        state.miss();
-        let weight = self.read(range, state)?;
-        if nbytes == 0 || nbytes > self.config.demand_bytes {
-            return Ok(weight);
-        }
-
-        while state.demand_bytes > self.config.demand_bytes - nbytes {
-            let victim = state
-                .demand
-                .iter()
-                .min_by_key(|(candidate, entry)| (entry.last_used, **candidate))
-                .map(|(candidate, _)| *candidate)
-                .expect("a non-empty demand cache has an LRU entry");
-            let removed = state
-                .demand
-                .remove(&victim)
-                .expect("the selected demand-cache victim still exists");
-            state.demand_bytes -= removed.weight.len() as u64;
-            state.evictions = state.evictions.saturating_add(1);
-        }
-
-        let stamp = state.next_stamp();
-        state.demand.insert(
-            key,
-            DemandEntry {
-                weight: weight.clone(),
-                last_used: stamp,
-            },
+        flight: &Arc<Flight>,
+        access: WeightAccess,
+        physical: &PhysicalRead,
+    ) -> Result<()> {
+        let mut state = self
+            .shared
+            .cache
+            .lock()
+            .map_err(|_| anyhow!("streaming weight-cache lock is poisoned"))?;
+        let mut flight_state = flight
+            .state
+            .lock()
+            .map_err(|_| anyhow!("streaming weight-flight lock is poisoned"))?;
+        state.record_physical_read(
+            physical
+                .result
+                .as_ref()
+                .ok()
+                .map(|weight| weight.len() as u64),
+            physical.nanos,
+            false,
         );
-        state.demand_bytes += nbytes;
-        Ok(weight)
+        if same_flight(&state, flight) {
+            state.flights.remove(&flight.key);
+        }
+        match &physical.result {
+            Ok(weight) => {
+                retain_weight(
+                    self.config,
+                    &mut state,
+                    flight.key,
+                    access,
+                    flight.range.nbytes(),
+                    weight,
+                );
+                *flight_state = FlightState::Ready {
+                    weight: weight.clone(),
+                    prefetched: false,
+                    consumed: true,
+                    read_nanos: physical.nanos,
+                };
+            }
+            Err(error) => {
+                *flight_state = FlightState::Failed {
+                    message: format!("{error:#}").into(),
+                    prefetched: false,
+                };
+            }
+        }
+        flight.ready.notify_all();
+        self.shared.worker_wake.notify_all();
+        Ok(())
+    }
+
+    fn cancel_prefetch_locked(&self, state: &mut CacheState) -> Result<()> {
+        let mut flights = Vec::new();
+        flights
+            .try_reserve(state.prefetch_outstanding)
+            .map_err(|error| anyhow!("cannot allocate prefetch-cancellation list: {error}"))?;
+        for flight in state.flights.values() {
+            let flight_state = flight
+                .state
+                .lock()
+                .map_err(|_| anyhow!("streaming weight-flight lock is poisoned"))?;
+            let speculative = matches!(
+                *flight_state,
+                FlightState::Queued
+                    | FlightState::Reading {
+                        origin: ReadOrigin::Prefetch,
+                        ..
+                    }
+                    | FlightState::Ready {
+                        prefetched: true,
+                        ..
+                    }
+                    | FlightState::Failed {
+                        prefetched: true,
+                        ..
+                    }
+            );
+            drop(flight_state);
+            if speculative {
+                flights.push(flight.clone());
+            }
+        }
+
+        for flight in flights {
+            let mut flight_state = flight
+                .state
+                .lock()
+                .map_err(|_| anyhow!("streaming weight-flight lock is poisoned"))?;
+            match &mut *flight_state {
+                FlightState::Queued => {
+                    state
+                        .prefetch_queue
+                        .retain(|queued| !Arc::ptr_eq(queued, &flight));
+                    state.prefetch_queued -= 1;
+                    if same_flight(state, &flight) {
+                        state.flights.remove(&flight.key);
+                        state.forget_prefetch();
+                    }
+                    state.prefetch_cancelled = state.prefetch_cancelled.saturating_add(1);
+                    *flight_state = FlightState::Cancelled;
+                    flight.ready.notify_all();
+                }
+                FlightState::Reading {
+                    origin: ReadOrigin::Prefetch,
+                    demand_access,
+                    cancel_requested,
+                    ..
+                } if demand_access.is_none() => {
+                    *cancel_requested = true;
+                    if same_flight(state, &flight) {
+                        state.flights.remove(&flight.key);
+                        state.forget_prefetch();
+                        state.prefetch_detached += 1;
+                        state.prefetch_detached_peak =
+                            state.prefetch_detached_peak.max(state.prefetch_detached);
+                    }
+                }
+                FlightState::Ready {
+                    weight,
+                    prefetched: true,
+                    consumed: false,
+                    ..
+                } => {
+                    let nbytes = weight.len() as u64;
+                    state.prefetch_ready -= 1;
+                    state.prefetch_ready_bytes -= nbytes;
+                    if same_flight(state, &flight) {
+                        state.flights.remove(&flight.key);
+                        state.forget_prefetch();
+                    }
+                    state.prefetch_cancelled = state.prefetch_cancelled.saturating_add(1);
+                    state.prefetch_wasted = state.prefetch_wasted.saturating_add(1);
+                    state.prefetch_wasted_bytes =
+                        state.prefetch_wasted_bytes.saturating_add(nbytes);
+                    *flight_state = FlightState::Cancelled;
+                    flight.ready.notify_all();
+                }
+                FlightState::Failed {
+                    prefetched: true, ..
+                } => {
+                    if same_flight(state, &flight) {
+                        state.flights.remove(&flight.key);
+                        state.forget_prefetch();
+                    }
+                    state.prefetch_cancelled = state.prefetch_cancelled.saturating_add(1);
+                    *flight_state = FlightState::Cancelled;
+                    flight.ready.notify_all();
+                }
+                _ => {}
+            }
+        }
+        self.shared.worker_wake.notify_all();
+        Ok(())
     }
 }
 
-impl WeightSource for StreamingSource<'_> {
+impl WeightSource for StreamingSource {
     fn checkpoint_id(&self) -> CheckpointId {
         self.checkpoint.checkpoint_id()
     }
@@ -745,14 +1623,286 @@ impl WeightSource for StreamingSource<'_> {
             start: range.start(),
             end: range.end(),
         };
+        {
+            let mut state = self
+                .shared
+                .cache
+                .lock()
+                .map_err(|_| anyhow!("streaming weight-cache lock is poisoned"))?;
+            state.request(nbytes);
+            self.shared.worker_wake.notify_all();
+        }
+
+        enum Action {
+            Read(Arc<Flight>),
+            Wait(Arc<Flight>),
+        }
+
+        loop {
+            let action = {
+                let mut state = self
+                    .shared
+                    .cache
+                    .lock()
+                    .map_err(|_| anyhow!("streaming weight-cache lock is poisoned"))?;
+                if let Some(weight) = cached_weight(&mut state, key, access) {
+                    state.hit(nbytes);
+                    return Ok(weight);
+                }
+
+                if let Some(flight) = state.flights.get(&key).cloned() {
+                    let mut flight_state = flight
+                        .state
+                        .lock()
+                        .map_err(|_| anyhow!("streaming weight-flight lock is poisoned"))?;
+                    match &mut *flight_state {
+                        FlightState::Queued => {
+                            state.miss();
+                            state.prefetch_late = state.prefetch_late.saturating_add(1);
+                            state
+                                .prefetch_queue
+                                .retain(|queued| !Arc::ptr_eq(queued, &flight));
+                            state.prefetch_queued -= 1;
+                            state.forget_prefetch();
+                            *flight_state = FlightState::Reading {
+                                origin: ReadOrigin::Foreground,
+                                started: Instant::now(),
+                                demand_access: Some(access),
+                                demanded_after_nanos: Some(0),
+                                cancel_requested: false,
+                            };
+                            self.shared.worker_wake.notify_all();
+                            Action::Read(flight.clone())
+                        }
+                        FlightState::Reading {
+                            origin,
+                            started,
+                            demand_access,
+                            demanded_after_nanos,
+                            ..
+                        } => {
+                            state.miss();
+                            if *origin == ReadOrigin::Prefetch && demand_access.is_none() {
+                                state.prefetch_late = state.prefetch_late.saturating_add(1);
+                                *demand_access = Some(access);
+                                *demanded_after_nanos = Some(
+                                    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                                );
+                                self.shared.worker_wake.notify_all();
+                            }
+                            Action::Wait(flight.clone())
+                        }
+                        FlightState::Ready {
+                            weight,
+                            prefetched: true,
+                            consumed,
+                            read_nanos,
+                        } if !*consumed => {
+                            let weight = weight.clone();
+                            *consumed = true;
+                            state.prefetch_ready -= 1;
+                            state.prefetch_ready_bytes -= nbytes;
+                            state.forget_prefetch();
+                            state.flights.remove(&key);
+                            state.prefetch_useful = state.prefetch_useful.saturating_add(1);
+                            state.prefetch_useful_bytes =
+                                state.prefetch_useful_bytes.saturating_add(nbytes);
+                            state.prefetch_hidden_nanos =
+                                state.prefetch_hidden_nanos.saturating_add(*read_nanos);
+                            state.hit(nbytes);
+                            retain_weight(self.config, &mut state, key, access, nbytes, &weight);
+                            self.shared.worker_wake.notify_all();
+                            return Ok(weight);
+                        }
+                        FlightState::Failed {
+                            message,
+                            prefetched,
+                        } => {
+                            let message = message.clone();
+                            if *prefetched {
+                                state.forget_prefetch();
+                            }
+                            state.flights.remove(&key);
+                            state.miss();
+                            return Err(anyhow!("checkpoint prefetch failed: {message}"));
+                        }
+                        FlightState::Cancelled => {
+                            state.flights.remove(&key);
+                            continue;
+                        }
+                        FlightState::Ready { weight, .. } => {
+                            let weight = weight.clone();
+                            state.hit(nbytes);
+                            return Ok(weight);
+                        }
+                    }
+                } else {
+                    state.miss();
+                    let generation = state
+                        .next_generation
+                        .checked_add(1)
+                        .context("streaming weight-flight generation overflows")?;
+                    state.next_generation = generation;
+                    state
+                        .flights
+                        .try_reserve(1)
+                        .map_err(|error| anyhow!("cannot allocate weight-flight index: {error}"))?;
+                    let flight = Arc::new(Flight::foreground(key, generation, *range, access));
+                    state.flights.insert(key, flight.clone());
+                    Action::Read(flight)
+                }
+            };
+
+            match action {
+                Action::Read(flight) => {
+                    let physical = physical_read(self.checkpoint.as_ref(), range);
+                    self.finish_foreground_read(&flight, access, &physical)?;
+                    return physical.result;
+                }
+                Action::Wait(flight) => {
+                    let started = Instant::now();
+                    let mut flight_state = flight
+                        .state
+                        .lock()
+                        .map_err(|_| anyhow!("streaming weight-flight lock is poisoned"))?;
+                    while matches!(
+                        *flight_state,
+                        FlightState::Queued | FlightState::Reading { .. }
+                    ) {
+                        flight_state = flight
+                            .ready
+                            .wait(flight_state)
+                            .map_err(|_| anyhow!("streaming weight-flight lock is poisoned"))?;
+                    }
+                    let waited = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    let result = match &*flight_state {
+                        FlightState::Ready { weight, .. } => Ok(weight.clone()),
+                        FlightState::Failed { message, .. } => {
+                            Err(anyhow!("checkpoint read failed: {message}"))
+                        }
+                        FlightState::Cancelled => Err(anyhow!(
+                            "checkpoint read was cancelled before satisfying foreground demand"
+                        )),
+                        FlightState::Queued | FlightState::Reading { .. } => unreachable!(),
+                    };
+                    drop(flight_state);
+                    let mut state = self
+                        .shared
+                        .cache
+                        .lock()
+                        .map_err(|_| anyhow!("streaming weight-cache lock is poisoned"))?;
+                    state.foreground_wait_nanos =
+                        state.foreground_wait_nanos.saturating_add(waited);
+                    return result;
+                }
+            }
+        }
+    }
+
+    fn prefetch_phase(&self, requests: &[WeightRequest]) -> Result<()> {
+        for request in requests {
+            self.checkpoint
+                .validate_range(&request.range)
+                .context("validating weight range before prefetch submission")?;
+        }
+        if !self.config.prefetch_enabled() {
+            return Ok(());
+        }
+
         let mut state = self
-            .state
+            .shared
+            .cache
             .lock()
             .map_err(|_| anyhow!("streaming weight-cache lock is poisoned"))?;
-        state.request();
-        match access {
-            WeightAccess::Cyclic => self.load_cyclic(key, range, nbytes, &mut state),
-            WeightAccess::Demand => self.load_demand(key, range, nbytes, &mut state),
+        let available_slots = self
+            .config
+            .prefetch_queue_depth
+            .saturating_sub(state.prefetch_outstanding);
+        let mut planned: Vec<(CacheKey, u64, WeightRange)> = Vec::new();
+        planned
+            .try_reserve(requests.len().min(available_slots))
+            .map_err(|error| anyhow!("cannot allocate prefetch admission plan: {error}"))?;
+        let mut generation = state.next_generation;
+        for request in requests {
+            let range = request.range;
+            let key = CacheKey {
+                shard: range.shard(),
+                start: range.start(),
+                end: range.end(),
+            };
+            let retained = match request.access {
+                WeightAccess::Cyclic => state.pinned.contains_key(&key),
+                WeightAccess::Demand => state.demand.contains_key(&key),
+            };
+            if range.nbytes() == 0
+                || range.nbytes() > self.config.prefetch_bytes
+                || retained
+                || state.flights.contains_key(&key)
+                || planned.iter().any(|(candidate, _, _)| *candidate == key)
+                || planned.len() >= available_slots
+            {
+                continue;
+            }
+            generation = generation
+                .checked_add(1)
+                .context("streaming weight-flight generation overflows")?;
+            planned.push((key, generation, range));
+        }
+
+        state
+            .prefetch_queue
+            .try_reserve(planned.len())
+            .map_err(|error| anyhow!("cannot allocate bounded prefetch queue metadata: {error}"))?;
+        state
+            .flights
+            .try_reserve(planned.len())
+            .map_err(|error| anyhow!("cannot allocate bounded prefetch index metadata: {error}"))?;
+
+        let submitted = u64::try_from(requests.len()).unwrap_or(u64::MAX);
+        let admitted = u64::try_from(planned.len()).unwrap_or(u64::MAX);
+        let skipped =
+            u64::try_from(requests.len().saturating_sub(planned.len())).unwrap_or(u64::MAX);
+        state.prefetch_submitted = state.prefetch_submitted.saturating_add(submitted);
+        state.prefetch_admitted = state.prefetch_admitted.saturating_add(admitted);
+        state.prefetch_skipped = state.prefetch_skipped.saturating_add(skipped);
+        state.next_generation = generation;
+        for (key, generation, range) in planned {
+            let flight = Arc::new(Flight::queued(key, generation, range));
+            state.prefetch_queue.push_back(flight.clone());
+            state.flights.insert(key, flight);
+            state.prefetch_outstanding += 1;
+            state.prefetch_queued += 1;
+            state.prefetch_outstanding_peak = state
+                .prefetch_outstanding_peak
+                .max(state.prefetch_outstanding);
+            state.prefetch_queued_peak = state.prefetch_queued_peak.max(state.prefetch_queued);
+        }
+        self.shared.worker_wake.notify_all();
+        Ok(())
+    }
+
+    fn cancel_prefetch(&self) -> Result<()> {
+        let mut state = self
+            .shared
+            .cache
+            .lock()
+            .map_err(|_| anyhow!("streaming weight-cache lock is poisoned"))?;
+        self.cancel_prefetch_locked(&mut state)
+    }
+}
+
+impl Drop for StreamingSource {
+    fn drop(&mut self) {
+        let _ = self.cancel_prefetch();
+        let mut state = match self.shared.cache.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.shutdown = true;
+        self.shared.worker_wake.notify_all();
+        drop(state);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
@@ -908,12 +2058,14 @@ impl AsRef<[u8]> for ResidentWeight {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::fs::{File, OpenOptions};
     use std::io::Write;
     use std::os::unix::fs::FileExt;
     use std::path::{Path, PathBuf};
+    use std::sync::Barrier;
 
-    use beholdd_format::{Gguf, GgufTensor, SafeTensors};
+    use beholdd_format::{CheckpointSpan, Gguf, GgufTensor, SafeTensors};
 
     use super::*;
 
@@ -994,8 +2146,145 @@ mod tests {
         dir
     }
 
+    #[derive(Debug, Default)]
+    struct GateState {
+        calls: Vec<(u64, u64)>,
+        completed: usize,
+        permits: usize,
+        release_all: bool,
+        fail_starts: HashSet<u64>,
+    }
+
+    #[derive(Debug)]
+    struct DelayedReader {
+        inner: Arc<Gguf>,
+        state: Mutex<GateState>,
+        changed: Condvar,
+    }
+
+    impl DelayedReader {
+        fn new(inner: Arc<Gguf>) -> Self {
+            Self {
+                inner,
+                state: Mutex::new(GateState::default()),
+                changed: Condvar::new(),
+            }
+        }
+
+        fn wait_for_calls(&self, count: usize) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut state = self.state.lock().unwrap();
+            while state.calls.len() < count {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let (next, timeout) = self.changed.wait_timeout(state, remaining).unwrap();
+                state = next;
+                assert!(
+                    !timeout.timed_out() || state.calls.len() >= count,
+                    "timed out waiting for {count} physical calls; saw {:?}",
+                    state.calls
+                );
+            }
+        }
+
+        fn wait_for_completed(&self, count: usize) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut state = self.state.lock().unwrap();
+            while state.completed < count {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let (next, timeout) = self.changed.wait_timeout(state, remaining).unwrap();
+                state = next;
+                assert!(
+                    !timeout.timed_out() || state.completed >= count,
+                    "timed out waiting for {count} completed calls; saw {}",
+                    state.completed
+                );
+            }
+        }
+
+        fn release_one(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.permits += 1;
+            self.changed.notify_all();
+        }
+
+        fn release_everything(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.release_all = true;
+            self.changed.notify_all();
+        }
+
+        fn fail_at(&self, start: u64) {
+            self.state.lock().unwrap().fail_starts.insert(start);
+        }
+
+        fn calls(&self) -> Vec<(u64, u64)> {
+            self.state.lock().unwrap().calls.clone()
+        }
+    }
+
+    impl RangeReader for DelayedReader {
+        fn checkpoint_id(&self) -> CheckpointId {
+            self.inner.checkpoint_id()
+        }
+
+        fn locators(&self) -> Box<dyn Iterator<Item = WeightLocator> + '_> {
+            self.inner.locators()
+        }
+
+        fn shard_count(&self) -> usize {
+            self.inner.shard_count()
+        }
+
+        fn shard_len(&self, shard: usize) -> Option<u64> {
+            self.inner.shard_len(shard)
+        }
+
+        fn read_span_into(&self, span: &CheckpointSpan, buf: &mut [u8]) -> Result<()> {
+            self.inner.validate_span(span)?;
+            let fail = {
+                let mut state = self.state.lock().unwrap();
+                state.calls.push((span.start(), span.end()));
+                self.changed.notify_all();
+                while state.permits == 0 && !state.release_all {
+                    state = self.changed.wait(state).unwrap();
+                }
+                if !state.release_all {
+                    state.permits -= 1;
+                }
+                state.fail_starts.contains(&span.start())
+            };
+
+            let result = if fail {
+                Err(anyhow!("injected read failure at {}", span.start()))
+            } else {
+                self.inner.read_span_into(span, buf)
+            };
+            let mut state = self.state.lock().unwrap();
+            state.completed += 1;
+            self.changed.notify_all();
+            result
+        }
+    }
+
+    struct ReleaseReadsOnDrop(Arc<DelayedReader>);
+
+    impl Drop for ReleaseReadsOnDrop {
+        fn drop(&mut self) {
+            self.0.release_everything();
+        }
+    }
+
+    fn delayed_fixture(tag: &str) -> (PathBuf, Arc<DelayedReader>, WeightLocator) {
+        let dir = tmpdir(tag);
+        let path = dir.join("m.gguf");
+        write_fixture(&path);
+        let checkpoint = Arc::new(Gguf::open(&path).unwrap());
+        let locator = checkpoint.get("weight").unwrap().locator();
+        (dir, Arc::new(DelayedReader::new(checkpoint)), locator)
+    }
+
     fn assert_source_matrix(
-        checkpoint: &dyn RangeReader,
+        checkpoint: Arc<dyn RangeReader>,
         first: WeightLocator,
         second: WeightLocator,
     ) {
@@ -1022,14 +2311,14 @@ mod tests {
             }
         };
 
-        let direct = ResidentSource::new(checkpoint);
+        let direct = ResidentSource::new(checkpoint.as_ref());
         assert_all(&direct);
 
-        let resident = FullyResidentSource::load(checkpoint).unwrap();
+        let resident = FullyResidentSource::load(checkpoint.as_ref()).unwrap();
         assert_eq!(resident.resident_bytes(), 8);
         assert_all(&resident);
 
-        let streamed = StreamingSource::new(checkpoint, CacheConfig::new(16, 16).unwrap());
+        let streamed = StreamingSource::new(checkpoint, CacheConfig::new(16, 16).unwrap()).unwrap();
         assert_all(&streamed);
         let initial = streamed
             .load_range(&first_full, WeightAccess::Cyclic)
@@ -1044,14 +2333,15 @@ mod tests {
     }
 
     fn assert_failure_matrix(
-        checkpoint: &dyn RangeReader,
+        checkpoint: Arc<dyn RangeReader>,
         local: WeightLocator,
         foreign: WeightLocator,
         path: &Path,
     ) {
-        let direct = ResidentSource::new(checkpoint);
-        let resident = FullyResidentSource::load(checkpoint).unwrap();
-        let streamed = StreamingSource::new(checkpoint, CacheConfig::new(16, 16).unwrap());
+        let direct = ResidentSource::new(checkpoint.as_ref());
+        let resident = FullyResidentSource::load(checkpoint.as_ref()).unwrap();
+        let streamed =
+            StreamingSource::new(checkpoint.clone(), CacheConfig::new(16, 16).unwrap()).unwrap();
         for source in [
             &direct as &dyn WeightSource,
             &resident as &dyn WeightSource,
@@ -1095,7 +2385,8 @@ mod tests {
             "got: {truncated}"
         );
 
-        let failed_stream = StreamingSource::new(checkpoint, CacheConfig::new(16, 16).unwrap());
+        let failed_stream =
+            StreamingSource::new(checkpoint.clone(), CacheConfig::new(16, 16).unwrap()).unwrap();
         let truncated = failed_stream
             .load_range(&local.whole_range(), WeightAccess::Demand)
             .unwrap_err();
@@ -1110,7 +2401,7 @@ mod tests {
         assert_eq!(stats.read_bytes(), 0);
         assert_eq!(stats.cached_bytes(), 0);
 
-        let truncated = FullyResidentSource::load(checkpoint).unwrap_err();
+        let truncated = FullyResidentSource::load(checkpoint.as_ref()).unwrap_err();
         assert!(
             format!("{truncated:#}").contains("failed to fill whole buffer"),
             "got: {truncated:#}"
@@ -1122,9 +2413,9 @@ mod tests {
         let gguf_dir = tmpdir("format-matrix-gguf");
         let gguf_path = gguf_dir.join("m.gguf");
         write_two_tensor_fixture(&gguf_path);
-        let gguf = Gguf::open(&gguf_path).unwrap();
+        let gguf = Arc::new(Gguf::open(&gguf_path).unwrap());
         assert_source_matrix(
-            &gguf,
+            gguf.clone(),
             gguf.get("first").unwrap().locator(),
             gguf.get("second").unwrap().locator(),
         );
@@ -1132,9 +2423,9 @@ mod tests {
         let safetensors_dir = tmpdir("format-matrix-safetensors");
         let safetensors_path = safetensors_dir.join("m.safetensors");
         write_two_tensor_safetensors_fixture(&safetensors_path);
-        let safetensors = SafeTensors::open(&safetensors_path).unwrap();
+        let safetensors = Arc::new(SafeTensors::open(&safetensors_path).unwrap());
         assert_source_matrix(
-            &safetensors,
+            safetensors.clone(),
             safetensors.get("first").unwrap().locator(),
             safetensors.get("second").unwrap().locator(),
         );
@@ -1148,10 +2439,10 @@ mod tests {
         let gguf_dir = tmpdir("format-refusal-gguf");
         let gguf_path = gguf_dir.join("m.gguf");
         write_two_tensor_fixture(&gguf_path);
-        let gguf = Gguf::open(&gguf_path).unwrap();
+        let gguf = Arc::new(Gguf::open(&gguf_path).unwrap());
         let gguf_foreign = Gguf::open(&gguf_path).unwrap();
         assert_failure_matrix(
-            &gguf,
+            gguf.clone(),
             gguf.get("second").unwrap().locator(),
             gguf_foreign.get("second").unwrap().locator(),
             &gguf_path,
@@ -1160,10 +2451,10 @@ mod tests {
         let safetensors_dir = tmpdir("format-refusal-safetensors");
         let safetensors_path = safetensors_dir.join("m.safetensors");
         write_two_tensor_safetensors_fixture(&safetensors_path);
-        let safetensors = SafeTensors::open(&safetensors_path).unwrap();
+        let safetensors = Arc::new(SafeTensors::open(&safetensors_path).unwrap());
         let safetensors_foreign = SafeTensors::open(&safetensors_path).unwrap();
         assert_failure_matrix(
-            &safetensors,
+            safetensors.clone(),
             safetensors.get("second").unwrap().locator(),
             safetensors_foreign.get("second").unwrap().locator(),
             &safetensors_path,
@@ -1415,6 +2706,19 @@ mod tests {
         assert_eq!(config.total_bytes(), 18);
         assert_eq!(CacheConfig::default().total_bytes(), 0);
         assert!(CacheConfig::new(u64::MAX, 1).is_err());
+
+        let prefetched = config.with_prefetch(13, 3).unwrap();
+        assert_eq!(prefetched.prefetch_bytes(), 13);
+        assert_eq!(prefetched.prefetch_queue_depth(), 3);
+        assert!(prefetched.prefetch_enabled());
+        assert_eq!(prefetched.total_bytes(), 31);
+        assert!(!config.prefetch_enabled());
+        assert!(config.with_prefetch(1, 0).is_err());
+        assert!(config.with_prefetch(0, 1).is_err());
+        assert!(CacheConfig::new(u64::MAX - 1, 1)
+            .unwrap()
+            .with_prefetch(1, 1)
+            .is_err());
     }
 
     #[test]
@@ -1422,9 +2726,10 @@ mod tests {
         let dir = tmpdir("pinned-prefix");
         let path = dir.join("m.gguf");
         write_fixture(&path);
-        let checkpoint = Gguf::open(&path).unwrap();
+        let checkpoint = Arc::new(Gguf::open(&path).unwrap());
         let tensor = checkpoint.get("weight").unwrap();
-        let source = StreamingSource::new(&checkpoint, CacheConfig::new(4, 0).unwrap());
+        let source =
+            StreamingSource::new(checkpoint.clone(), CacheConfig::new(4, 0).unwrap()).unwrap();
 
         assert_eq!(
             source
@@ -1467,9 +2772,10 @@ mod tests {
         let dir = tmpdir("demand-lru");
         let path = dir.join("m.gguf");
         write_fixture(&path);
-        let checkpoint = Gguf::open(&path).unwrap();
+        let checkpoint = Arc::new(Gguf::open(&path).unwrap());
         let tensor = checkpoint.get("weight").unwrap();
-        let source = StreamingSource::new(&checkpoint, CacheConfig::new(0, 4).unwrap());
+        let source =
+            StreamingSource::new(checkpoint.clone(), CacheConfig::new(0, 4).unwrap()).unwrap();
 
         let a = source
             .load_range(&gguf_range(tensor, 0..2), WeightAccess::Demand)
@@ -1511,9 +2817,10 @@ mod tests {
         let dir = tmpdir("demand-bypass");
         let path = dir.join("m.gguf");
         write_fixture(&path);
-        let checkpoint = Gguf::open(&path).unwrap();
+        let checkpoint = Arc::new(Gguf::open(&path).unwrap());
         let tensor = checkpoint.get("weight").unwrap();
-        let source = StreamingSource::new(&checkpoint, CacheConfig::new(0, 2).unwrap());
+        let source =
+            StreamingSource::new(checkpoint.clone(), CacheConfig::new(0, 2).unwrap()).unwrap();
 
         source
             .load_range(&gguf_range(tensor, 0..2), WeightAccess::Demand)
@@ -1542,9 +2849,9 @@ mod tests {
         let second_path = second_dir.join("m.gguf");
         write_fixture(&first_path);
         write_fixture(&second_path);
-        let first = Gguf::open(&first_path).unwrap();
+        let first = Arc::new(Gguf::open(&first_path).unwrap());
         let second = Gguf::open(&second_path).unwrap();
-        let source = StreamingSource::new(&first, CacheConfig::new(8, 8).unwrap());
+        let source = StreamingSource::new(first.clone(), CacheConfig::new(8, 8).unwrap()).unwrap();
 
         let error = source
             .load_range(
@@ -1568,5 +2875,366 @@ mod tests {
         assert_eq!(source.stats().unwrap(), CacheStats::default());
         std::fs::remove_dir_all(&first_dir).ok();
         std::fs::remove_dir_all(&second_dir).ok();
+    }
+
+    #[test]
+    fn ready_prefetch_overlaps_prior_work_and_is_consumed_without_another_read() {
+        let (dir, reader, locator) = delayed_fixture("prefetch-ready");
+        let config = CacheConfig::new(0, 8).unwrap().with_prefetch(4, 2).unwrap();
+        let source = Arc::new(StreamingSource::new(reader.clone(), config).unwrap());
+        let _release = ReleaseReadsOnDrop(reader.clone());
+        let range = locator.range(0..4).unwrap();
+
+        source
+            .prefetch_phase(&[WeightRequest::new(range, WeightAccess::Demand)])
+            .unwrap();
+        reader.wait_for_calls(1);
+        let reading = source.stats().unwrap();
+        assert_eq!(reading.requests(), 0, "I/O began before foreground demand");
+        assert_eq!(reading.prefetch_reading(), 1);
+        assert_eq!(reading.prefetch_reserved_bytes(), 4);
+
+        reader.release_one();
+        reader.wait_for_completed(1);
+        source
+            .wait_for_stats_for_test(|stats| stats.prefetch_ready() == 1)
+            .unwrap();
+        let weight = source.load_range(&range, WeightAccess::Demand).unwrap();
+        assert_eq!(weight.bytes(), &[10, 11, 12, 13]);
+        assert_eq!(reader.calls(), vec![(range.start(), range.end())]);
+
+        let stats = source.stats().unwrap();
+        assert_eq!(stats.requests(), 1);
+        assert_eq!(stats.hits(), 1);
+        assert_eq!(stats.misses(), 0);
+        assert_eq!(stats.hit_bytes(), 4);
+        assert_eq!(stats.physical_reads(), 1);
+        assert_eq!(stats.prefetch_physical_reads(), 1);
+        assert_eq!(stats.prefetch_useful(), 1);
+        assert_eq!(stats.prefetch_useful_bytes(), 4);
+        assert_eq!(stats.prefetch_outstanding(), 0);
+        assert_eq!(stats.prefetch_reserved_bytes(), 0);
+        assert_eq!(stats.requests(), stats.hits() + stats.misses());
+        drop(source);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn late_prefetch_waits_for_one_physical_read_and_remains_cancellable_to_query() {
+        let (dir, reader, locator) = delayed_fixture("prefetch-late");
+        let config = CacheConfig::new(0, 8).unwrap().with_prefetch(4, 1).unwrap();
+        let source = Arc::new(StreamingSource::new(reader.clone(), config).unwrap());
+        let _release = ReleaseReadsOnDrop(reader.clone());
+        let range = locator.range(0..4).unwrap();
+        source
+            .prefetch_phase(&[WeightRequest::new(range, WeightAccess::Demand)])
+            .unwrap();
+        reader.wait_for_calls(1);
+
+        let barrier = Arc::new(Barrier::new(3));
+        let mut callers = Vec::new();
+        for _ in 0..2 {
+            let caller_source = source.clone();
+            let caller_barrier = barrier.clone();
+            callers.push(std::thread::spawn(move || {
+                caller_barrier.wait();
+                caller_source.load_range(&range, WeightAccess::Demand)
+            }));
+        }
+        barrier.wait();
+        let blocked = source
+            .wait_for_stats_for_test(|stats| stats.prefetch_late() == 1 && stats.requests() == 2)
+            .unwrap();
+        assert_eq!(
+            blocked.physical_reads(),
+            0,
+            "the blocked read has not returned"
+        );
+        assert_eq!(blocked.prefetch_reading(), 1);
+        assert_eq!(reader.calls().len(), 1);
+        source.cancel_prefetch().unwrap();
+        assert_eq!(source.stats().unwrap().prefetch_cancelled(), 0);
+
+        reader.release_one();
+        let first = callers.remove(0).join().unwrap().unwrap();
+        let second = callers.remove(0).join().unwrap().unwrap();
+        assert_eq!(first.bytes(), &[10, 11, 12, 13]);
+        assert_eq!(second.bytes(), &[10, 11, 12, 13]);
+        assert!(Arc::ptr_eq(&first.bytes, &second.bytes));
+        let stats = source.stats().unwrap();
+        assert_eq!(reader.calls().len(), 1);
+        assert_eq!(stats.requests(), 2);
+        assert_eq!(stats.hits(), 0);
+        assert_eq!(stats.misses(), 2);
+        assert_eq!(stats.physical_reads(), 1);
+        assert_eq!(stats.prefetch_useful(), 1);
+        assert_eq!(stats.prefetch_late(), 1);
+        assert_eq!(stats.prefetch_cancelled(), 0);
+        assert!(stats.foreground_wait_duration() > Duration::ZERO);
+        drop(source);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn prefetch_byte_and_metadata_limits_hold_while_ready_bytes_block_the_worker() {
+        let (dir, reader, locator) = delayed_fixture("prefetch-bounds");
+        let config = CacheConfig::new(0, 0).unwrap().with_prefetch(2, 2).unwrap();
+        let source = StreamingSource::new(reader.clone(), config).unwrap();
+        let _release = ReleaseReadsOnDrop(reader.clone());
+        let ranges = [
+            locator.range(0..2).unwrap(),
+            locator.range(2..4).unwrap(),
+            locator.range(4..6).unwrap(),
+        ];
+        source
+            .prefetch_phase(&ranges.map(|range| WeightRequest::new(range, WeightAccess::Cyclic)))
+            .unwrap();
+        reader.wait_for_calls(1);
+        let first = source.stats().unwrap();
+        assert_eq!(first.prefetch_submitted(), 3);
+        assert_eq!(first.prefetch_admitted(), 2);
+        assert_eq!(first.prefetch_skipped(), 1);
+        assert_eq!(first.prefetch_outstanding(), 2);
+        assert_eq!(first.prefetch_reading_bytes(), 2);
+        assert!(first.prefetch_reserved_bytes() <= config.prefetch_bytes());
+
+        reader.release_one();
+        reader.wait_for_completed(1);
+        let ready = source
+            .wait_for_stats_for_test(|stats| stats.prefetch_ready() == 1)
+            .unwrap();
+        assert_eq!(reader.calls().len(), 1, "ready bytes hold the full budget");
+        assert_eq!(ready.prefetch_queued(), 1);
+        assert_eq!(ready.prefetch_reserved_bytes(), 2);
+
+        assert_eq!(
+            source
+                .load_range(&ranges[0], WeightAccess::Cyclic)
+                .unwrap()
+                .bytes(),
+            &[10, 11]
+        );
+        reader.wait_for_calls(2);
+        let second = source.stats().unwrap();
+        assert!(second.prefetch_reserved_bytes() <= config.prefetch_bytes());
+        assert!(second.prefetch_outstanding() <= config.prefetch_queue_depth());
+        assert!(second.prefetch_reserved_bytes_peak() <= config.prefetch_bytes());
+        assert!(second.prefetch_outstanding_peak() <= config.prefetch_queue_depth());
+
+        source.cancel_prefetch().unwrap();
+        reader.release_one();
+        reader.wait_for_completed(2);
+        source
+            .wait_for_stats_for_test(|stats| stats.prefetch_reading() == 0)
+            .unwrap();
+        let final_stats = source.stats().unwrap();
+        assert_eq!(final_stats.prefetch_outstanding(), 0);
+        assert_eq!(final_stats.prefetch_reserved_bytes(), 0);
+        assert_eq!(final_stats.prefetch_cancelled(), 1);
+        assert_eq!(final_stats.prefetch_wasted(), 1);
+        drop(source);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn cancellation_detaches_a_blocked_generation_and_discards_its_result() {
+        let (dir, reader, locator) = delayed_fixture("prefetch-cancel");
+        let config = CacheConfig::new(0, 0).unwrap().with_prefetch(4, 1).unwrap();
+        let source = StreamingSource::new(reader.clone(), config).unwrap();
+        let _release = ReleaseReadsOnDrop(reader.clone());
+        let first = locator.range(0..4).unwrap();
+        let replacement = first;
+        source
+            .prefetch_phase(&[WeightRequest::new(first, WeightAccess::Demand)])
+            .unwrap();
+        reader.wait_for_calls(1);
+        source.cancel_prefetch().unwrap();
+        let detached = source.stats().unwrap();
+        assert_eq!(detached.prefetch_outstanding(), 0);
+        assert_eq!(detached.prefetch_detached(), 1);
+        assert_eq!(detached.prefetch_detached_peak(), 1);
+        assert_eq!(detached.prefetch_reading_bytes(), 4);
+        assert_eq!(detached.prefetch_cancelled(), 0);
+
+        source
+            .prefetch_phase(&[WeightRequest::new(replacement, WeightAccess::Demand)])
+            .unwrap();
+        assert_eq!(source.stats().unwrap().prefetch_outstanding(), 1);
+        reader.release_one();
+        reader.wait_for_completed(1);
+        reader.wait_for_calls(2);
+        assert_eq!(
+            reader.calls(),
+            vec![
+                (first.start(), first.end()),
+                (replacement.start(), replacement.end())
+            ]
+        );
+        assert_eq!(source.stats().unwrap().prefetch_outstanding(), 1);
+        source
+            .wait_for_stats_for_test(|stats| stats.prefetch_cancelled() == 1)
+            .unwrap();
+        reader.release_one();
+        reader.wait_for_completed(2);
+        source
+            .wait_for_stats_for_test(|stats| stats.prefetch_ready() == 1)
+            .unwrap();
+        let stats = source.stats().unwrap();
+        assert_eq!(stats.prefetch_detached(), 0);
+        assert_eq!(stats.prefetch_wasted(), 1);
+        assert_eq!(stats.prefetch_wasted_bytes(), 4);
+        assert_eq!(stats.prefetch_admitted(), 2);
+        source.cancel_prefetch().unwrap();
+        drop(source);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn prefetched_failure_is_propagated_without_a_duplicate_foreground_read() {
+        let (dir, reader, locator) = delayed_fixture("prefetch-failure");
+        let config = CacheConfig::new(0, 0).unwrap().with_prefetch(4, 1).unwrap();
+        let source = StreamingSource::new(reader.clone(), config).unwrap();
+        let _release = ReleaseReadsOnDrop(reader.clone());
+        let range = locator.range(0..4).unwrap();
+        reader.fail_at(range.start());
+        source
+            .prefetch_phase(&[WeightRequest::new(range, WeightAccess::Demand)])
+            .unwrap();
+        reader.wait_for_calls(1);
+        reader.release_one();
+        reader.wait_for_completed(1);
+        source
+            .wait_for_stats_for_test(|stats| stats.prefetch_physical_read_failures() == 1)
+            .unwrap();
+
+        let error = source.load_range(&range, WeightAccess::Demand).unwrap_err();
+        assert!(format!("{error:#}").contains("injected read failure"));
+        let stats = source.stats().unwrap();
+        assert_eq!(reader.calls().len(), 1);
+        assert_eq!(stats.requests(), 1);
+        assert_eq!(stats.misses(), 1);
+        assert_eq!(stats.physical_reads(), 1);
+        assert_eq!(stats.physical_read_failures(), 1);
+        assert_eq!(stats.prefetch_outstanding(), 0);
+        drop(source);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn concurrent_foreground_callers_registered_before_completion_share_one_read() {
+        let (dir, reader, locator) = delayed_fixture("foreground-single-flight");
+        let source = Arc::new(
+            StreamingSource::new(reader.clone(), CacheConfig::new(0, 0).unwrap()).unwrap(),
+        );
+        let _release = ReleaseReadsOnDrop(reader.clone());
+        let range = locator.range(0..4).unwrap();
+        let barrier = Arc::new(Barrier::new(3));
+        let mut callers = Vec::new();
+        for _ in 0..2 {
+            let caller_source = source.clone();
+            let caller_barrier = barrier.clone();
+            callers.push(std::thread::spawn(move || {
+                caller_barrier.wait();
+                caller_source.load_range(&range, WeightAccess::Demand)
+            }));
+        }
+        barrier.wait();
+        reader.wait_for_calls(1);
+        source
+            .wait_for_stats_for_test(|stats| stats.requests() == 2)
+            .unwrap();
+        assert_eq!(reader.calls().len(), 1);
+        reader.release_one();
+        for caller in callers {
+            assert_eq!(caller.join().unwrap().unwrap().bytes(), &[10, 11, 12, 13]);
+        }
+        let stats = source.stats().unwrap();
+        assert_eq!(stats.requests(), 2);
+        assert_eq!(stats.hits(), 0);
+        assert_eq!(stats.misses(), 2);
+        assert_eq!(stats.physical_reads(), 1);
+        assert_eq!(reader.calls().len(), 1);
+        drop(source);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn oversized_empty_duplicate_and_unsubmitted_ranges_have_exact_io_accounting() {
+        let (dir, reader, locator) = delayed_fixture("prefetch-accounting");
+        let config = CacheConfig::new(0, 0).unwrap().with_prefetch(2, 2).unwrap();
+        let source = Arc::new(StreamingSource::new(reader.clone(), config).unwrap());
+        let _release = ReleaseReadsOnDrop(reader.clone());
+        let admitted = locator.range(0..2).unwrap();
+        let oversized = locator.range(2..5).unwrap();
+        let empty = locator.range(5..5).unwrap();
+        source
+            .prefetch_phase(&[
+                WeightRequest::new(admitted, WeightAccess::Demand),
+                WeightRequest::new(admitted, WeightAccess::Demand),
+                WeightRequest::new(oversized, WeightAccess::Demand),
+                WeightRequest::new(empty, WeightAccess::Demand),
+            ])
+            .unwrap();
+        reader.wait_for_calls(1);
+        reader.release_one();
+        reader.wait_for_completed(1);
+        source
+            .wait_for_stats_for_test(|stats| stats.prefetch_ready() == 1)
+            .unwrap();
+        let stats = source.stats().unwrap();
+        assert_eq!(stats.prefetch_submitted(), 4);
+        assert_eq!(stats.prefetch_admitted(), 1);
+        assert_eq!(stats.prefetch_skipped(), 3);
+
+        let unsubmitted = locator.range(6..8).unwrap();
+        let caller_source = source.clone();
+        let worker_source = caller_source.clone();
+        let caller = std::thread::spawn(move || {
+            worker_source.load_range(&unsubmitted, WeightAccess::Demand)
+        });
+        reader.wait_for_calls(2);
+        assert_eq!(reader.calls()[1], (unsubmitted.start(), unsubmitted.end()));
+        reader.release_one();
+        assert_eq!(caller.join().unwrap().unwrap().bytes(), &[16, 17]);
+        assert_eq!(caller_source.stats().unwrap().physical_reads(), 2);
+        caller_source.cancel_prefetch().unwrap();
+        drop(caller_source);
+        drop(source);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn prefetch_batch_validation_is_transactional_before_stats_queue_or_io() {
+        let (dir, reader, locator) = delayed_fixture("prefetch-foreign-batch");
+        let foreign_dir = tmpdir("prefetch-foreign-batch-other");
+        let foreign_path = foreign_dir.join("m.gguf");
+        write_fixture(&foreign_path);
+        let foreign = Gguf::open(&foreign_path).unwrap();
+        let foreign_range = foreign
+            .get("weight")
+            .unwrap()
+            .locator()
+            .range(0..2)
+            .unwrap();
+        let source = StreamingSource::new(
+            reader.clone(),
+            CacheConfig::new(0, 0).unwrap().with_prefetch(4, 2).unwrap(),
+        )
+        .unwrap();
+        let _release = ReleaseReadsOnDrop(reader.clone());
+        let local = locator.range(0..2).unwrap();
+
+        let error = source
+            .prefetch_phase(&[
+                WeightRequest::new(local, WeightAccess::Demand),
+                WeightRequest::new(foreign_range, WeightAccess::Demand),
+            ])
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("belongs to checkpoint"));
+        assert_eq!(source.stats().unwrap(), CacheStats::default());
+        assert!(reader.calls().is_empty());
+        drop(source);
+        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(foreign_dir).ok();
     }
 }
