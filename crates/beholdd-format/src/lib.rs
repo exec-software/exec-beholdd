@@ -1,7 +1,7 @@
 //! Checkpoint readers.
 //!
-//! Owns: safetensors and GGUF parsing, tensor discovery, byte-range resolution, and the
-//! geometry of an on-disk expert.
+//! Owns: safetensors and GGUF parsing, tensor discovery, checked byte-range resolution,
+//! and physical contiguity discovery.
 //!
 //! Does NOT own: what the tensors MEAN. A reader that knows the word `attention` has
 //! reached into `beholdd-model`.

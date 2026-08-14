@@ -339,7 +339,11 @@ fn read_header(f: &mut File) -> Result<(Vec<(String, serde_json::Value)>, u64)> 
     if hlen == 0 || hlen > 512 * 1024 * 1024 {
         bail!("implausible header length {hlen}; is this a safetensors file?");
     }
-    let mut json = vec![0u8; hlen as usize];
+    let json_len = usize::try_from(hlen).context("safetensors header length does not fit host")?;
+    let mut json = Vec::new();
+    json.try_reserve_exact(json_len)
+        .map_err(|error| anyhow::anyhow!("cannot allocate {hlen}-byte header: {error}"))?;
+    json.resize(json_len, 0);
     f.read_exact(&mut json)?;
     f.seek(SeekFrom::Start(0))?;
     let parsed: serde_json::Map<String, serde_json::Value> =
