@@ -1,7 +1,7 @@
-//! Measured Linux process residency and available-memory discovery.
+//! Measured Linux process and cgroup residency plus available-memory discovery.
 //!
 //! Fit plans are forecasts. This module reads the kernel's observed current and peak
-//! resident sets so callers can report the measurement beside the forecast. It also
+//! resident sets so callers can report the measurements beside the forecast. It also
 //! combines Linux `MemAvailable` with every finite cgroup-v2 ancestor limit so a fit
 //! decision cannot accidentally budget memory the process is not allowed to use.
 
@@ -17,6 +17,13 @@ use crate::storage::decode_mount_path;
 pub struct ProcessMemory {
     resident_bytes: u64,
     peak_resident_bytes: u64,
+}
+
+/// Current and peak bytes charged to the calling process's cgroup-v2 leaf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CgroupMemory {
+    current_bytes: u64,
+    peak_bytes: u64,
 }
 
 /// Host and cgroup memory headroom visible to the calling process.
@@ -58,6 +65,18 @@ impl ProcessMemory {
     }
 }
 
+impl CgroupMemory {
+    /// Bytes charged to the unified cgroup when `memory.current` was sampled.
+    pub const fn current_bytes(self) -> u64 {
+        self.current_bytes
+    }
+
+    /// Maximum bytes charged since the cgroup was created or `memory.peak` was reset.
+    pub const fn peak_bytes(self) -> u64 {
+        self.peak_bytes
+    }
+}
+
 /// Failure to obtain an unambiguous process-residency measurement.
 #[derive(Debug)]
 pub enum ProcessMemoryError {
@@ -86,6 +105,40 @@ impl std::error::Error for ProcessMemoryError {
         match self {
             Self::Read(error) => Some(error),
             Self::InvalidStatus(_) => None,
+        }
+    }
+}
+
+/// Failure to obtain an unambiguous cgroup-v2 memory measurement.
+#[derive(Debug)]
+pub enum CgroupMemoryError {
+    /// A Linux control file could not be read.
+    Read {
+        /// File whose read failed.
+        path: PathBuf,
+        /// Kernel or filesystem error.
+        source: io::Error,
+    },
+    /// Linux exposed malformed, unsafe or internally inconsistent cgroup data.
+    Invalid(String),
+}
+
+impl fmt::Display for CgroupMemoryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read { path, source } => {
+                write!(formatter, "reading {}: {source}", path.display())
+            }
+            Self::Invalid(reason) => write!(formatter, "sampling cgroup memory: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for CgroupMemoryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read { source, .. } => Some(source),
+            Self::Invalid(_) => None,
         }
     }
 }
@@ -130,6 +183,21 @@ pub fn process_memory() -> Result<ProcessMemory, ProcessMemoryError> {
     parse_status(&status)
 }
 
+/// Sample the calling process's unified-cgroup leaf memory counters.
+///
+/// The leaf is resolved from `/proc/self/cgroup` through the matching cgroup2 mount root
+/// in `/proc/self/mountinfo`; a mount-root path is never guessed. Systems with no unified
+/// membership return `Ok(None)`. An active cgroup-v1 memory controller, including a
+/// hybrid v1/v2 memory setup, is rejected because these counters would be incomplete.
+pub fn cgroup_memory() -> Result<Option<CgroupMemory>, CgroupMemoryError> {
+    let membership_path = Path::new("/proc/self/cgroup");
+    let membership = read_cgroup_text(membership_path)?;
+    let mountinfo_path = Path::new("/proc/self/mountinfo");
+    let mountinfo = read_cgroup_text(mountinfo_path)?;
+
+    cgroup_memory_from(&membership, &mountinfo)
+}
+
 /// Measure memory currently available to this process.
 ///
 /// The cgroup-v2 lookup resolves the calling process's actual unified-cgroup path from
@@ -164,6 +232,57 @@ fn read_text(path: &Path) -> Result<String, AvailableMemoryError> {
     fs::read_to_string(path).map_err(|source| AvailableMemoryError::Read {
         path: path.to_owned(),
         source,
+    })
+}
+
+fn read_cgroup_text(path: &Path) -> Result<String, CgroupMemoryError> {
+    fs::read_to_string(path).map_err(|source| CgroupMemoryError::Read {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+fn cgroup_memory_from(
+    membership: &str,
+    mountinfo: &str,
+) -> Result<Option<CgroupMemory>, CgroupMemoryError> {
+    let directory = match resolve_cgroup2_directory(membership, mountinfo)
+        .map_err(CgroupMemoryError::Invalid)?
+    {
+        Some((directory, _mount_point)) => directory,
+        None => return Ok(None),
+    };
+    sample_cgroup_memory(&directory).map(Some)
+}
+
+fn sample_cgroup_memory(directory: &Path) -> Result<CgroupMemory, CgroupMemoryError> {
+    let current_path = directory.join("memory.current");
+    let current_bytes = parse_cgroup_byte_count(&read_cgroup_text(&current_path)?, &current_path)?;
+    let peak_path = directory.join("memory.peak");
+    let peak_bytes = parse_cgroup_byte_count(&read_cgroup_text(&peak_path)?, &peak_path)?;
+    if peak_bytes < current_bytes {
+        return Err(CgroupMemoryError::Invalid(format!(
+            "{} ({peak_bytes} bytes) is smaller than {} ({current_bytes} bytes)",
+            peak_path.display(),
+            current_path.display()
+        )));
+    }
+    Ok(CgroupMemory {
+        current_bytes,
+        peak_bytes,
+    })
+}
+
+fn parse_cgroup_byte_count(value: &str, path: &Path) -> Result<u64, CgroupMemoryError> {
+    let value = value.strip_suffix('\n').unwrap_or(value);
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(CgroupMemoryError::Invalid(format!(
+            "{} must contain exactly one unsigned decimal byte count",
+            path.display()
+        )));
+    }
+    value.parse::<u64>().map_err(|_| {
+        CgroupMemoryError::Invalid(format!("{} unsigned byte count overflows", path.display()))
     })
 }
 
@@ -438,6 +557,84 @@ mod tests {
         let memory = process_memory().unwrap();
         assert!(memory.resident_bytes() > 0);
         assert!(memory.peak_resident_bytes() >= memory.resident_bytes());
+    }
+
+    #[test]
+    fn parses_cgroup_byte_counts_without_accepting_whitespace_or_sentinels() {
+        let path = Path::new("/sys/fs/cgroup/example/memory.current");
+        assert_eq!(parse_cgroup_byte_count("0\n", path).unwrap(), 0);
+        assert_eq!(
+            parse_cgroup_byte_count(&u64::MAX.to_string(), path).unwrap(),
+            u64::MAX
+        );
+
+        for invalid in [
+            "",
+            "\n",
+            " 1\n",
+            "1 \n",
+            "+1\n",
+            "-1\n",
+            "max\n",
+            "1\n2\n",
+            "1\n\n",
+            "18446744073709551616\n",
+        ] {
+            assert!(
+                parse_cgroup_byte_count(invalid, path).is_err(),
+                "accepted {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn samples_strict_cgroup_current_and_peak_counters() {
+        let directory =
+            std::env::temp_dir().join(format!("beholdd-cgroup-sample-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("memory.current"), "321\n").unwrap();
+        fs::write(directory.join("memory.peak"), "654\n").unwrap();
+
+        let memory = sample_cgroup_memory(&directory).unwrap();
+        assert_eq!(memory.current_bytes(), 321);
+        assert_eq!(memory.peak_bytes(), 654);
+
+        fs::write(directory.join("memory.peak"), "320\n").unwrap();
+        assert!(sample_cgroup_memory(&directory).is_err());
+        fs::write(directory.join("memory.peak"), "654 kB\n").unwrap();
+        assert!(sample_cgroup_memory(&directory).is_err());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cgroup_sampling_distinguishes_absent_v2_from_v1_or_hybrid_memory() {
+        assert_eq!(cgroup_memory_from("2:cpu:/old\n", "").unwrap(), None);
+        assert!(cgroup_memory_from("2:memory:/old\n", "").is_err());
+        assert!(cgroup_memory_from("0::/v2\n2:memory:/v1\n", "").is_err());
+    }
+
+    #[test]
+    fn live_cgroup_measurement_follows_the_resolved_leaf_when_supported() {
+        let membership = fs::read_to_string("/proc/self/cgroup").unwrap();
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap();
+        match resolve_cgroup2_directory(&membership, &mountinfo) {
+            Err(_) => assert!(cgroup_memory().is_err()),
+            Ok(None) => assert_eq!(cgroup_memory().unwrap(), None),
+            Ok(Some((directory, _)))
+                if directory.join("memory.current").is_file()
+                    && directory.join("memory.peak").is_file() =>
+            {
+                let memory = cgroup_memory().unwrap().unwrap();
+                assert!(memory.peak_bytes() >= memory.current_bytes());
+            }
+            Ok(Some(_)) => {
+                assert!(matches!(
+                    cgroup_memory(),
+                    Err(CgroupMemoryError::Read { .. })
+                ));
+            }
+        }
     }
 
     #[test]

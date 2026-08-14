@@ -11,15 +11,15 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use beholdd_backend::{cpu::Cpu, Device};
 use beholdd_format::Gguf;
 use beholdd_memory::{
-    available_memory, check_checkpoint_storage, process_memory, AvailableMemory, CacheConfig,
-    CacheStats, ExactStreamingPlan, FitDecision, FitDegradation, FitEstimate, FitPolicy,
-    FitRefusal, FullyResidentPlan, FullyResidentSource, StorageClass, StorageOverride,
+    available_memory, cgroup_memory, check_checkpoint_storage, process_memory, AvailableMemory,
+    CacheConfig, CacheStats, ExactStreamingPlan, FitDecision, FitDegradation, FitEstimate,
+    FitPolicy, FitRefusal, FullyResidentPlan, FullyResidentSource, StorageClass, StorageOverride,
     StreamingFitDecision, StreamingSource,
 };
 use beholdd_model::{DecodeOutput, Qwen2Tokenizer, Qwen3Moe};
@@ -93,6 +93,8 @@ enum ExecutionReport {
     Streaming {
         stats: Box<CacheStats>,
         cache: CacheConfig,
+        drain: Duration,
+        io_wall: Duration,
     },
     Resident {
         bytes: u64,
@@ -280,53 +282,65 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let (output, elapsed, report, process_memory) = match execution_plan {
-        ExecutionPlan::Streaming { cache, .. } => {
-            let weights = StreamingSource::new(checkpoint.clone(), cache)?;
-            let started = Instant::now();
-            let output = model.greedy_decode(&device, &weights, &prompt, max_new_tokens)?;
-            let elapsed = started.elapsed();
-            let stats = weights.stats()?;
-            let memory = process_memory()?;
-            (
-                output,
-                elapsed,
-                ExecutionReport::Streaming {
-                    stats: Box::new(stats),
-                    cache,
-                },
-                memory,
-            )
-        }
-        ExecutionPlan::Resident(_) => {
-            let load_started = Instant::now();
-            let weights = FullyResidentSource::load(checkpoint.as_ref())?;
-            let load_seconds = load_started.elapsed().as_secs_f64();
-            if weights.resident_bytes() != weight_memory.checkpoint_bytes() {
-                bail!(
+    let (output, elapsed, report, execution_process_memory, execution_cgroup_memory) =
+        match execution_plan {
+            ExecutionPlan::Streaming { cache, .. } => {
+                let weights = StreamingSource::new(checkpoint.clone(), cache)?;
+                let started = Instant::now();
+                let output = model.greedy_decode(&device, &weights, &prompt, max_new_tokens)?;
+                let elapsed = started.elapsed();
+                let execution_process_memory = process_memory()?;
+                let execution_cgroup_memory = cgroup_memory()?;
+                let drain_started = Instant::now();
+                let stats = weights.finish()?;
+                let drain = drain_started.elapsed();
+                let io_wall = started.elapsed();
+                (
+                    output,
+                    elapsed,
+                    ExecutionReport::Streaming {
+                        stats: Box::new(stats),
+                        cache,
+                        drain,
+                        io_wall,
+                    },
+                    execution_process_memory,
+                    execution_cgroup_memory,
+                )
+            }
+            ExecutionPlan::Resident(_) => {
+                let load_started = Instant::now();
+                let weights = FullyResidentSource::load(checkpoint.as_ref())?;
+                let load_seconds = load_started.elapsed().as_secs_f64();
+                if weights.resident_bytes() != weight_memory.checkpoint_bytes() {
+                    bail!(
                     "resident source materialized {} bytes, but the bound model forecast {} checkpoint bytes",
                     weights.resident_bytes(),
                     weight_memory.checkpoint_bytes()
                 );
+                }
+                let started = Instant::now();
+                let output = model.greedy_decode(&device, &weights, &prompt, max_new_tokens)?;
+                let elapsed = started.elapsed();
+                let execution_process_memory = process_memory()?;
+                let execution_cgroup_memory = cgroup_memory()?;
+                (
+                    output,
+                    elapsed,
+                    ExecutionReport::Resident {
+                        bytes: weights.resident_bytes(),
+                        load_seconds,
+                    },
+                    execution_process_memory,
+                    execution_cgroup_memory,
+                )
             }
-            let started = Instant::now();
-            let output = model.greedy_decode(&device, &weights, &prompt, max_new_tokens)?;
-            let elapsed = started.elapsed();
-            let memory = process_memory()?;
-            (
-                output,
-                elapsed,
-                ExecutionReport::Resident {
-                    bytes: weights.resident_bytes(),
-                    load_seconds,
-                },
-                memory,
-            )
-        }
-    };
+        };
     if let Some(path) = &logits_path {
         write_logits_artifact(Path::new(path), &output)?;
     }
+    let final_process_memory = process_memory()?;
+    let final_cgroup_memory = cgroup_memory()?;
 
     println!("{model_path}");
     println!("  prompt text: {prompt_text:?}");
@@ -356,31 +370,47 @@ fn main() -> Result<()> {
             elapsed.as_secs_f64() / output.generated.len() as f64,
         );
     }
+    let generated_tokens = output.generated.len() as f64;
     match report {
-        ExecutionReport::Streaming { stats, cache } => {
+        ExecutionReport::Streaming {
+            stats,
+            cache,
+            drain,
+            io_wall,
+        } => {
             let byte_hit_rate = ratio(stats.hit_bytes(), stats.foreground_demanded_bytes());
             let read_amplification = ratio(stats.read_bytes(), stats.foreground_demanded_bytes());
             let exposed_weight_wait = stats
                 .read_duration()
                 .saturating_sub(stats.prefetch_physical_read_duration())
                 .saturating_add(stats.foreground_wait_duration());
-            let wall_read_rate = if elapsed.is_zero() {
+            let wall_read_rate = if io_wall.is_zero() {
                 0.0
             } else {
-                stats.read_bytes() as f64 / elapsed.as_secs_f64()
+                stats.read_bytes() as f64 / io_wall.as_secs_f64()
+            };
+            let per_generated_token = |bytes: u64| {
+                if generated_tokens == 0.0 {
+                    0.0
+                } else {
+                    bytes as f64 / generated_tokens
+                }
             };
             println!(
-                "  weight I/O: {} bytes in {} physical reads ({} failures) over {:.3}s ({:.3} GB/s read service, {:.3} GB/s over decode wall)",
+                "  weight I/O: {} bytes ({:.1} / generated token) in {} physical reads ({} failures) over {:.3}s ({:.3} GB/s read service, {:.3} GB/s over {:.3}s continuous decode-to-settlement wall)",
                 stats.read_bytes(),
+                per_generated_token(stats.read_bytes()),
                 stats.physical_reads(),
                 stats.physical_read_failures(),
                 stats.read_duration().as_secs_f64(),
                 stats.read_bytes_per_second() / 1e9,
                 wall_read_rate / 1e9,
+                io_wall.as_secs_f64(),
             );
             println!(
-                "  demand:     {} bytes; {} hit bytes ({:.2}%); {:.3}x physical read amplification",
+                "  demand:     {} bytes ({:.1} / generated token); {} hit bytes ({:.2}%); {:.3}x physical read amplification",
                 stats.foreground_demanded_bytes(),
+                per_generated_token(stats.foreground_demanded_bytes()),
                 stats.hit_bytes(),
                 byte_hit_rate * 100.0,
                 read_amplification,
@@ -404,8 +434,9 @@ fn main() -> Result<()> {
                 stats.prefetch_cancelled(),
             );
             println!(
-                "  prefetch I/O: {} useful bytes, {} wasted bytes; {} bytes in {} reads ({} failures) over {:.3}s, {:.3}s hidden",
+                "  prefetch I/O: {} useful bytes ({:.1} / generated token), {} wasted bytes; {} bytes in {} reads ({} failures) over {:.3}s, {:.3}s hidden",
                 stats.prefetch_useful_bytes(),
+                per_generated_token(stats.prefetch_useful_bytes()),
                 stats.prefetch_wasted_bytes(),
                 stats.prefetch_physical_read_bytes(),
                 stats.prefetch_physical_reads(),
@@ -422,6 +453,10 @@ fn main() -> Result<()> {
                 stats.prefetch_ready_peak(),
                 stats.prefetch_reserved_bytes_peak(),
                 cache.prefetch_bytes(),
+            );
+            println!(
+                "  prefetch drain: {:.3}s after the decode timer",
+                drain.as_secs_f64()
             );
             println!(
                 "  cache:      {} / {} retained bytes ({} pinned, {} demand, {} evictions); prefetch budget {} bytes / {} attached requests",
@@ -447,10 +482,25 @@ fn main() -> Result<()> {
         ),
     }
     println!(
-        "  resident:   {} bytes now, {} bytes measured peak",
-        process_memory.resident_bytes(),
-        process_memory.peak_resident_bytes()
+        "  process RSS: {} bytes at execution end, {} bytes after finalization, {} bytes lifetime peak at final sample",
+        execution_process_memory.resident_bytes(),
+        final_process_memory.resident_bytes(),
+        final_process_memory.peak_resident_bytes(),
     );
+    match (execution_cgroup_memory, final_cgroup_memory) {
+        (Some(execution), Some(final_memory)) => println!(
+            "  cgroup:     {} bytes at execution end, {} bytes after finalization, {} bytes cgroup lifetime peak at final sample",
+            execution.current_bytes(),
+            final_memory.current_bytes(),
+            final_memory.peak_bytes(),
+        ),
+        (None, None) => {
+            println!("  cgroup:     unavailable (no unified cgroup-v2 membership)")
+        }
+        _ => println!(
+            "  cgroup:     membership changed while sampling; current/peak measurements unavailable"
+        ),
+    }
     if let Some(path) = logits_path {
         println!("  wrote exact logits: {path}");
     }

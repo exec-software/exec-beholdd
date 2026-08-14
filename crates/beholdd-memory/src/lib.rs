@@ -40,8 +40,8 @@ pub use fit::{
     FullyResidentPlan, RefusalReason, StreamingFitDecision,
 };
 pub use process::{
-    available_memory, process_memory, AvailableMemory, AvailableMemoryError, ProcessMemory,
-    ProcessMemoryError,
+    available_memory, cgroup_memory, process_memory, AvailableMemory, AvailableMemoryError,
+    CgroupMemory, CgroupMemoryError, ProcessMemory, ProcessMemoryError,
 };
 pub use storage::{
     check_checkpoint_storage, classify_checkpoint_storage, require_safe_checkpoint_storage,
@@ -667,7 +667,7 @@ impl CacheStats {
         self.demand_entries
     }
 
-    /// Requests offered to the prefetch hook after range validation.
+    /// Validated requests offered to an enabled prefetch scheduler.
     pub fn prefetch_submitted(self) -> u64 {
         self.prefetch_submitted
     }
@@ -1023,9 +1023,8 @@ enum FlightState {
     Queued,
     Reading {
         origin: ReadOrigin,
-        started: Instant,
         demand_access: Option<WeightAccess>,
-        demanded_after_nanos: Option<u64>,
+        demanded_at: Option<Instant>,
         cancel_requested: bool,
     },
     Ready {
@@ -1073,9 +1072,8 @@ impl Flight {
             range,
             state: Mutex::new(FlightState::Reading {
                 origin: ReadOrigin::Foreground,
-                started: Instant::now(),
                 demand_access: Some(access),
-                demanded_after_nanos: Some(0),
+                demanded_at: None,
                 cancel_requested: false,
             }),
             ready: Condvar::new(),
@@ -1091,6 +1089,7 @@ struct SharedState {
 
 struct PhysicalRead {
     result: Result<ResidentWeight>,
+    started: Instant,
     nanos: u64,
 }
 
@@ -1099,8 +1098,27 @@ fn physical_read(checkpoint: &dyn RangeReader, range: &WeightRange) -> PhysicalR
     let result = ResidentWeight::load_range(checkpoint, range);
     PhysicalRead {
         result,
+        started,
         nanos: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
     }
+}
+
+fn hidden_prefetch_nanos(
+    read_started: Instant,
+    read_nanos: u64,
+    demanded_at: Option<Instant>,
+) -> u64 {
+    demanded_at
+        .map(|demanded_at| {
+            u64::try_from(
+                demanded_at
+                    .saturating_duration_since(read_started)
+                    .as_nanos(),
+            )
+            .unwrap_or(u64::MAX)
+        })
+        .unwrap_or(read_nanos)
+        .min(read_nanos)
 }
 
 fn same_flight(state: &CacheState, flight: &Arc<Flight>) -> bool {
@@ -1235,9 +1253,8 @@ fn prefetch_worker(
                 }
                 *flight_state = FlightState::Reading {
                     origin: ReadOrigin::Prefetch,
-                    started: Instant::now(),
                     demand_access: None,
-                    demanded_after_nanos: None,
+                    demanded_at: None,
                     cancel_requested: false,
                 };
                 state.reserve_prefetch_read(candidate.range.nbytes());
@@ -1255,14 +1272,14 @@ fn prefetch_worker(
             Ok(state) => state,
             Err(_) => return,
         };
-        let (demand_access, demanded_after_nanos, cancel_requested) = match *flight_state {
+        let (demand_access, demanded_at, cancel_requested) = match *flight_state {
             FlightState::Reading {
                 origin: ReadOrigin::Prefetch,
                 demand_access,
-                demanded_after_nanos,
+                demanded_at,
                 cancel_requested,
                 ..
-            } => (demand_access, demanded_after_nanos, cancel_requested),
+            } => (demand_access, demanded_at, cancel_requested),
             _ => return,
         };
         let result_bytes = physical
@@ -1299,11 +1316,14 @@ fn prefetch_worker(
                         state.prefetch_useful_bytes = state
                             .prefetch_useful_bytes
                             .saturating_add(weight.len() as u64);
-                        state.prefetch_hidden_nanos = state.prefetch_hidden_nanos.saturating_add(
-                            demanded_after_nanos
-                                .unwrap_or(physical.nanos)
-                                .min(physical.nanos),
-                        );
+                        state.prefetch_hidden_nanos =
+                            state
+                                .prefetch_hidden_nanos
+                                .saturating_add(hidden_prefetch_nanos(
+                                    physical.started,
+                                    physical.nanos,
+                                    demanded_at,
+                                ));
                         retain_weight(
                             config,
                             &mut state,
@@ -1416,6 +1436,67 @@ impl StreamingSource {
             .lock()
             .map_err(|_| anyhow!("streaming weight-cache lock is poisoned"))?;
         Ok(state.stats())
+    }
+
+    /// Cancel speculative work, wait for the worker's current positional read, and
+    /// return a final telemetry snapshot.
+    ///
+    /// A positional read already in the kernel cannot be interrupted. This consuming
+    /// operation therefore may block until that one read returns, but guarantees that
+    /// its physical-I/O, cancellation, wasted-byte and reservation counters are present
+    /// in the returned snapshot. Callers measuring model execution should stop their
+    /// decode timer before invoking this drain.
+    pub fn finish(mut self) -> Result<CacheStats> {
+        let cancellation = self
+            .cancel_prefetch()
+            .context("cancelling speculative reads before final telemetry");
+        let shutdown = self.stop_worker();
+        cancellation?;
+        shutdown?;
+        let stats = self
+            .stats()
+            .context("sampling final streaming telemetry after worker shutdown")?;
+        if stats.prefetch_outstanding() != 0
+            || stats.prefetch_detached() != 0
+            || stats.prefetch_queued() != 0
+            || stats.prefetch_reading() != 0
+            || stats.prefetch_ready() != 0
+            || stats.prefetch_reserved_bytes() != 0
+        {
+            return Err(anyhow!(
+                "prefetch worker stopped with unsettled telemetry: {} attached, {} detached, {} queued, {} reading, {} ready, {} reserved bytes",
+                stats.prefetch_outstanding(),
+                stats.prefetch_detached(),
+                stats.prefetch_queued(),
+                stats.prefetch_reading(),
+                stats.prefetch_ready(),
+                stats.prefetch_reserved_bytes()
+            ));
+        }
+        Ok(stats)
+    }
+
+    fn stop_worker(&mut self) -> Result<()> {
+        let (mut state, lock_poisoned) = match self.shared.cache.lock() {
+            Ok(state) => (state, false),
+            Err(poisoned) => (poisoned.into_inner(), true),
+        };
+        state.shutdown = true;
+        self.shared.worker_wake.notify_all();
+        drop(state);
+
+        let worker_panicked = self
+            .worker
+            .take()
+            .is_some_and(|worker| worker.join().is_err());
+        match (lock_poisoned, worker_panicked) {
+            (false, false) => Ok(()),
+            (true, false) => Err(anyhow!("streaming weight-cache lock is poisoned")),
+            (false, true) => Err(anyhow!("checkpoint-prefetch worker panicked")),
+            (true, true) => Err(anyhow!(
+                "streaming weight-cache lock is poisoned and the checkpoint-prefetch worker panicked"
+            )),
+        }
     }
 
     #[cfg(test)]
@@ -1666,9 +1747,8 @@ impl WeightSource for StreamingSource {
                             state.forget_prefetch();
                             *flight_state = FlightState::Reading {
                                 origin: ReadOrigin::Foreground,
-                                started: Instant::now(),
                                 demand_access: Some(access),
-                                demanded_after_nanos: Some(0),
+                                demanded_at: None,
                                 cancel_requested: false,
                             };
                             self.shared.worker_wake.notify_all();
@@ -1676,18 +1756,15 @@ impl WeightSource for StreamingSource {
                         }
                         FlightState::Reading {
                             origin,
-                            started,
                             demand_access,
-                            demanded_after_nanos,
+                            demanded_at,
                             ..
                         } => {
                             state.miss();
                             if *origin == ReadOrigin::Prefetch && demand_access.is_none() {
                                 state.prefetch_late = state.prefetch_late.saturating_add(1);
                                 *demand_access = Some(access);
-                                *demanded_after_nanos = Some(
-                                    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                                );
+                                *demanded_at = Some(Instant::now());
                                 self.shared.worker_wake.notify_all();
                             }
                             Action::Wait(flight.clone())
@@ -1894,16 +1971,7 @@ impl WeightSource for StreamingSource {
 impl Drop for StreamingSource {
     fn drop(&mut self) {
         let _ = self.cancel_prefetch();
-        let mut state = match self.shared.cache.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        state.shutdown = true;
-        self.shared.worker_wake.notify_all();
-        drop(state);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        let _ = self.stop_worker();
     }
 }
 
@@ -2063,7 +2131,7 @@ mod tests {
     use std::io::Write;
     use std::os::unix::fs::FileExt;
     use std::path::{Path, PathBuf};
-    use std::sync::Barrier;
+    use std::sync::{mpsc, Barrier};
 
     use beholdd_format::{CheckpointSpan, Gguf, GgufTensor, SafeTensors};
 
@@ -2071,6 +2139,36 @@ mod tests {
 
     fn gguf_range(tensor: &GgufTensor, range: Range<u64>) -> WeightRange {
         tensor.locator().range(range).unwrap()
+    }
+
+    #[test]
+    fn hidden_prefetch_time_uses_the_physical_read_origin() {
+        let demand_before_read = Instant::now();
+        let read_started = demand_before_read + Duration::from_nanos(10);
+
+        assert_eq!(
+            hidden_prefetch_nanos(read_started, 20, Some(demand_before_read)),
+            0,
+            "demand before physical service starts must hide no read time"
+        );
+        assert_eq!(
+            hidden_prefetch_nanos(
+                read_started,
+                20,
+                Some(read_started + Duration::from_nanos(7))
+            ),
+            7
+        );
+        assert_eq!(
+            hidden_prefetch_nanos(
+                read_started,
+                20,
+                Some(read_started + Duration::from_nanos(30))
+            ),
+            20,
+            "demand after completion cannot hide more than the measured read"
+        );
+        assert_eq!(hidden_prefetch_nanos(read_started, 20, None), 20);
     }
 
     fn write_fixture(path: &Path) {
@@ -3086,6 +3184,46 @@ mod tests {
         assert_eq!(stats.prefetch_admitted(), 2);
         source.cancel_prefetch().unwrap();
         drop(source);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn finish_waits_for_an_active_prefetch_and_returns_settled_counters() {
+        let (dir, reader, locator) = delayed_fixture("prefetch-finish");
+        let config = CacheConfig::new(0, 0).unwrap().with_prefetch(4, 1).unwrap();
+        let source = StreamingSource::new(reader.clone(), config).unwrap();
+        let _release = ReleaseReadsOnDrop(reader.clone());
+        let range = locator.range(0..4).unwrap();
+        source
+            .prefetch_phase(&[WeightRequest::new(range, WeightAccess::Demand)])
+            .unwrap();
+        reader.wait_for_calls(1);
+
+        let (finished_tx, finished_rx) = mpsc::sync_channel(1);
+        let finisher = std::thread::spawn(move || {
+            finished_tx.send(source.finish()).unwrap();
+        });
+        assert!(matches!(
+            finished_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        reader.release_one();
+        let stats = finished_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("timed out waiting for final streaming telemetry")
+            .unwrap();
+        finisher.join().unwrap();
+        assert_eq!(stats.physical_reads(), 1);
+        assert_eq!(stats.read_bytes(), 4);
+        assert_eq!(stats.prefetch_physical_reads(), 1);
+        assert_eq!(stats.prefetch_cancelled(), 1);
+        assert_eq!(stats.prefetch_wasted(), 1);
+        assert_eq!(stats.prefetch_wasted_bytes(), 4);
+        assert_eq!(stats.prefetch_outstanding(), 0);
+        assert_eq!(stats.prefetch_detached(), 0);
+        assert_eq!(stats.prefetch_reading(), 0);
+        assert_eq!(stats.prefetch_reserved_bytes(), 0);
         std::fs::remove_dir_all(dir).ok();
     }
 
