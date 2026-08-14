@@ -3,11 +3,13 @@
 //! The Qwen2 tokenizer is loaded from the same GGUF as the model. This example accepts a
 //! plain completion prompt; it does not interpret the checkpoint's Jinja chat template.
 //!
-//! usage: cargo run -p beholdd-model --release --example decode -- <model.gguf> <new_tokens> <prompt text> [--logits-out <path>] [--fit-policy <exact|degrade|refuse>] [--memory-budget-bytes <bytes>] [--runtime-headroom-bytes <bytes>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>] [--allow-unsafe-storage] [--plan-only]
+//! usage: cargo run -p beholdd-model --release --example decode -- <model.gguf> <new_tokens> <prompt text> [--weight-mode <streaming|resident>] [--logits-out <path>] [--fit-policy <exact|degrade|refuse>] [--memory-budget-bytes <bytes>] [--runtime-headroom-bytes <bytes>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>] [--allow-unsafe-storage] [--plan-only]
 
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::str::FromStr;
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -15,7 +17,8 @@ use beholdd_backend::{cpu::Cpu, Device};
 use beholdd_format::Gguf;
 use beholdd_memory::{
     available_memory, check_checkpoint_storage, process_memory, AvailableMemory, CacheConfig,
-    ExactStreamingPlan, FitEstimate, FitPolicy, StorageClass, StorageOverride,
+    CacheStats, ExactStreamingPlan, FitDecision, FitDegradation, FitEstimate, FitPolicy,
+    FitRefusal, FullyResidentPlan, FullyResidentSource, StorageClass, StorageOverride,
     StreamingFitDecision, StreamingSource,
 };
 use beholdd_model::{DecodeOutput, Qwen2Tokenizer, Qwen3Moe};
@@ -26,7 +29,75 @@ const LOGITS_VERSION: u16 = 1;
 const LOGITS_HEADER_LEN: u16 = 64;
 const LOGITS_SCALAR_F32: u32 = 1;
 const DEFAULT_RUNTIME_HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-const USAGE: &str = "usage: decode <model.gguf> <new_tokens> <prompt text> [--logits-out <path>] [--fit-policy <exact|degrade|refuse>] [--memory-budget-bytes <bytes>] [--runtime-headroom-bytes <bytes>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>] [--allow-unsafe-storage] [--plan-only]";
+const USAGE: &str = "usage: decode <model.gguf> <new_tokens> <prompt text> [--weight-mode <streaming|resident>] [--logits-out <path>] [--fit-policy <exact|degrade|refuse>] [--memory-budget-bytes <bytes>] [--runtime-headroom-bytes <bytes>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>] [--allow-unsafe-storage] [--plan-only]";
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum WeightMode {
+    #[default]
+    Streaming,
+    Resident,
+}
+
+impl fmt::Display for WeightMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Streaming => "streaming",
+            Self::Resident => "resident",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParseWeightModeError {
+    value: String,
+}
+
+impl fmt::Display for ParseWeightModeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "unknown weight mode {:?}; expected streaming or resident",
+            self.value
+        )
+    }
+}
+
+impl std::error::Error for ParseWeightModeError {}
+
+impl FromStr for WeightMode {
+    type Err = ParseWeightModeError;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "streaming" => Ok(Self::Streaming),
+            "resident" => Ok(Self::Resident),
+            _ => Err(ParseWeightModeError {
+                value: value.to_owned(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ExecutionPlan {
+    Streaming {
+        plan: ExactStreamingPlan,
+        cache: CacheConfig,
+    },
+    Resident(FullyResidentPlan),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ExecutionReport {
+    Streaming {
+        stats: CacheStats,
+        cache: CacheConfig,
+    },
+    Resident {
+        bytes: u64,
+        load_seconds: f64,
+    },
+}
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -38,6 +109,7 @@ fn main() -> Result<()> {
         .context("new_tokens must be a non-negative integer")?;
     let prompt_text = args.next().context(USAGE)?;
     let mut logits_path = None;
+    let mut weight_mode = None;
     let mut pinned_cache_bytes = None;
     let mut demand_cache_bytes = None;
     let mut fit_policy = None;
@@ -47,6 +119,13 @@ fn main() -> Result<()> {
     let mut plan_only = false;
     while let Some(flag) = args.next() {
         match flag.as_str() {
+            "--weight-mode" => set_once(
+                &mut weight_mode,
+                option_value(&mut args, "--weight-mode")?
+                    .parse::<WeightMode>()
+                    .context("parsing --weight-mode")?,
+                "--weight-mode",
+            )?,
             "--logits-out" => set_once(
                 &mut logits_path,
                 option_value(&mut args, "--logits-out")?,
@@ -107,6 +186,7 @@ fn main() -> Result<()> {
         pinned_cache_bytes.unwrap_or(0),
         demand_cache_bytes.unwrap_or(0),
     )?;
+    let weight_mode = weight_mode.unwrap_or_default();
 
     let storage_override = if allow_unsafe_storage {
         StorageOverride::AllowUnsafe
@@ -126,6 +206,8 @@ fn main() -> Result<()> {
         anyhow::bail!("prompt tokenized to an empty sequence");
     }
     let model = Qwen3Moe::load(&checkpoint)?;
+    let device = Cpu::new();
+    model.validate_device(&device)?;
     let weight_memory = model.weight_memory()?;
     let decode_buffer_bytes = model.greedy_decode_buffer_bytes(prompt.len(), max_new_tokens)?;
     let cpu_scratch_bytes = weight_memory
@@ -152,42 +234,18 @@ fn main() -> Result<()> {
         );
     }
     let fit_policy = fit_policy.unwrap_or_default();
-    let streaming_plan = match estimate.decide_for_streaming(
+    let execution_plan = plan_execution(
+        weight_mode,
+        estimate,
         fit_policy,
         memory_budget_bytes,
-        requested_cache.total_bytes(),
-    ) {
-        StreamingFitDecision::ExactStreaming(plan) => plan,
-        StreamingFitDecision::ResidentExecutorRequired(plan) => bail!(
-            "fit policy refuse requires full residency; its {}-byte forecast fits the {}-byte budget, but this decode example only implements exact streaming; use a resident executor or choose --fit-policy exact",
-            plan.forecast_bytes(),
-            plan.budget_bytes()
-        ),
-        StreamingFitDecision::Refused(refusal) => bail!(
-            "fit policy {} refused execution: {} bytes required, budget is {} bytes (short by {} bytes){}",
-            refusal.policy(),
-            refusal.required_bytes(),
-            refusal.budget_bytes(),
-            refusal.shortfall_bytes(),
-            if refusal.exact_streaming_would_fit() {
-                "; choose --fit-policy exact to stream unchanged"
-            } else {
-                ""
-            }
-        ),
-        StreamingFitDecision::DegradationRequired(required) => bail!(
-            "fit policy degrade cannot execute implicitly: exact streaming needs {} bytes, budget is {} bytes (short by {} bytes); supply a named degradation before retrying",
-            required.exact_required_bytes(),
-            required.budget_bytes(),
-            required.exact_shortfall_bytes()
-        ),
-    };
-    let cache_config = cap_cache(requested_cache, streaming_plan.cache_bytes())?;
+        requested_cache,
+    )?;
     print_preflight(
         &model_path,
         storage.class(),
         fit_policy,
-        streaming_plan,
+        execution_plan,
         availability,
         runtime_headroom_bytes,
         decode_buffer_bytes,
@@ -195,7 +253,6 @@ fn main() -> Result<()> {
         cpu_scratch_bytes,
         weight_memory.checkpoint_bytes(),
         requested_cache,
-        cache_config,
     );
     std::io::stdout().flush()?;
     if plan_only {
@@ -203,13 +260,47 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let weights = StreamingSource::new(&checkpoint, cache_config);
-    let device = Cpu::new();
-    let started = Instant::now();
-    let output = model.greedy_decode(&device, &weights, &prompt, max_new_tokens)?;
-    let elapsed = started.elapsed();
-    let cache_stats = weights.stats()?;
-    let process_memory = process_memory()?;
+    let (output, elapsed, report, process_memory) = match execution_plan {
+        ExecutionPlan::Streaming { cache, .. } => {
+            let weights = StreamingSource::new(&checkpoint, cache);
+            let started = Instant::now();
+            let output = model.greedy_decode(&device, &weights, &prompt, max_new_tokens)?;
+            let elapsed = started.elapsed();
+            let stats = weights.stats()?;
+            let memory = process_memory()?;
+            (
+                output,
+                elapsed,
+                ExecutionReport::Streaming { stats, cache },
+                memory,
+            )
+        }
+        ExecutionPlan::Resident(_) => {
+            let load_started = Instant::now();
+            let weights = FullyResidentSource::load(&checkpoint)?;
+            let load_seconds = load_started.elapsed().as_secs_f64();
+            if weights.resident_bytes() != weight_memory.checkpoint_bytes() {
+                bail!(
+                    "resident source materialized {} bytes, but the bound model forecast {} checkpoint bytes",
+                    weights.resident_bytes(),
+                    weight_memory.checkpoint_bytes()
+                );
+            }
+            let started = Instant::now();
+            let output = model.greedy_decode(&device, &weights, &prompt, max_new_tokens)?;
+            let elapsed = started.elapsed();
+            let memory = process_memory()?;
+            (
+                output,
+                elapsed,
+                ExecutionReport::Resident {
+                    bytes: weights.resident_bytes(),
+                    load_seconds,
+                },
+                memory,
+            )
+        }
+    };
     if let Some(path) = &logits_path {
         write_logits_artifact(Path::new(path), &output)?;
     }
@@ -230,25 +321,40 @@ fn main() -> Result<()> {
     let decoded = tokenizer.decode_bytes(&output.generated, false)?;
     println!("  text:       {:?}", String::from_utf8_lossy(&decoded));
     println!("  device:     {}", device.name());
-    println!("  elapsed:    {:.2}s", elapsed.as_secs_f64());
-    println!(
-        "  weight I/O: {} bytes in {} misses over {:.3}s ({:.3} GB/s); {} / {} requests hit ({:.2}%)",
-        cache_stats.read_bytes(),
-        cache_stats.misses(),
-        cache_stats.read_duration().as_secs_f64(),
-        cache_stats.read_bytes_per_second() / 1e9,
-        cache_stats.hits(),
-        cache_stats.requests(),
-        cache_stats.hit_rate() * 100.0
-    );
-    println!(
-        "  cache:      {} / {} bytes retained ({} pinned, {} demand, {} evictions)",
-        cache_stats.cached_bytes(),
-        cache_config.total_bytes(),
-        cache_stats.pinned_bytes(),
-        cache_stats.demand_bytes(),
-        cache_stats.evictions()
-    );
+    println!("  decode:     {:.2}s", elapsed.as_secs_f64());
+    match report {
+        ExecutionReport::Streaming { stats, cache } => {
+            println!(
+                "  weight I/O: {} bytes in {} misses over {:.3}s ({:.3} GB/s); {} / {} requests hit ({:.2}%)",
+                stats.read_bytes(),
+                stats.misses(),
+                stats.read_duration().as_secs_f64(),
+                stats.read_bytes_per_second() / 1e9,
+                stats.hits(),
+                stats.requests(),
+                stats.hit_rate() * 100.0
+            );
+            println!(
+                "  cache:      {} / {} bytes retained ({} pinned, {} demand, {} evictions)",
+                stats.cached_bytes(),
+                cache.total_bytes(),
+                stats.pinned_bytes(),
+                stats.demand_bytes(),
+                stats.evictions()
+            );
+        }
+        ExecutionReport::Resident {
+            bytes,
+            load_seconds,
+        } => println!(
+            "  weight I/O: {bytes} bytes preloaded once over {load_seconds:.3}s ({:.3} GB/s); all decode requests served from resident memory",
+            if load_seconds == 0.0 {
+                0.0
+            } else {
+                bytes as f64 / load_seconds / 1e9
+            }
+        ),
+    }
     println!(
         "  resident:   {} bytes now, {} bytes measured peak",
         process_memory.resident_bytes(),
@@ -258,6 +364,55 @@ fn main() -> Result<()> {
         println!("  wrote exact logits: {path}");
     }
     Ok(())
+}
+
+fn plan_execution(
+    weight_mode: WeightMode,
+    estimate: FitEstimate,
+    fit_policy: FitPolicy,
+    memory_budget_bytes: u64,
+    requested_cache: CacheConfig,
+) -> Result<ExecutionPlan> {
+    if matches!(weight_mode, WeightMode::Resident) && requested_cache.total_bytes() != 0 {
+        bail!(
+            "resident weight mode does not use streaming caches; omit --pinned-cache-bytes and --demand-cache-bytes or set both to zero"
+        );
+    }
+    Ok(match weight_mode {
+        WeightMode::Streaming => {
+            let plan = match estimate.decide_for_streaming(
+                fit_policy,
+                memory_budget_bytes,
+                requested_cache.total_bytes(),
+            ) {
+                StreamingFitDecision::ExactStreaming(plan) => plan,
+                StreamingFitDecision::ResidentExecutorRequired(plan) => bail!(
+                    "fit policy refuse requires full residency; its {}-byte forecast fits the {}-byte budget, but --weight-mode streaming cannot satisfy that policy; choose --weight-mode resident or --fit-policy exact",
+                    plan.forecast_bytes(),
+                    plan.budget_bytes()
+                ),
+                StreamingFitDecision::Refused(refusal) => refuse_fit(refusal)?,
+                StreamingFitDecision::DegradationRequired(required) => {
+                    require_degradation(required)?
+                }
+            };
+            ExecutionPlan::Streaming {
+                cache: cap_cache(requested_cache, plan.cache_bytes())?,
+                plan,
+            }
+        }
+        WeightMode::Resident => match estimate.decide(fit_policy, memory_budget_bytes, 0) {
+            FitDecision::FullyResident(plan) => ExecutionPlan::Resident(plan),
+            FitDecision::ExactStreaming(plan) => bail!(
+                "--weight-mode resident requires the full {}-byte forecast, but the {}-byte budget only authorizes exact streaming at {} bytes; raise --memory-budget-bytes or choose --weight-mode streaming",
+                estimate.fully_resident_bytes(),
+                plan.budget_bytes(),
+                plan.forecast_bytes()
+            ),
+            FitDecision::Refused(refusal) => refuse_fit(refusal)?,
+            FitDecision::DegradationRequired(required) => require_degradation(required)?,
+        },
+    })
 }
 
 fn option_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
@@ -295,12 +450,36 @@ fn cap_cache(requested: CacheConfig, authorized_bytes: u64) -> Result<CacheConfi
     CacheConfig::new(pinned, demand)
 }
 
+fn refuse_fit<T>(refusal: FitRefusal) -> Result<T> {
+    bail!(
+        "fit policy {} refused execution: {} bytes required, budget is {} bytes (short by {} bytes){}",
+        refusal.policy(),
+        refusal.required_bytes(),
+        refusal.budget_bytes(),
+        refusal.shortfall_bytes(),
+        if refusal.exact_streaming_would_fit() {
+            "; choose --fit-policy exact with --weight-mode streaming to stream unchanged"
+        } else {
+            ""
+        }
+    )
+}
+
+fn require_degradation<T>(required: FitDegradation) -> Result<T> {
+    bail!(
+        "fit policy degrade cannot execute implicitly: exact streaming needs {} bytes, budget is {} bytes (short by {} bytes); supply a named degradation before retrying",
+        required.exact_required_bytes(),
+        required.budget_bytes(),
+        required.exact_shortfall_bytes()
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn print_preflight(
     model_path: &str,
     storage: StorageClass,
     policy: FitPolicy,
-    streaming_plan: ExactStreamingPlan,
+    execution_plan: ExecutionPlan,
     availability: AvailableMemory,
     runtime_headroom_bytes: u64,
     decode_buffer_bytes: u64,
@@ -308,12 +487,18 @@ fn print_preflight(
     cpu_scratch_bytes: u64,
     checkpoint_bytes: u64,
     requested_cache: CacheConfig,
-    authorized_cache: CacheConfig,
 ) {
     println!("{model_path}");
     println!("  preflight device: cpu");
     println!("  storage:         {storage}");
     println!("  fit policy:      {policy}");
+    println!(
+        "  weight mode:     {}",
+        match execution_plan {
+            ExecutionPlan::Streaming { .. } => WeightMode::Streaming,
+            ExecutionPlan::Resident(_) => WeightMode::Resident,
+        }
+    );
     println!(
         "  host available:  {} bytes",
         availability.host_available_bytes()
@@ -327,21 +512,36 @@ fn print_preflight(
     );
     println!("  checkpoint:      {checkpoint_bytes} encoded bytes");
     println!("  runtime reserve: {runtime_headroom_bytes} headroom + {decode_buffer_bytes} decode buffers");
-    println!(
-        "  max weight live: {streaming_weight_bytes} encoded bytes + {cpu_scratch_bytes} CPU scratch bytes"
-    );
-    println!(
-        "  fit decision:    exact streaming at {} / {} forecast bytes",
-        streaming_plan.forecast_bytes(),
-        streaming_plan.budget_bytes()
-    );
-    println!(
-        "  cache plan:      {} requested, {} authorized ({} pinned, {} demand)",
-        requested_cache.total_bytes(),
-        authorized_cache.total_bytes(),
-        authorized_cache.pinned_bytes(),
-        authorized_cache.demand_bytes()
-    );
+    match execution_plan {
+        ExecutionPlan::Streaming { plan, cache } => {
+            println!(
+                "  max weight live: {streaming_weight_bytes} encoded bytes + {cpu_scratch_bytes} CPU scratch bytes"
+            );
+            println!(
+                "  fit decision:    exact streaming at {} / {} forecast bytes",
+                plan.forecast_bytes(),
+                plan.budget_bytes()
+            );
+            println!(
+                "  cache plan:      {} requested, {} authorized ({} pinned, {} demand)",
+                requested_cache.total_bytes(),
+                cache.total_bytes(),
+                cache.pinned_bytes(),
+                cache.demand_bytes()
+            );
+        }
+        ExecutionPlan::Resident(plan) => {
+            println!(
+                "  max weight live: {checkpoint_bytes} encoded bytes + {cpu_scratch_bytes} CPU scratch bytes"
+            );
+            println!(
+                "  fit decision:    fully resident at {} / {} forecast bytes",
+                plan.forecast_bytes(),
+                plan.budget_bytes()
+            );
+            println!("  cache plan:      not applicable to resident weights");
+        }
+    }
 }
 
 fn refuse_existing_output(path: &Path) -> Result<()> {
@@ -660,6 +860,94 @@ mod tests {
         invalid.generated[0] = 0;
         invalid.tokens[2] = 0;
         assert!(validate_decode_output(&invalid).is_err());
+    }
+
+    #[test]
+    fn weight_modes_are_strict_and_default_to_streaming() {
+        assert_eq!(WeightMode::default(), WeightMode::Streaming);
+        for (mode, spelling) in [
+            (WeightMode::Streaming, "streaming"),
+            (WeightMode::Resident, "resident"),
+        ] {
+            assert_eq!(mode.to_string(), spelling);
+            assert_eq!(spelling.parse::<WeightMode>().unwrap(), mode);
+        }
+        assert_eq!(
+            "direct".parse::<WeightMode>().unwrap_err().to_string(),
+            "unknown weight mode \"direct\"; expected streaming or resident"
+        );
+        assert!("Resident".parse::<WeightMode>().is_err());
+    }
+
+    #[test]
+    fn execution_plans_match_the_selected_weight_executor() {
+        let estimate = FitEstimate::new(100, 50).unwrap();
+        let cache = CacheConfig::new(20, 20).unwrap();
+
+        match plan_execution(
+            WeightMode::Streaming,
+            estimate,
+            FitPolicy::Exact,
+            200,
+            cache,
+        )
+        .unwrap()
+        {
+            ExecutionPlan::Streaming { plan, cache } => {
+                assert_eq!(plan.forecast_bytes(), 90);
+                assert_eq!(cache, CacheConfig::new(20, 20).unwrap());
+            }
+            ExecutionPlan::Resident(_) => panic!("streaming mode selected resident execution"),
+        }
+
+        match plan_execution(
+            WeightMode::Resident,
+            estimate,
+            FitPolicy::Refuse,
+            100,
+            CacheConfig::default(),
+        )
+        .unwrap()
+        {
+            ExecutionPlan::Resident(plan) => assert_eq!(plan.forecast_bytes(), 100),
+            ExecutionPlan::Streaming { .. } => {
+                panic!("resident mode selected streaming execution")
+            }
+        }
+
+        let error = plan_execution(
+            WeightMode::Resident,
+            estimate,
+            FitPolicy::Exact,
+            80,
+            CacheConfig::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("requires the full 100-byte forecast"));
+        assert!(error.contains("only authorizes exact streaming at 50 bytes"));
+
+        let error = plan_execution(
+            WeightMode::Resident,
+            estimate,
+            FitPolicy::Exact,
+            200,
+            CacheConfig::new(1, 0).unwrap(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("resident weight mode does not use streaming caches"));
+
+        let error = plan_execution(
+            WeightMode::Streaming,
+            estimate,
+            FitPolicy::Refuse,
+            100,
+            CacheConfig::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("--weight-mode streaming cannot satisfy that policy"));
     }
 
     #[test]

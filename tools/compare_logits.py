@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate and compare two Gate M1.3 logit-capture files.
+"""Validate and byte-compare two exact logit-capture files.
 
 usage: compare_logits.py <reference.bin> <candidate.bin>
 """
@@ -309,7 +309,7 @@ def main(argv=None):
     print(f"  prompt IDs: {list(reference.prompt_ids)}")
     print(f"  generated IDs: {list(reference.generated_ids)}")
     print(f"  SHA-256: {reference.sha256}")
-    print("  Gate M1.3: PASS")
+    print("  Exact logit comparison: PASS")
 
 
 if __name__ == "__main__":

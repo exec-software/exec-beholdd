@@ -1217,7 +1217,7 @@ mod tests {
 
     use beholdd_backend::cpu::Cpu;
     use beholdd_format::{CheckpointId, Gguf, GgufTensor};
-    use beholdd_memory::{CacheConfig, ResidentSource, StreamingSource};
+    use beholdd_memory::{CacheConfig, FullyResidentSource, ResidentSource, StreamingSource};
 
     use super::*;
 
@@ -1595,18 +1595,18 @@ mod tests {
     }
 
     #[test]
-    fn streamed_decode_is_bit_identical_and_respects_both_cache_limits() {
+    fn streamed_decode_is_bit_identical_to_resident_and_respects_cache_limits() {
         let dir = tempdir("streamed-decode");
         let path = dir.join("tiny-qwen3moe.gguf");
         write_tiny_checkpoint_layers(&path, true, 2);
         let checkpoint = Gguf::open(&path).unwrap();
         let model = Qwen3Moe::load(&checkpoint).unwrap();
-        let direct = ResidentSource::new(&checkpoint);
+        let resident = FullyResidentSource::load(&checkpoint).unwrap();
         let config = CacheConfig::new(128, 128).unwrap();
         let streamed = StreamingSource::new(&checkpoint, config);
         let device = Cpu::new();
 
-        let expected = model.greedy_decode(&device, &direct, &[0, 1], 3).unwrap();
+        let expected = model.greedy_decode(&device, &resident, &[0, 1], 3).unwrap();
         let actual = model.greedy_decode(&device, &streamed, &[0, 1], 3).unwrap();
 
         assert_eq!(actual, expected);
