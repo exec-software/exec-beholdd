@@ -45,6 +45,7 @@ class DecodeRun:
     fit_policy: str
     weight_mode: str
     checkpoint_bytes: int
+    checkpoint_sha256: str | None
     prompt_ids: tuple
     generated_ids: tuple
     device: str
@@ -136,6 +137,15 @@ def parse_decode_log(path):
             r"checkpoint:\s+(\d+) encoded bytes",
             path,
         )[0]
+    )
+    checkpoint_sha256_raw = _match(
+        _one_segment(text, "  checkpoint sha256:", path),
+        "checkpoint sha256",
+        r"checkpoint sha256:\s+(not supplied|[0-9a-f]{64})",
+        path,
+    )[0]
+    checkpoint_sha256 = (
+        None if checkpoint_sha256_raw == "not supplied" else checkpoint_sha256_raw
     )
     prompt_ids = _ids(
         _match(
@@ -375,6 +385,7 @@ def parse_decode_log(path):
         fit_policy=fit_policy,
         weight_mode=weight_mode,
         checkpoint_bytes=checkpoint_bytes,
+        checkpoint_sha256=checkpoint_sha256,
         prompt_ids=prompt_ids,
         generated_ids=generated_ids,
         device=device,
@@ -392,6 +403,25 @@ def _require_equal(runs, label, getter):
                 f"{run.path} has {value!r}"
             )
     return first
+
+
+def _require_checksum(runs):
+    """Refuse to treat runs as paired unless every one carries an equal checkpoint sha256.
+
+    Encoded byte count alone (`checkpoint_bytes`, checked separately via `_require_equal`)
+    does not prove two runs read the same checkpoint content; a missing or mismatched
+    checksum must fail loudly rather than be silently trusted.
+    """
+
+    missing = [run.path for run in runs if not run.checkpoint_sha256]
+    if missing:
+        raise BenchmarkError(
+            "checkpoint sha256 is required for a paired benchmark but missing from: "
+            + ", ".join(missing)
+            + " (pass --checkpoint-sha256 to `decode`, computed once outside the timed "
+            "path with e.g. `sha256sum <checkpoint>`)"
+        )
+    return _require_equal(runs, "checkpoint sha256", lambda run: run.checkpoint_sha256)
 
 
 def _validate_common_run(run):
@@ -628,6 +658,7 @@ def analyze(
         "checkpoint_bytes": _require_equal(
             all_runs, "checkpoint encoded bytes", lambda run: run.checkpoint_bytes
         ),
+        "checkpoint_sha256": _require_checksum(all_runs),
         "cgroup_limit_bytes": cgroup_limit_bytes,
         "device": _require_equal(all_runs, "device", lambda run: run.device),
         "fit_policy": _require_equal(

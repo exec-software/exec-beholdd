@@ -25,6 +25,7 @@ def decode_log(
     reserved_limit=None,
     drain_seconds=None,
     cgroup_line=None,
+    checkpoint_sha256="a" * 64,
 ):
     generated = list(generated)
     total_seconds = seconds_per_token * len(generated)
@@ -47,6 +48,11 @@ def decode_log(
         drain_seconds = 0.2 if on else 0.0
     if cgroup_line is None:
         cgroup_line = "  cgroup:     300 bytes at execution end, 250 bytes after finalization, 500 bytes cgroup lifetime peak at final sample"
+    checkpoint_sha256_line = (
+        "  checkpoint sha256: not supplied"
+        if checkpoint_sha256 is None
+        else f"  checkpoint sha256: {checkpoint_sha256}"
+    )
 
     return "\n".join(
         [
@@ -56,6 +62,7 @@ def decode_log(
             "  fit policy:      exact",
             "  weight mode:     streaming",
             "  checkpoint:      123456 encoded bytes",
+            checkpoint_sha256_line,
             "  prompt:    [64]",
             f"  generated: {json.dumps(generated)}",
             "  device:     cpu",
@@ -148,6 +155,30 @@ class AnalyzeStreamingBenchmarkTests(unittest.TestCase):
 
             report = analyzer.analyze(off, on, cgroup_limit_bytes=500)
             self.assertEqual(report["shared"]["cgroup_limit_bytes"], 500)
+
+    def test_checkpoint_sha256_must_be_present_and_equal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            off, on = self.write_runs(directory, [2.0] * 3, [1.0] * 3)
+
+            Path(off[0]).write_text(
+                decode_log(2.0, on=False, checkpoint_sha256=None), encoding="utf-8"
+            )
+            with self.assertRaisesRegex(
+                analyzer.BenchmarkError, "checkpoint sha256 is required"
+            ):
+                analyzer.analyze(off, on)
+
+            Path(off[0]).write_text(
+                decode_log(2.0, on=False, checkpoint_sha256="b" * 64), encoding="utf-8"
+            )
+            with self.assertRaisesRegex(
+                analyzer.BenchmarkError, "checkpoint sha256 differs"
+            ):
+                analyzer.analyze(off, on)
+
+            Path(off[0]).write_text(decode_log(2.0, on=False), encoding="utf-8")
+            report = analyzer.analyze(off, on)
+            self.assertEqual(report["shared"]["checkpoint_sha256"], "a" * 64)
 
     def test_requires_three_equal_sized_groups(self):
         with self.assertRaisesRegex(analyzer.BenchmarkError, "at least 3"):
