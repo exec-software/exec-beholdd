@@ -113,7 +113,7 @@ second streaming engine. `beholdd-format` may name GGUF and Safetensors, and
 `beholdd-model` may name architecture concepts; `beholdd-memory` must receive only checked
 locators, byte ranges and reuse information.
 
-**Gate M2.1** — a model several times larger than RAM generates coherent text.
+**Gate M2.1 — PASSED.** A model several times larger than RAM generates coherent text.
 
 **Gate M2.2 — PASSED.** Streamed output is **byte-identical** to resident output on a
 model that fits both ways. `Exact` means exact; if it is not identical it is `Degrade`
@@ -139,7 +139,7 @@ semantics. Adjacent ranges can be combined only through a checked, checkpoint- a
 shard-bound physical span; coalescing never accepts an unchecked offset tuple or crosses
 a shard boundary.
 
-**Gate M2.6 — PENDING.** On a fixed, SHA-256-recorded Qwen 400B-class checkpoint, at
+**Gate M2.6 — PASSED.** On a fixed, SHA-256-recorded Qwen 400B-class checkpoint, at
 least three paired prefetch-off/prefetch-on runs use the same prompt, token count, device,
 storage-cache state and hard memory limit. Tokens and complete logits are byte-identical;
 prefetch-on has lower median decode time per token and stays within its declared cache and
@@ -163,6 +163,51 @@ prefetch useful/late/wasted counts, achieved GB/s and peak process/cgroup reside
 > supplied path is refused before GGUF parsing unless the caller passes the explicit
 > unsafe-storage override; every shard discovered afterward is rechecked before tensor
 > payload reads, including mixed-storage layouts.
+>
+> **Gate M2.6: PASSED; M2.1: PASSED** on `aa1a84b` (2026-08-18). Three alternating
+> prefetch-off/prefetch-on pairs ran the real Qwen3-Coder-480B-A35B-Instruct UD-Q4_K_XL
+> checkpoint (six GGUF shards, 275,547,594,752 encoded bytes; first shard SHA-256
+> `ae0d41c4baa6871a3702e389be00dac564fd28ad407504ec8e2f46b7c4ee0a47`), staged on local
+> ext4/NVMe. That is 2.73 times Linux's reported 101,002,686,464-byte `MemTotal`, closing
+> M2.1's literal several-times-larger-than-physical-RAM wording left open since the M2.1/M2.3
+> record below. `tools/analyze_streaming_benchmark.py` now requires decode's
+> `--checkpoint-sha256` line to agree across every paired log before it will compare them.
+>
+> Each run used the fixed prompt `"The capital of France is"` (`[785, 6722, 315, 9625,
+> 374]`) for 8 greedy steps under `Exact`, a 4 GiB pinned / 8 GiB demand / 4 GiB prefetch
+> (4 queue depth) weight-cache trunk when prefetch was enabled, a 25,769,803,776-byte
+> (24 GiB) planner budget, and a page cache dropped and mincore-verified cold
+> (`tools/advise_cold_cache.py`) before every run. Execution was confined to 8 physical
+> cores (`AllowedCPUs=0-15` on this SMT2 chip) inside a `systemd-run --user --scope` cgroup
+> (`MemoryMax=32G`, `MemoryHigh=28G`, `MemorySwapMax=0`), CPU boost disabled and frequency
+> capped to 50% (1.5 GHz). An initial uncapped, full-boost attempt was aborted after the
+> die's `Tctl` sensor went from a ~68C idle baseline to 97.5C in about two seconds -- this
+> APU's NPU stays engaged on Linux regardless of workload and shares one thermal envelope
+> with the CPU and GPU, so an all-CPU decode alone can drive it near its 100C max. The new
+> `tools/thermal_guard.py` now supervises every run independently of any box-wide policy:
+> it polls `Tctl` only (the discrete GPU-edge sensor reads low and is misleading on this
+> die), hard-aborts the supervised process at 90C, and treats an unreadable sensor as a
+> critical breach rather than assuming a safe temperature. All six runs stayed well under
+> that line (49.6-73.4C peak).
+>
+> All six runs generated identical tokens `[12095, 13, 3555, 374, 279, 6722, 315, 9856]`
+> (`" Paris. What is the capital of Germany"`) and wrote byte-identical `[8, 151936]` `f32`
+> logit artifacts -- one shared SHA-256, `5c2949744c27f7e028393bfb64c51f20fe78215a1986ab561bbc6ada9cfe5693`,
+> independently checked by `tools/compare_logits.py`. Median decode time was 175.484
+> s/generated-token prefetch-off versus 160.393 s/generated-token prefetch-on, an 8.60%
+> reduction (15.091 s/token); byte-weighted cache hit rate rose from 23.94% to 30.33% and
+> request hit rate from 23.33% to 31.44%, driven by 2,090 useful prefetches (971 late, 0
+> wasted) hiding 9.545s behind compute against a 4,070,346,300-byte authorized prefetch
+> budget. Read amplification held at 0.761x via range coalescing on both sides. Peak cgroup
+> memory was ~30.07 GiB against the 32 GiB hard cap on every run, and
+> `tools/analyze_streaming_benchmark.py` independently validated shared checkpoint identity,
+> matching prompt and generated IDs, and cgroup-limit compliance before reporting the
+> medians above.
+>
+> The generic streaming substrate this measured is model-agnostic. Kimi K3 (2.8T
+> parameters, 1.56 TB official checkpoint) remains the adversarial portability target in
+> `docs/research/kimi-k3-streaming.md`, not a separate implementation -- and this 480B
+> result is the baseline that program now pushes from.
 >
 > **Gate M2.4: PASSED** on `5c9fc4e` (2026-08-14). `beholdd-format` now mints opaque,
 > checkpoint-bound `WeightLocator` and checked `WeightRange` values for both GGUF and

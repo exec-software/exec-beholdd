@@ -17,11 +17,14 @@ streaming now has bounded cyclic/demand caches, checked fit planning, cgroup-awa
 budgets, measured RSS/I/O reporting, and default refusal of unsafe checkpoint storage.
 GGUF and Safetensors now feed those memory modes through the same checked, format-neutral
 weight-range contract.
-A 166.8 GB Qwen3-235B checkpoint has decoded coherently under a hard 12 GiB no-swap
-cgroup, and streamed and resident execution are byte-identical on the 30B checkpoint.
-The literal several-times-larger-than-physical-RAM gate remains open. The next work is the
-[model-agnostic streaming program](docs/research/model-streaming.md), developed on
-Qwen3-MoE before Kimi K3 stresses the same path. Nothing here serves traffic yet; the
+A 257 GB Qwen3-Coder-480B checkpoint decodes coherently, and 8.60% faster per generated
+token with prefetch on than off across three paired, byte-identical trials, inside a hard
+32 GiB no-swap cgroup on a 94 GiB-RAM host -- 2.73x physical RAM, closing the literal
+several-times-larger-than-physical-RAM gate. Streamed and resident execution are also
+byte-identical on the 30B checkpoint. The
+[model-agnostic streaming program](docs/research/model-streaming.md) now has its Qwen
+baseline; Kimi K3 (2.8T parameters, a 1.56 TB checkpoint) is the next stress target for the
+same substrate, not a separate implementation. Nothing here serves traffic yet; the
 previous generation (`exec-bog`) continues to do that while this is built.
 
 ---
