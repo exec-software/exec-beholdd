@@ -153,7 +153,12 @@ fn cap_cache(requested: CacheConfig, authorized_bytes: u64) -> Result<CacheConfi
     } else {
         requested.prefetch_queue_depth()
     };
-    CacheConfig::new(pinned, demand)?.with_prefetch(prefetch, queue_depth)
+    let workers = if prefetch == 0 {
+        0
+    } else {
+        requested.prefetch_workers()
+    };
+    CacheConfig::new(pinned, demand)?.with_prefetch(prefetch, queue_depth, workers)
 }
 
 fn refuse_fit<T>(refusal: FitRefusal) -> Result<T> {
@@ -211,6 +216,13 @@ pub fn parse_queue_depth(value: &str) -> Result<usize> {
         format!(
             "--prefetch-queue-depth must be a non-negative integer request count, got {value:?}"
         )
+    })
+}
+
+/// Parse a non-negative prefetch worker-pool size from a CLI option value.
+pub fn parse_prefetch_workers(value: &str) -> Result<usize> {
+    value.parse().with_context(|| {
+        format!("--prefetch-workers must be a non-negative integer thread count, got {value:?}")
     })
 }
 
@@ -360,20 +372,25 @@ mod tests {
 
         let requested = CacheConfig::new(7, 11)
             .unwrap()
-            .with_prefetch(13, 5)
+            .with_prefetch(13, 5, 3)
             .unwrap();
         assert_eq!(cap_cache(requested, 100).unwrap(), requested);
         assert_eq!(
             cap_cache(requested, 24).unwrap(),
             CacheConfig::new(7, 11)
                 .unwrap()
-                .with_prefetch(6, 5)
+                .with_prefetch(6, 5, 3)
                 .unwrap()
         );
         assert_eq!(
             cap_cache(requested, 18).unwrap(),
             CacheConfig::new(7, 11).unwrap()
         );
+
+        assert_eq!(parse_prefetch_workers("0").unwrap(), 0);
+        assert_eq!(parse_prefetch_workers("8").unwrap(), 8);
+        assert!(parse_prefetch_workers("-1").is_err());
+        assert!(parse_prefetch_workers("many").is_err());
 
         let mut flag = false;
         set_flag_once(&mut flag, "--flag").unwrap();

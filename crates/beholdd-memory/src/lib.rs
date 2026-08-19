@@ -458,6 +458,7 @@ pub struct CacheConfig {
     demand_bytes: u64,
     prefetch_bytes: u64,
     prefetch_queue_depth: usize,
+    prefetch_workers: usize,
 }
 
 impl CacheConfig {
@@ -471,17 +472,33 @@ impl CacheConfig {
             demand_bytes,
             prefetch_bytes: 0,
             prefetch_queue_depth: 0,
+            prefetch_workers: 0,
         })
     }
 
-    /// Add bounded speculative-read storage and queue metadata to this configuration.
+    /// Add bounded speculative-read storage, queue metadata and worker concurrency to
+    /// this configuration.
     ///
-    /// Both limits must be zero (disabled) or nonzero (enabled); mismatched limits are
-    /// rejected so [`Self::total_bytes`] remains an exact actionable memory budget.
-    pub fn with_prefetch(mut self, prefetch_bytes: u64, queue_depth: usize) -> Result<Self> {
-        if (prefetch_bytes == 0) != (queue_depth == 0) {
+    /// All three limits must be zero (disabled) or all three nonzero (enabled); mismatched
+    /// limits are rejected so [`Self::total_bytes`] remains an exact actionable memory
+    /// budget. `queue_depth` and `workers` are deliberately separate dials: queue depth
+    /// bounds how many speculative requests may be outstanding (queued, reading or ready)
+    /// at once, while `workers` bounds how many of those are physically read from storage
+    /// at the same instant. A device that benefits from deep queuing (most NVMe: measure
+    /// with `tools/probe_read_concurrency.py`) wants `workers` set from that measurement,
+    /// not assumed -- this box's own NVMe delivered 2.2x the single-reader throughput at
+    /// 8 concurrent readers and gained nothing past that.
+    pub fn with_prefetch(
+        mut self,
+        prefetch_bytes: u64,
+        queue_depth: usize,
+        workers: usize,
+    ) -> Result<Self> {
+        let all_zero = prefetch_bytes == 0 && queue_depth == 0 && workers == 0;
+        let all_nonzero = prefetch_bytes != 0 && queue_depth != 0 && workers != 0;
+        if !all_zero && !all_nonzero {
             return Err(anyhow!(
-                "prefetch byte and queue-depth limits must both be zero or both be nonzero"
+                "prefetch byte, queue-depth and worker-count limits must all be zero or all be nonzero"
             ));
         }
         self.pinned_bytes
@@ -490,6 +507,7 @@ impl CacheConfig {
             .context("combined weight-cache and prefetch budget overflows u64")?;
         self.prefetch_bytes = prefetch_bytes;
         self.prefetch_queue_depth = queue_depth;
+        self.prefetch_workers = workers;
         Ok(self)
     }
 
@@ -513,9 +531,14 @@ impl CacheConfig {
         self.prefetch_queue_depth
     }
 
+    /// Number of background threads concurrently draining the prefetch queue.
+    pub fn prefetch_workers(self) -> usize {
+        self.prefetch_workers
+    }
+
     /// Whether a worker should be started for this configuration.
     pub fn prefetch_enabled(self) -> bool {
-        self.prefetch_bytes != 0 && self.prefetch_queue_depth != 0
+        self.prefetch_bytes != 0 && self.prefetch_queue_depth != 0 && self.prefetch_workers != 0
     }
 
     /// Combined maximum retained bytes.
@@ -1386,7 +1409,7 @@ pub struct StreamingSource {
     checkpoint: Arc<dyn RangeReader>,
     config: CacheConfig,
     shared: Arc<SharedState>,
-    worker: Option<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 impl fmt::Debug for StreamingSource {
@@ -1403,23 +1426,29 @@ impl StreamingSource {
     /// Create a streaming source with explicit pinned and demand-cache limits.
     pub fn new(checkpoint: Arc<dyn RangeReader>, config: CacheConfig) -> Result<Self> {
         let shared = Arc::new(SharedState::default());
-        let worker = if config.prefetch_enabled() {
-            let worker_checkpoint = checkpoint.clone();
-            let worker_shared = shared.clone();
-            Some(
-                thread::Builder::new()
-                    .name("beholdd-prefetch".to_owned())
-                    .spawn(move || prefetch_worker(worker_checkpoint, config, worker_shared))
-                    .context("spawning bounded checkpoint-prefetch worker")?,
-            )
-        } else {
-            None
-        };
+        let mut workers = Vec::new();
+        if config.prefetch_enabled() {
+            workers
+                .try_reserve_exact(config.prefetch_workers())
+                .map_err(|error| {
+                    anyhow!("cannot allocate prefetch worker handle table: {error}")
+                })?;
+            for index in 0..config.prefetch_workers() {
+                let worker_checkpoint = checkpoint.clone();
+                let worker_shared = shared.clone();
+                workers.push(
+                    thread::Builder::new()
+                        .name(format!("beholdd-prefetch-{index}"))
+                        .spawn(move || prefetch_worker(worker_checkpoint, config, worker_shared))
+                        .context("spawning bounded checkpoint-prefetch worker")?,
+                );
+            }
+        }
         Ok(Self {
             checkpoint,
             config,
             shared,
-            worker,
+            workers,
         })
     }
 
@@ -1450,7 +1479,7 @@ impl StreamingSource {
         let cancellation = self
             .cancel_prefetch()
             .context("cancelling speculative reads before final telemetry");
-        let shutdown = self.stop_worker();
+        let shutdown = self.stop_workers();
         cancellation?;
         shutdown?;
         let stats = self
@@ -1476,7 +1505,7 @@ impl StreamingSource {
         Ok(stats)
     }
 
-    fn stop_worker(&mut self) -> Result<()> {
+    fn stop_workers(&mut self) -> Result<()> {
         let (mut state, lock_poisoned) = match self.shared.cache.lock() {
             Ok(state) => (state, false),
             Err(poisoned) => (poisoned.into_inner(), true),
@@ -1485,16 +1514,18 @@ impl StreamingSource {
         self.shared.worker_wake.notify_all();
         drop(state);
 
-        let worker_panicked = self
-            .worker
-            .take()
-            .is_some_and(|worker| worker.join().is_err());
-        match (lock_poisoned, worker_panicked) {
-            (false, false) => Ok(()),
-            (true, false) => Err(anyhow!("streaming weight-cache lock is poisoned")),
-            (false, true) => Err(anyhow!("checkpoint-prefetch worker panicked")),
-            (true, true) => Err(anyhow!(
-                "streaming weight-cache lock is poisoned and the checkpoint-prefetch worker panicked"
+        let panicked = self
+            .workers
+            .drain(..)
+            .map(|worker| worker.join().is_err())
+            .filter(|&panicked| panicked)
+            .count();
+        match (lock_poisoned, panicked) {
+            (false, 0) => Ok(()),
+            (true, 0) => Err(anyhow!("streaming weight-cache lock is poisoned")),
+            (false, n) => Err(anyhow!("{n} checkpoint-prefetch worker(s) panicked")),
+            (true, n) => Err(anyhow!(
+                "streaming weight-cache lock is poisoned and {n} checkpoint-prefetch worker(s) panicked"
             )),
         }
     }
@@ -1971,7 +2002,7 @@ impl WeightSource for StreamingSource {
 impl Drop for StreamingSource {
     fn drop(&mut self) {
         let _ = self.cancel_prefetch();
-        let _ = self.stop_worker();
+        let _ = self.stop_workers();
     }
 }
 
@@ -2805,17 +2836,24 @@ mod tests {
         assert_eq!(CacheConfig::default().total_bytes(), 0);
         assert!(CacheConfig::new(u64::MAX, 1).is_err());
 
-        let prefetched = config.with_prefetch(13, 3).unwrap();
+        let prefetched = config.with_prefetch(13, 3, 5).unwrap();
         assert_eq!(prefetched.prefetch_bytes(), 13);
         assert_eq!(prefetched.prefetch_queue_depth(), 3);
+        assert_eq!(prefetched.prefetch_workers(), 5);
         assert!(prefetched.prefetch_enabled());
         assert_eq!(prefetched.total_bytes(), 31);
         assert!(!config.prefetch_enabled());
-        assert!(config.with_prefetch(1, 0).is_err());
-        assert!(config.with_prefetch(0, 1).is_err());
+        // Every pairwise and single-field mismatch among the three prefetch limits is
+        // rejected: only all-zero (disabled) or all-nonzero (enabled) is a valid state.
+        assert!(config.with_prefetch(1, 0, 0).is_err());
+        assert!(config.with_prefetch(0, 1, 0).is_err());
+        assert!(config.with_prefetch(0, 0, 1).is_err());
+        assert!(config.with_prefetch(1, 1, 0).is_err());
+        assert!(config.with_prefetch(1, 0, 1).is_err());
+        assert!(config.with_prefetch(0, 1, 1).is_err());
         assert!(CacheConfig::new(u64::MAX - 1, 1)
             .unwrap()
-            .with_prefetch(1, 1)
+            .with_prefetch(1, 1, 1)
             .is_err());
     }
 
@@ -2978,7 +3016,10 @@ mod tests {
     #[test]
     fn ready_prefetch_overlaps_prior_work_and_is_consumed_without_another_read() {
         let (dir, reader, locator) = delayed_fixture("prefetch-ready");
-        let config = CacheConfig::new(0, 8).unwrap().with_prefetch(4, 2).unwrap();
+        let config = CacheConfig::new(0, 8)
+            .unwrap()
+            .with_prefetch(4, 2, 1)
+            .unwrap();
         let source = Arc::new(StreamingSource::new(reader.clone(), config).unwrap());
         let _release = ReleaseReadsOnDrop(reader.clone());
         let range = locator.range(0..4).unwrap();
@@ -3020,7 +3061,10 @@ mod tests {
     #[test]
     fn late_prefetch_waits_for_one_physical_read_and_remains_cancellable_to_query() {
         let (dir, reader, locator) = delayed_fixture("prefetch-late");
-        let config = CacheConfig::new(0, 8).unwrap().with_prefetch(4, 1).unwrap();
+        let config = CacheConfig::new(0, 8)
+            .unwrap()
+            .with_prefetch(4, 1, 1)
+            .unwrap();
         let source = Arc::new(StreamingSource::new(reader.clone(), config).unwrap());
         let _release = ReleaseReadsOnDrop(reader.clone());
         let range = locator.range(0..4).unwrap();
@@ -3074,9 +3118,72 @@ mod tests {
     }
 
     #[test]
+    fn prefetch_pool_performs_concurrent_physical_reads_up_to_its_worker_count() {
+        let (dir, reader, locator) = delayed_fixture("prefetch-pool-concurrency");
+        let ranges = [
+            locator.range(0..2).unwrap(),
+            locator.range(2..4).unwrap(),
+            locator.range(4..6).unwrap(),
+            locator.range(6..8).unwrap(),
+        ];
+        let config = CacheConfig::new(0, 0)
+            .unwrap()
+            .with_prefetch(8, 4, 4)
+            .unwrap();
+        let source = StreamingSource::new(reader.clone(), config).unwrap();
+        let _release = ReleaseReadsOnDrop(reader.clone());
+
+        source
+            .prefetch_phase(&ranges.map(|range| WeightRequest::new(range, WeightAccess::Demand)))
+            .unwrap();
+
+        // A single worker could never register four calls before any of them is
+        // released: each blocks on a permit inside read_span_into, so one drainer can
+        // only ever have one call outstanding at a time. Four simultaneous calls within
+        // the timeout is only reachable with four workers each blocked in their own
+        // physical read at once -- this is the pool's concurrency, proven rather than
+        // timed.
+        reader.wait_for_calls(4);
+        let mut calls = reader.calls();
+        calls.sort_unstable();
+        let mut expected: Vec<(u64, u64)> = ranges.iter().map(|r| (r.start(), r.end())).collect();
+        expected.sort_unstable();
+        assert_eq!(
+            calls, expected,
+            "all four ranges must be concurrently in flight"
+        );
+
+        let mid = source.stats().unwrap();
+        assert_eq!(mid.prefetch_reading(), 4);
+        assert_eq!(mid.prefetch_reading_bytes(), 8);
+        assert!(mid.prefetch_reserved_bytes() <= config.prefetch_bytes());
+        assert!(mid.prefetch_outstanding() <= config.prefetch_queue_depth());
+
+        reader.release_everything();
+        for range in ranges {
+            let weight = source.load_range(&range, WeightAccess::Demand).unwrap();
+            assert_eq!(weight.bytes().len(), 2);
+        }
+        let stats = source.stats().unwrap();
+        assert_eq!(stats.prefetch_physical_reads(), 4);
+        assert_eq!(stats.prefetch_useful(), 4);
+        assert_eq!(stats.prefetch_outstanding(), 0);
+        assert_eq!(stats.prefetch_reserved_bytes(), 0);
+
+        // finish() joins every pool thread, not just one -- exercise that path directly
+        // rather than only through Drop.
+        let final_stats = source.finish().unwrap();
+        assert_eq!(final_stats.prefetch_physical_reads(), 4);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn prefetch_byte_and_metadata_limits_hold_while_ready_bytes_block_the_worker() {
         let (dir, reader, locator) = delayed_fixture("prefetch-bounds");
-        let config = CacheConfig::new(0, 0).unwrap().with_prefetch(2, 2).unwrap();
+        let config = CacheConfig::new(0, 0)
+            .unwrap()
+            .with_prefetch(2, 2, 1)
+            .unwrap();
         let source = StreamingSource::new(reader.clone(), config).unwrap();
         let _release = ReleaseReadsOnDrop(reader.clone());
         let ranges = [
@@ -3137,7 +3244,10 @@ mod tests {
     #[test]
     fn cancellation_detaches_a_blocked_generation_and_discards_its_result() {
         let (dir, reader, locator) = delayed_fixture("prefetch-cancel");
-        let config = CacheConfig::new(0, 0).unwrap().with_prefetch(4, 1).unwrap();
+        let config = CacheConfig::new(0, 0)
+            .unwrap()
+            .with_prefetch(4, 1, 1)
+            .unwrap();
         let source = StreamingSource::new(reader.clone(), config).unwrap();
         let _release = ReleaseReadsOnDrop(reader.clone());
         let first = locator.range(0..4).unwrap();
@@ -3190,7 +3300,10 @@ mod tests {
     #[test]
     fn finish_waits_for_an_active_prefetch_and_returns_settled_counters() {
         let (dir, reader, locator) = delayed_fixture("prefetch-finish");
-        let config = CacheConfig::new(0, 0).unwrap().with_prefetch(4, 1).unwrap();
+        let config = CacheConfig::new(0, 0)
+            .unwrap()
+            .with_prefetch(4, 1, 1)
+            .unwrap();
         let source = StreamingSource::new(reader.clone(), config).unwrap();
         let _release = ReleaseReadsOnDrop(reader.clone());
         let range = locator.range(0..4).unwrap();
@@ -3230,7 +3343,10 @@ mod tests {
     #[test]
     fn prefetched_failure_is_propagated_without_a_duplicate_foreground_read() {
         let (dir, reader, locator) = delayed_fixture("prefetch-failure");
-        let config = CacheConfig::new(0, 0).unwrap().with_prefetch(4, 1).unwrap();
+        let config = CacheConfig::new(0, 0)
+            .unwrap()
+            .with_prefetch(4, 1, 1)
+            .unwrap();
         let source = StreamingSource::new(reader.clone(), config).unwrap();
         let _release = ReleaseReadsOnDrop(reader.clone());
         let range = locator.range(0..4).unwrap();
@@ -3299,7 +3415,10 @@ mod tests {
     #[test]
     fn oversized_empty_duplicate_and_unsubmitted_ranges_have_exact_io_accounting() {
         let (dir, reader, locator) = delayed_fixture("prefetch-accounting");
-        let config = CacheConfig::new(0, 0).unwrap().with_prefetch(2, 2).unwrap();
+        let config = CacheConfig::new(0, 0)
+            .unwrap()
+            .with_prefetch(2, 2, 1)
+            .unwrap();
         let source = Arc::new(StreamingSource::new(reader.clone(), config).unwrap());
         let _release = ReleaseReadsOnDrop(reader.clone());
         let admitted = locator.range(0..2).unwrap();
@@ -3356,7 +3475,10 @@ mod tests {
             .unwrap();
         let source = StreamingSource::new(
             reader.clone(),
-            CacheConfig::new(0, 0).unwrap().with_prefetch(4, 2).unwrap(),
+            CacheConfig::new(0, 0)
+                .unwrap()
+                .with_prefetch(4, 2, 1)
+                .unwrap(),
         )
         .unwrap();
         let _release = ReleaseReadsOnDrop(reader.clone());

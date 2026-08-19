@@ -36,7 +36,7 @@ use beholdd_format::{CheckpointId, Gguf, GgufTensor};
 
 mod forward;
 
-pub use forward::{BlockOutput, DecodeOutput, ForwardOutput};
+pub use forward::{BlockOutput, DecodeOutput, ForwardOutput, StepRoute};
 
 /// Weight-memory facts needed to plan exact streaming without loading tensor payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

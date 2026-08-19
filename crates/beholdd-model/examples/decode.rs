@@ -3,7 +3,7 @@
 //! The Qwen2 tokenizer is loaded from the same GGUF as the model. This example accepts a
 //! plain completion prompt; it does not interpret the checkpoint's Jinja chat template.
 //!
-//! usage: cargo run -p beholdd-model --release --example decode -- <model.gguf> <new_tokens> <prompt text> [--weight-mode <streaming|resident>] [--logits-out <path>] [--fit-policy <exact|degrade|refuse>] [--memory-budget-bytes <bytes>] [--runtime-headroom-bytes <bytes>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>] [--prefetch-bytes <bytes>] [--prefetch-queue-depth <requests>] [--checkpoint-sha256 <hex>] [--allow-unsafe-storage] [--plan-only]
+//! usage: cargo run -p beholdd-model --release --example decode -- <model.gguf> <new_tokens> <prompt text> [--weight-mode <streaming|resident>] [--logits-out <path>] [--fit-policy <exact|degrade|refuse>] [--memory-budget-bytes <bytes>] [--runtime-headroom-bytes <bytes>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>] [--prefetch-bytes <bytes>] [--prefetch-queue-depth <requests>] [--prefetch-workers <count>] [--step-timing-out <path>] [--checkpoint-sha256 <hex>] [--allow-unsafe-storage] [--plan-only]
 
 use std::io::Write;
 use std::path::Path;
@@ -20,13 +20,13 @@ use beholdd_memory::{
 };
 use beholdd_model::artifact::{refuse_existing_output, write_logits_artifact};
 use beholdd_model::execution::{
-    parse_byte_count, parse_checkpoint_sha256, parse_queue_depth, plan_execution, set_flag_once,
-    set_once, ExecutionPlan, WeightMode,
+    parse_byte_count, parse_checkpoint_sha256, parse_prefetch_workers, parse_queue_depth,
+    plan_execution, set_flag_once, set_once, ExecutionPlan, WeightMode,
 };
 use beholdd_model::{Qwen2Tokenizer, Qwen3Moe};
 
 const DEFAULT_RUNTIME_HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-const USAGE: &str = "usage: decode <model.gguf> <new_tokens> <prompt text> [--weight-mode <streaming|resident>] [--logits-out <path>] [--fit-policy <exact|degrade|refuse>] [--memory-budget-bytes <bytes>] [--runtime-headroom-bytes <bytes>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>] [--prefetch-bytes <bytes>] [--prefetch-queue-depth <requests>] [--checkpoint-sha256 <hex>] [--allow-unsafe-storage] [--plan-only]";
+const USAGE: &str = "usage: decode <model.gguf> <new_tokens> <prompt text> [--weight-mode <streaming|resident>] [--logits-out <path>] [--fit-policy <exact|degrade|refuse>] [--memory-budget-bytes <bytes>] [--runtime-headroom-bytes <bytes>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>] [--prefetch-bytes <bytes>] [--prefetch-queue-depth <requests>] [--prefetch-workers <count>] [--step-timing-out <path>] [--checkpoint-sha256 <hex>] [--allow-unsafe-storage] [--plan-only]";
 
 #[derive(Debug)]
 enum ExecutionReport {
@@ -52,11 +52,13 @@ fn main() -> Result<()> {
         .context("new_tokens must be a non-negative integer")?;
     let prompt_text = args.next().context(USAGE)?;
     let mut logits_path = None;
+    let mut step_timing_path = None;
     let mut weight_mode = None;
     let mut pinned_cache_bytes = None;
     let mut demand_cache_bytes = None;
     let mut prefetch_bytes = None;
     let mut prefetch_queue_depth = None;
+    let mut prefetch_workers = None;
     let mut fit_policy = None;
     let mut memory_budget_bytes = None;
     let mut runtime_headroom_bytes = None;
@@ -76,6 +78,11 @@ fn main() -> Result<()> {
                 &mut logits_path,
                 option_value(&mut args, "--logits-out")?,
                 "--logits-out",
+            )?,
+            "--step-timing-out" => set_once(
+                &mut step_timing_path,
+                option_value(&mut args, "--step-timing-out")?,
+                "--step-timing-out",
             )?,
             "--pinned-cache-bytes" => set_once(
                 &mut pinned_cache_bytes,
@@ -105,6 +112,11 @@ fn main() -> Result<()> {
                 &mut prefetch_queue_depth,
                 parse_queue_depth(&option_value(&mut args, "--prefetch-queue-depth")?)?,
                 "--prefetch-queue-depth",
+            )?,
+            "--prefetch-workers" => set_once(
+                &mut prefetch_workers,
+                parse_prefetch_workers(&option_value(&mut args, "--prefetch-workers")?)?,
+                "--prefetch-workers",
             )?,
             "--fit-policy" => set_once(
                 &mut fit_policy,
@@ -146,6 +158,9 @@ fn main() -> Result<()> {
     if let Some(path) = &logits_path {
         refuse_existing_output(Path::new(path))?;
     }
+    if let Some(path) = &step_timing_path {
+        refuse_existing_output(Path::new(path))?;
+    }
     let requested_cache = CacheConfig::new(
         pinned_cache_bytes.unwrap_or(0),
         demand_cache_bytes.unwrap_or(0),
@@ -153,6 +168,7 @@ fn main() -> Result<()> {
     .with_prefetch(
         prefetch_bytes.unwrap_or(0),
         prefetch_queue_depth.unwrap_or(0),
+        prefetch_workers.unwrap_or(0),
     )?;
     let weight_mode = weight_mode.unwrap_or_default();
 
@@ -229,12 +245,24 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let mut step_durations: Option<Vec<Duration>> = None;
     let (output, elapsed, report, execution_process_memory, execution_cgroup_memory) =
         match execution_plan {
             ExecutionPlan::Streaming { cache, .. } => {
                 let weights = StreamingSource::new(checkpoint.clone(), cache)?;
                 let started = Instant::now();
-                let output = model.greedy_decode(&device, &weights, &prompt, max_new_tokens)?;
+                let output = if step_timing_path.is_some() {
+                    let (output, durations) = model.greedy_decode_with_step_timings(
+                        &device,
+                        &weights,
+                        &prompt,
+                        max_new_tokens,
+                    )?;
+                    step_durations = Some(durations);
+                    output
+                } else {
+                    model.greedy_decode(&device, &weights, &prompt, max_new_tokens)?
+                };
                 let elapsed = started.elapsed();
                 let execution_process_memory = process_memory()?;
                 let execution_cgroup_memory = cgroup_memory()?;
@@ -267,7 +295,18 @@ fn main() -> Result<()> {
                 );
                 }
                 let started = Instant::now();
-                let output = model.greedy_decode(&device, &weights, &prompt, max_new_tokens)?;
+                let output = if step_timing_path.is_some() {
+                    let (output, durations) = model.greedy_decode_with_step_timings(
+                        &device,
+                        &weights,
+                        &prompt,
+                        max_new_tokens,
+                    )?;
+                    step_durations = Some(durations);
+                    output
+                } else {
+                    model.greedy_decode(&device, &weights, &prompt, max_new_tokens)?
+                };
                 let elapsed = started.elapsed();
                 let execution_process_memory = process_memory()?;
                 let execution_cgroup_memory = cgroup_memory()?;
@@ -285,6 +324,16 @@ fn main() -> Result<()> {
         };
     if let Some(path) = &logits_path {
         write_logits_artifact(Path::new(path), &output)?;
+    }
+    if let Some(path) = &step_timing_path {
+        let durations = step_durations
+            .as_ref()
+            .context("step timing was requested but no timed decode call ran")?;
+        let mut out = String::from("step\tduration_ms\n");
+        for (step, duration) in durations.iter().enumerate() {
+            out.push_str(&format!("{step}\t{:.3}\n", duration.as_secs_f64() * 1e3));
+        }
+        std::fs::write(path, out).with_context(|| format!("writing step timings to {path}"))?;
     }
     let final_process_memory = process_memory()?;
     let final_cgroup_memory = cgroup_memory()?;
@@ -406,7 +455,7 @@ fn main() -> Result<()> {
                 drain.as_secs_f64()
             );
             println!(
-                "  cache:      {} / {} retained bytes ({} pinned, {} demand, {} evictions); prefetch budget {} bytes / {} attached requests",
+                "  cache:      {} / {} retained bytes ({} pinned, {} demand, {} evictions); prefetch budget {} bytes / {} attached requests / {} workers",
                 stats.cached_bytes(),
                 cache.pinned_bytes() + cache.demand_bytes(),
                 stats.pinned_bytes(),
@@ -414,6 +463,7 @@ fn main() -> Result<()> {
                 stats.evictions(),
                 cache.prefetch_bytes(),
                 cache.prefetch_queue_depth(),
+                cache.prefetch_workers(),
             );
         }
         ExecutionReport::Resident {
@@ -450,6 +500,9 @@ fn main() -> Result<()> {
     }
     if let Some(path) = logits_path {
         println!("  wrote exact logits: {path}");
+    }
+    if let Some(path) = step_timing_path {
+        println!("  wrote step timings: {path}");
     }
     Ok(())
 }
@@ -521,13 +574,14 @@ fn print_preflight(
                 plan.budget_bytes()
             );
             println!(
-                "  cache plan:      {} requested, {} authorized ({} pinned, {} demand, {} prefetch / {} queued)",
+                "  cache plan:      {} requested, {} authorized ({} pinned, {} demand, {} prefetch / {} queued / {} workers)",
                 requested_cache.total_bytes(),
                 cache.total_bytes(),
                 cache.pinned_bytes(),
                 cache.demand_bytes(),
                 cache.prefetch_bytes(),
-                cache.prefetch_queue_depth()
+                cache.prefetch_queue_depth(),
+                cache.prefetch_workers()
             );
         }
         ExecutionPlan::Resident(plan) => {

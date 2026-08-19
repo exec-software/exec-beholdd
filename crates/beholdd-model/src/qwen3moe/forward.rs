@@ -5,6 +5,8 @@
 //! reference; greedy decoding retains post-RoPE keys and values in explicit per-layer
 //! caches while leaving weight residency and scheduling behind the source seam.
 
+use std::time::{Duration, Instant};
+
 use anyhow::{anyhow, bail, Context, Result};
 use beholdd_backend::{AttentionConfig, Device, IncrementalAttentionConfig, RopeLayout, Weight};
 use beholdd_core::ggml_block_geometry;
@@ -110,6 +112,20 @@ impl DecodeOutput {
         let end = start.checked_add(self.vocab)?;
         self.step_logits.get(start..end)
     }
+}
+
+/// One layer's selected experts at the position that produced one decode step.
+///
+/// Diagnostic only, from [`Qwen3Moe::greedy_decode_with_trace`] -- a byproduct of the same
+/// routing computation `greedy_decode` already performs and discards, not a second
+/// execution path. It carries none of the reproducibility weight `DecodeOutput` alone
+/// holds for Gate M1.3.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepRoute {
+    /// Transformer layer index.
+    pub layer: usize,
+    /// Selected expert indices at this layer, in router order (highest probability first).
+    pub experts: Vec<usize>,
 }
 
 struct LayerOutput {
@@ -388,7 +404,62 @@ impl Qwen3Moe {
         max_new_tokens: usize,
     ) -> Result<DecodeOutput> {
         Self::with_prefetch_cleanup(weights, || {
-            self.greedy_decode_inner(device, weights, prompt, max_new_tokens)
+            self.greedy_decode_inner(device, weights, prompt, max_new_tokens, None, None)
+        })
+    }
+
+    /// As [`Qwen3Moe::greedy_decode`], but also returns every step's per-layer selected
+    /// experts at the position that produced it: `route_trace[0]` is the last prompt
+    /// position, and `route_trace[i]` for `i > 0` is the position of `generated[i - 1]`.
+    pub fn greedy_decode_with_trace(
+        &self,
+        device: &dyn Device,
+        weights: &dyn WeightSource,
+        prompt: &[u32],
+        max_new_tokens: usize,
+    ) -> Result<(DecodeOutput, Vec<Vec<StepRoute>>)> {
+        Self::with_prefetch_cleanup(weights, || {
+            let mut route_trace = Vec::new();
+            let output = self.greedy_decode_inner(
+                device,
+                weights,
+                prompt,
+                max_new_tokens,
+                Some(&mut route_trace),
+                None,
+            )?;
+            Ok((output, route_trace))
+        })
+    }
+
+    /// As [`Qwen3Moe::greedy_decode`], but also returns each step's wall-clock duration:
+    /// `step_durations[0]` covers the prompt prefill (which produces `generated[0]`), and
+    /// `step_durations[i]` for `i > 0` covers the cached forward at the position of
+    /// `generated[i - 1]` (which produces `generated[i]`) -- the same indexing convention
+    /// [`Qwen3Moe::greedy_decode_with_trace`] uses for `route_trace`.
+    ///
+    /// Diagnostic only: exists to see whether a streaming cache's per-step cost trends
+    /// down over a session as it warms, which shapes whether a deliberate cache
+    /// pre-warming phase is worth building versus relying on organic per-token fill. See
+    /// `docs/research/model-streaming.md`.
+    pub fn greedy_decode_with_step_timings(
+        &self,
+        device: &dyn Device,
+        weights: &dyn WeightSource,
+        prompt: &[u32],
+        max_new_tokens: usize,
+    ) -> Result<(DecodeOutput, Vec<Duration>)> {
+        Self::with_prefetch_cleanup(weights, || {
+            let mut step_durations = Vec::new();
+            let output = self.greedy_decode_inner(
+                device,
+                weights,
+                prompt,
+                max_new_tokens,
+                None,
+                Some(&mut step_durations),
+            )?;
+            Ok((output, step_durations))
         })
     }
 
@@ -398,6 +469,8 @@ impl Qwen3Moe {
         weights: &dyn WeightSource,
         prompt: &[u32],
         max_new_tokens: usize,
+        mut route_trace: Option<&mut Vec<Vec<StepRoute>>>,
+        mut step_durations: Option<&mut Vec<Duration>>,
     ) -> Result<DecodeOutput> {
         if prompt.is_empty() {
             bail!("greedy decode requires at least one prompt token");
@@ -435,9 +508,14 @@ impl Qwen3Moe {
         }
 
         let mut cache = DecodeCache::new(self.layers.len())?;
+        let mut pending_trace = route_trace.is_some().then(Vec::new);
+        let prefill_started = Instant::now();
         let mut output = self
-            .forward_cached_chunk(device, weights, prompt, &mut cache)
+            .forward_cached_chunk(device, weights, prompt, &mut cache, pending_trace.as_mut())
             .context("prefilling greedy-decode KV cache")?;
+        if let Some(durations) = step_durations.as_mut() {
+            durations.push(prefill_started.elapsed());
+        }
         for step in 0..max_new_tokens {
             let logits = output
                 .last_logits()
@@ -447,10 +525,24 @@ impl Qwen3Moe {
             step_logits.extend_from_slice(logits);
             generated.push(token);
             tokens.push(token);
+            if let (Some(sink), Some(routes)) = (route_trace.as_mut(), pending_trace.take()) {
+                sink.push(routes);
+            }
             if step + 1 < max_new_tokens {
+                pending_trace = route_trace.is_some().then(Vec::new);
+                let step_started = Instant::now();
                 output = self
-                    .forward_cached_chunk(device, weights, &[token], &mut cache)
+                    .forward_cached_chunk(
+                        device,
+                        weights,
+                        &[token],
+                        &mut cache,
+                        pending_trace.as_mut(),
+                    )
                     .with_context(|| format!("running cached greedy decode step {}", step + 1))?;
+                if let Some(durations) = step_durations.as_mut() {
+                    durations.push(step_started.elapsed());
+                }
             }
         }
 
@@ -487,6 +579,7 @@ impl Qwen3Moe {
         weights: &dyn WeightSource,
         tokens: &[u32],
         cache: &mut DecodeCache,
+        mut trace: Option<&mut Vec<StepRoute>>,
     ) -> Result<ForwardOutput> {
         self.validate_execution(device, weights, tokens, "a cached forward")?;
         if cache.layers.len() != self.layers.len() {
@@ -518,20 +611,29 @@ impl Qwen3Moe {
         }
 
         let checkpoint_len = checked_product(position_start, kv_width, "KV cache checkpoint")?;
+        let top_k = self.cfg.n_experts_used;
         let result = (|| {
             let n_positions = tokens.len();
             let mut hidden = self.embed_tokens(device, weights, tokens)?;
             for (layer_index, layer_cache) in cache.layers.iter_mut().enumerate() {
-                self.forward_layer_cached(
-                    device,
-                    weights,
-                    layer_index,
-                    n_positions,
-                    position_start,
-                    &mut hidden,
-                    layer_cache,
-                )
-                .with_context(|| format!("executing cached transformer layer {layer_index}"))?;
+                let routes = self
+                    .forward_layer_cached(
+                        device,
+                        weights,
+                        layer_index,
+                        n_positions,
+                        position_start,
+                        &mut hidden,
+                        layer_cache,
+                    )
+                    .with_context(|| format!("executing cached transformer layer {layer_index}"))?;
+                if let Some(trace) = trace.as_mut() {
+                    let last = (n_positions - 1) * top_k;
+                    trace.push(StepRoute {
+                        layer: layer_index,
+                        experts: routes.experts[last..last + top_k].to_vec(),
+                    });
+                }
             }
             let logits = self.project_logits(device, weights, n_positions, &hidden)?;
             Ok(ForwardOutput {
@@ -1822,7 +1924,7 @@ mod tests {
         });
         let config = CacheConfig::new(0, 0)
             .unwrap()
-            .with_prefetch(32, 2)
+            .with_prefetch(32, 2, 1)
             .unwrap();
         let source = Arc::new(StreamingSource::new(reader.clone(), config).unwrap());
         let device = BlockingCpu {
@@ -1968,7 +2070,7 @@ mod tests {
         let mut cache = DecodeCache::new(model.layers.len()).unwrap();
 
         let prefill = model
-            .forward_cached_chunk(&device, &source, &[0, 1], &mut cache)
+            .forward_cached_chunk(&device, &source, &[0, 1], &mut cache, None)
             .unwrap();
         let full_prefill = model.forward(&device, &source, &[0, 1]).unwrap();
         assert_eq!(
@@ -1999,7 +2101,7 @@ mod tests {
         let mut prefix = vec![0, 1];
         for &token in &[0, 1] {
             let cached = model
-                .forward_cached_chunk(&device, &source, &[token], &mut cache)
+                .forward_cached_chunk(&device, &source, &[token], &mut cache, None)
                 .unwrap();
             prefix.push(token);
             let recomputed = model.forward(&device, &source, &prefix).unwrap();
@@ -2059,7 +2161,7 @@ mod tests {
             };
             let mut cache = DecodeCache::new(model.layers.len()).unwrap();
             let error = model
-                .forward_cached_chunk(&device, &refusing_source, &[0, 1], &mut cache)
+                .forward_cached_chunk(&device, &refusing_source, &[0, 1], &mut cache, None)
                 .unwrap_err();
             assert!(format!("{error:#}").contains("injected tensor load failure"));
             assert_eq!(cache.n_positions, 0);
@@ -2068,7 +2170,7 @@ mod tests {
             }));
 
             let retried = model
-                .forward_cached_chunk(&device, &normal_source, &[0, 1], &mut cache)
+                .forward_cached_chunk(&device, &normal_source, &[0, 1], &mut cache, None)
                 .unwrap();
             let recomputed = model.forward(&device, &normal_source, &[0, 1]).unwrap();
             assert_eq!(
@@ -2153,6 +2255,72 @@ mod tests {
     }
 
     #[test]
+    fn route_trace_matches_undiscarded_routing_and_leaves_decode_output_unchanged() {
+        let dir = tempdir("route-trace");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint_layers(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let model = Qwen3Moe::load(&checkpoint).unwrap();
+        let source = ResidentSource::new(&checkpoint);
+        let device = Cpu::new();
+
+        let prompt = [0, 1];
+        let plain = model.greedy_decode(&device, &source, &prompt, 3).unwrap();
+        let (traced, route_trace) = model
+            .greedy_decode_with_trace(&device, &source, &prompt, 3)
+            .unwrap();
+
+        assert_eq!(
+            plain, traced,
+            "collecting a trace must not change the decode itself"
+        );
+        assert_eq!(route_trace.len(), 3, "one entry per decode step");
+        for step_routes in &route_trace {
+            assert_eq!(step_routes.len(), model.layers.len());
+            for (layer_index, route) in step_routes.iter().enumerate() {
+                assert_eq!(route.layer, layer_index);
+                assert_eq!(route.experts.len(), model.cfg.n_experts_used);
+                assert!(route.experts.iter().all(|&e| e < model.cfg.n_experts));
+            }
+        }
+
+        let empty = model
+            .greedy_decode_with_trace(&device, &source, &prompt, 0)
+            .unwrap();
+        assert!(empty.1.is_empty(), "zero new tokens trace nothing");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn step_timings_cover_every_step_and_leave_decode_output_unchanged() {
+        let dir = tempdir("step-timings");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint_layers(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let model = Qwen3Moe::load(&checkpoint).unwrap();
+        let source = ResidentSource::new(&checkpoint);
+        let device = Cpu::new();
+
+        let prompt = [0, 1];
+        let plain = model.greedy_decode(&device, &source, &prompt, 3).unwrap();
+        let (timed, step_durations) = model
+            .greedy_decode_with_step_timings(&device, &source, &prompt, 3)
+            .unwrap();
+
+        assert_eq!(
+            plain, timed,
+            "collecting timings must not change the decode itself"
+        );
+        assert_eq!(step_durations.len(), 3, "one duration per decode step");
+
+        let empty = model
+            .greedy_decode_with_step_timings(&device, &source, &prompt, 0)
+            .unwrap();
+        assert!(empty.1.is_empty(), "zero new tokens time nothing");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn streamed_decode_is_bit_identical_to_resident_and_respects_cache_limits() {
         let dir = tempdir("streamed-decode");
         let path = dir.join("tiny-qwen3moe.gguf");
@@ -2162,7 +2330,10 @@ mod tests {
         let resident = FullyResidentSource::load(checkpoint.as_ref()).unwrap();
         let config = CacheConfig::new(128, 128).unwrap();
         let streamed = StreamingSource::new(checkpoint.clone(), config).unwrap();
-        let prefetch_config = config.with_prefetch(128, 32).unwrap();
+        // workers=4 (not 1) so this end-to-end decode also exercises the prefetch pool's
+        // concurrency, not just single-worker prefetch: correctness here is bit-identical
+        // output, not read timing, so it is not sensitive to worker count.
+        let prefetch_config = config.with_prefetch(128, 32, 4).unwrap();
         let prefetched = StreamingSource::new(checkpoint, prefetch_config).unwrap();
         let device = Cpu::new();
 
