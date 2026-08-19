@@ -10,12 +10,30 @@
 //!
 //! # Threading
 //!
-//! There is none here yet, deliberately. The measurement that governs it says the cost
-//! is per fork/join barrier rather than per flop — 9.5x from a thread-count default on
-//! small regions, while one big region was unchanged and a pure-vector control was 22%
-//! *faster*. So threading belongs where the whole call graph is visible, not sprinkled
-//! inside each operator, and `beholdd-kernel::vecops::Granularity` is how a kernel tells
-//! the scheduler what it is about to do.
+//! The row-parallel matvec below is the first real use of this crate's own answer to
+//! that measurement. A weight's rows are an embarrassingly parallel axis: row `r` writes
+//! only `y[r]`, from a self-contained dot product over `x` and row `r` of the
+//! dequantised scratch, so splitting the row range across `std::thread::scope` workers
+//! changes which thread performs a row's arithmetic and nothing about the arithmetic
+//! itself. `worker_count` is the one place that decides whether a call is worth a
+//! fork/join at all, using `beholdd_kernel::vecops::Granularity::worth_parallelising` —
+//! the mechanism this measurement asked for, wired up for the first time.
+//!
+//! Still not here: a persistent worker pool (each call spawns and joins fresh
+//! `std::thread::scope` workers; see `examples/bench_matvec_threads.rs` for whether that
+//! overhead matters at real call volumes), parallel dequantisation (only the post-dequant
+//! dot product is threaded), and parallelism across the routed-expert loop in
+//! `beholdd-model` (that axis needs a fixed-order, thread-completion-independent
+//! reduction into a shared accumulator, which row-splitting does not need). All three are
+//! scheduler-shaped questions that belong above a single kernel call, once
+//! `beholdd-runtime` exists to own them.
+//!
+//! The original measurement still holds: on a 16-core SMT2 box, running many small
+//! parallel regions on 32 threads instead of 16 cost 9.5x, while one big region (an
+//! lm_head over 129,280 rows) was unchanged and a pure-vector control was 22% faster on
+//! 32 — the penalty is per fork/join barrier, not per flop. That is why the row-parallel
+//! path below only engages above `worth_parallelising`'s threshold, and why the per-head
+//! vecops calls elsewhere in this file (rmsnorm, softmax, rope) are untouched.
 
 use beholdd_format::GgmlType;
 use beholdd_kernel::{bf16, fp8, kquant, mxfp4, vecops};
@@ -125,6 +143,134 @@ impl Cpu {
         }
     }
 
+    /// The host's logical CPU count as seen by this process (respects cgroup
+    /// `AllowedCPUs`/cpuset affinity via `sched_getaffinity`), cached for the process
+    /// lifetime -- `available_parallelism` is a syscall, and `run` calls this on the
+    /// order of a thousand times per generated token.
+    fn available_parallelism() -> usize {
+        static AVAILABLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+        })
+    }
+
+    /// A deliberate ceiling below the host's full logical CPU count.
+    ///
+    /// `examples/bench_matvec_threads.rs` measured this box's largest real shapes
+    /// (wq/wo-scale, 4096x2048) plateauing between 8 and the full 32 logical CPUs --
+    /// 17.77ms at 8 threads against 17.81ms at 32 -- so 8 threads already captures
+    /// essentially all of the available speedup on the calls that matter most. Below
+    /// that plateau, capping here is a deliberate choice, not just an unmeasured
+    /// default: this engine runs on a host used for other concurrent work (compiling,
+    /// gaming) at the same time, and leaving most cores free for that is worth more than
+    /// a speedup this measurement already shows to be marginal past 8.
+    const MAX_WORKER_THREADS: usize = 8;
+
+    /// How many worker threads a row-parallel matvec over `rows x cols` should use.
+    ///
+    /// Returns 1 -- run on the calling thread, spawn nothing -- unless the call clears
+    /// [`vecops::Granularity::worth_parallelising`]; a fork/join barrier for a call this
+    /// small is exactly the many-small-regions cost this module's own doc comment warns
+    /// about. That threshold alone is not enough, though: the same benchmark that
+    /// justifies [`Cpu::MAX_WORKER_THREADS`] also measured this model's smallest
+    /// above-threshold call (the router, 128 rows) getting *slower* at 32 threads than
+    /// at 1 (0.54ms against 0.24ms) while 2-8 threads gave it a real, if modest, gain --
+    /// the fork/join barrier cost outrunning the work being split. Otherwise returns
+    /// `available`, clamped to [`Cpu::MAX_WORKER_THREADS`] and so that no thread is ever
+    /// handed zero rows.
+    fn worker_count(rows: usize, cols: usize, available: usize) -> usize {
+        let granularity = vecops::Granularity {
+            items: rows,
+            flops_per_item: cols,
+        };
+        if !granularity.worth_parallelising() {
+            return 1;
+        }
+        available
+            .max(1)
+            .min(rows.max(1))
+            .min(Self::MAX_WORKER_THREADS)
+    }
+
+    /// `y[r] = scale * sum_i tmp[r*cols+i] * x[i]` for every row in `y`; accumulates
+    /// (`+=`) rather than overwrites (`=`) when `accumulate` is set.
+    ///
+    /// The one place this arithmetic is written. The sequential call and every threaded
+    /// chunk in [`Cpu::dot_rows`] run this exact function over whatever contiguous row
+    /// range they were given.
+    fn dot_row_range(
+        y: &mut [f32],
+        x: &[f32],
+        tmp: &[f32],
+        cols: usize,
+        scale: f32,
+        accumulate: bool,
+    ) {
+        for (r, out) in y.iter_mut().enumerate() {
+            let row = &tmp[r * cols..(r + 1) * cols];
+            let mut acc = 0.0f32;
+            for (i, v) in row.iter().enumerate() {
+                acc += v * x[i];
+            }
+            if accumulate {
+                *out += acc * scale;
+            } else {
+                *out = acc * scale;
+            }
+        }
+    }
+
+    /// Compute every row of `y` from `tmp` and `x`, splitting the row range into at most
+    /// `threads` disjoint, contiguous chunks, each run to completion by
+    /// [`Cpu::dot_row_range`] on its own OS thread.
+    ///
+    /// Chunk sizes differ by at most one row (`rows / threads` each, the first
+    /// `rows % threads` chunks taking one extra), so a row's absolute index -- and
+    /// therefore which slice of `tmp`/`x` it reads and which single element of `y` it
+    /// writes -- does not depend on how many chunks the range was split into. A row's
+    /// computed value is a pure function of `(tmp[row], x, scale, accumulate,
+    /// y[row]-before)`; `threads` does not appear in that function. That is the whole
+    /// bit-exactness argument, and it is checked, not just asserted, by the
+    /// `row_parallel_matvec_*` tests below and by `examples/bench_matvec_threads.rs`.
+    fn dot_rows(
+        y: &mut [f32],
+        x: &[f32],
+        tmp: &[f32],
+        cols: usize,
+        scale: f32,
+        accumulate: bool,
+        threads: usize,
+    ) {
+        let rows = y.len();
+        let threads = threads.clamp(1, rows.max(1));
+        if threads <= 1 {
+            Self::dot_row_range(y, x, tmp, cols, scale, accumulate);
+            return;
+        }
+        let base = rows / threads;
+        let extra = rows % threads;
+        std::thread::scope(|scope| {
+            let (mut y_rest, mut tmp_rest) = (y, tmp);
+            // Spawn every chunk but the last; the calling thread runs the last chunk
+            // itself instead of spawning then immediately joining it -- one fewer OS
+            // thread per call, and it runs the identical `dot_row_range` as every
+            // spawned chunk.
+            for chunk in 0..threads - 1 {
+                let take = base + usize::from(chunk < extra);
+                let (y_chunk, y_next) = y_rest.split_at_mut(take);
+                let (tmp_chunk, tmp_next) = tmp_rest.split_at(take * cols);
+                y_rest = y_next;
+                tmp_rest = tmp_next;
+                scope.spawn(move || {
+                    Self::dot_row_range(y_chunk, x, tmp_chunk, cols, scale, accumulate);
+                });
+            }
+            Self::dot_row_range(y_rest, x, tmp_rest, cols, scale, accumulate);
+        });
+    }
+
     /// The shared body of `matvec` and `matvec_add`.
     ///
     /// `scale` multiplies the result before it lands, which is what an MoE's router
@@ -137,6 +283,24 @@ impl Cpu {
         w: &Weight<'_>,
         scale: f32,
         accumulate: bool,
+    ) -> Result<(), DeviceError> {
+        let threads = Self::worker_count(w.rows, w.cols, Self::available_parallelism());
+        self.run_with_threads(y, x, w, scale, accumulate, threads)
+    }
+
+    /// As [`Cpu::run`], but with the row-parallel worker count supplied by the caller
+    /// instead of decided by [`Cpu::worker_count`]. [`Cpu::run`] is every real caller's
+    /// path (host-decided thread count); [`Cpu::matvec_with_threads`] and
+    /// [`Cpu::matvec_add_with_threads`] call this directly so a benchmark or test can
+    /// hold thread count constant while shape varies.
+    fn run_with_threads(
+        &self,
+        y: &mut [f32],
+        x: &[f32],
+        w: &Weight<'_>,
+        scale: f32,
+        accumulate: bool,
+        threads: usize,
     ) -> Result<(), DeviceError> {
         if x.len() != w.cols || y.len() != w.rows {
             return Err(DeviceError::Shape(format!(
@@ -178,18 +342,7 @@ impl Cpu {
             })?;
         tmp.resize(weight_len, 0.0f32);
         self.dequant(w, &mut tmp)?;
-        for (r, out) in y.iter_mut().enumerate() {
-            let row = &tmp[r * w.cols..(r + 1) * w.cols];
-            let mut acc = 0.0f32;
-            for (i, v) in row.iter().enumerate() {
-                acc += v * x[i];
-            }
-            if accumulate {
-                *out += acc * scale;
-            } else {
-                *out = acc * scale;
-            }
-        }
+        Self::dot_rows(y, x, &tmp, w.cols, scale, accumulate, threads);
         Ok(())
     }
 }
@@ -584,6 +737,37 @@ impl Device for Cpu {
     }
 }
 
+impl Cpu {
+    /// As [`Device::matvec`], but with the row-parallel worker count fixed at exactly
+    /// `threads` rather than decided by [`Cpu::worker_count`].
+    ///
+    /// Not part of the `Device` trait -- see this module's "Threading" section. Exists
+    /// so a benchmark or test can hold thread count constant while shape varies, or vice
+    /// versa. Every real caller uses [`Device::matvec`].
+    pub fn matvec_with_threads(
+        &self,
+        y: &mut [f32],
+        x: &[f32],
+        w: &Weight<'_>,
+        threads: usize,
+    ) -> Result<(), DeviceError> {
+        self.run_with_threads(y, x, w, 1.0, false, threads)
+    }
+
+    /// As [`Device::matvec_add`], but with the row-parallel worker count fixed at
+    /// exactly `threads`. See [`Cpu::matvec_with_threads`].
+    pub fn matvec_add_with_threads(
+        &self,
+        y: &mut [f32],
+        x: &[f32],
+        w: &Weight<'_>,
+        scale: f32,
+        threads: usize,
+    ) -> Result<(), DeviceError> {
+        self.run_with_threads(y, x, w, scale, true, threads)
+    }
+}
+
 /// Keep the direct-kernel paths referenced so they cannot rot unnoticed.
 ///
 /// `mxfp4`, `fp8` and `bf16` matvecs consume packed bytes without materialising a float
@@ -705,6 +889,163 @@ mod tests {
         cpu.matvec(&mut b, &x, &w).unwrap();
         for (p, q) in a.iter().zip(&b) {
             assert_eq!(p.to_bits(), q.to_bits(), "not deterministic");
+        }
+    }
+
+    #[test]
+    fn worker_count_is_pure_and_respects_the_granularity_threshold() {
+        // 8x32 = 256: below 1<<16, stays sequential regardless of `available`.
+        assert_eq!(Cpu::worker_count(8, 32, 32), 1);
+        // 1024x128 = 131,072: above threshold; available <= rows and <= the cap, so
+        // returns `available`.
+        assert_eq!(Cpu::worker_count(1024, 128, 8), 8);
+        // 3x30_000 = 90,000: above threshold, but rows < available -- clamp to rows.
+        assert_eq!(Cpu::worker_count(3, 30_000, 8), 3);
+        // available=0 (e.g. a failed probe) must not panic and must not return 0.
+        assert_eq!(Cpu::worker_count(1024, 128, 0), 1);
+        // available=32 exceeds MAX_WORKER_THREADS: measured to regress the router-scale
+        // shape (0.54ms at 32 threads vs 0.24ms at 1) while a large shape plateaus well
+        // before 32 -- capped at 8 regardless of how many CPUs the host reports.
+        assert_eq!(Cpu::worker_count(1024, 128, 32), 8);
+        assert_eq!(Cpu::worker_count(151_936, 2048, 32), 8);
+    }
+
+    #[test]
+    fn dot_rows_partitions_every_row_exactly_once_for_any_thread_count() {
+        let (rows, cols) = (37usize, 5usize);
+        let tmp: Vec<f32> = (0..rows * cols).map(|i| (i as f32 * 0.013).sin()).collect();
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.7).cos()).collect();
+
+        let mut sequential = vec![0.0f32; rows];
+        Cpu::dot_rows(&mut sequential, &x, &tmp, cols, 1.0, false, 1);
+
+        for threads in [2usize, 3, 4, 5, 6, 7, 9, 13, 20, 37, 50, 1000] {
+            let mut y = vec![0.0f32; rows];
+            Cpu::dot_rows(&mut y, &x, &tmp, cols, 1.0, false, threads);
+            for (r, (a, b)) in sequential.iter().zip(&y).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "row {r} differs at {threads} threads"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn matvec_stays_effectively_sequential_below_the_granularity_threshold() {
+        let cpu = Cpu::new();
+        let vals: Vec<i8> = (0..256).map(|i| ((i * 7) % 61) as i8 - 30).collect();
+        let bytes = q8_row(0.125, &vals);
+        let w = Weight {
+            bytes: &bytes,
+            kind: GgmlType(8),
+            rows: 8,
+            cols: 32,
+        };
+        let x: Vec<f32> = (0..32).map(|i| ((i as f32) * 0.3).sin()).collect();
+
+        let mut expect = [0.0f32; 8];
+        cpu.matvec(&mut expect, &x, &w).unwrap();
+
+        for threads in [1usize, 8] {
+            let mut y = [0.0f32; 8];
+            cpu.matvec_with_threads(&mut y, &x, &w, threads).unwrap();
+            for (a, b) in expect.iter().zip(&y) {
+                assert_eq!(a.to_bits(), b.to_bits(), "threads={threads}");
+            }
+        }
+    }
+
+    #[test]
+    fn row_parallel_matvec_is_bit_identical_to_sequential_above_the_granularity_threshold() {
+        let cpu = Cpu::new();
+        let vals: Vec<i8> = (0..1024 * 128).map(|i| ((i * 7) % 61) as i8 - 30).collect();
+        let bytes = q8_row(0.03125, &vals);
+        let w = Weight {
+            bytes: &bytes,
+            kind: GgmlType(8),
+            rows: 1024,
+            cols: 128,
+        };
+        let x: Vec<f32> = (0..128).map(|i| ((i as f32) * 0.3).sin()).collect();
+
+        let mut sequential = vec![0.0f32; 1024];
+        cpu.matvec_with_threads(&mut sequential, &x, &w, 1).unwrap();
+
+        for threads in [2usize, 3, 4, 5, 7, 8, 13, 16, 1024, 4096] {
+            let mut y = vec![0.0f32; 1024];
+            cpu.matvec_with_threads(&mut y, &x, &w, threads).unwrap();
+            for (r, (a, b)) in sequential.iter().zip(&y).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "row {r} differs at {threads} threads"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn row_parallel_matvec_add_is_bit_identical_to_sequential_above_the_granularity_threshold() {
+        let cpu = Cpu::new();
+        let vals: Vec<i8> = (0..1024 * 128)
+            .map(|i| ((i * 11) % 61) as i8 - 30)
+            .collect();
+        let bytes = q8_row(0.03125, &vals);
+        let w = Weight {
+            bytes: &bytes,
+            kind: GgmlType(8),
+            rows: 1024,
+            cols: 128,
+        };
+        let x: Vec<f32> = (0..128).map(|i| ((i as f32) * 0.3).sin()).collect();
+        let seed: Vec<f32> = (0..1024).map(|i| (i as f32 * 0.11).cos()).collect();
+
+        let mut sequential = seed.clone();
+        cpu.matvec_add_with_threads(&mut sequential, &x, &w, 0.7, 1)
+            .unwrap();
+
+        for threads in [2usize, 3, 4, 5, 7, 8, 13, 16, 1024, 4096] {
+            let mut y = seed.clone();
+            cpu.matvec_add_with_threads(&mut y, &x, &w, 0.7, threads)
+                .unwrap();
+            for (r, (a, b)) in sequential.iter().zip(&y).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "row {r} differs at {threads} threads"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn row_parallel_matvec_handles_uneven_row_counts_without_dropping_or_duplicating_rows() {
+        let cpu = Cpu::new();
+        let vals: Vec<i8> = (0..7 * 32).map(|i| ((i * 7) % 61) as i8 - 30).collect();
+        let bytes = q8_row(0.0625, &vals);
+        let w = Weight {
+            bytes: &bytes,
+            kind: GgmlType(8),
+            rows: 7,
+            cols: 32,
+        };
+        let x: Vec<f32> = (0..32).map(|i| ((i as f32) * 0.3).sin()).collect();
+
+        let mut sequential = [0.0f32; 7];
+        cpu.matvec_with_threads(&mut sequential, &x, &w, 1).unwrap();
+
+        for threads in [2usize, 3, 4, 5, 6, 7, 8, 100] {
+            let mut y = [0.0f32; 7];
+            cpu.matvec_with_threads(&mut y, &x, &w, threads).unwrap();
+            for (r, (a, b)) in sequential.iter().zip(&y).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "row {r} differs at {threads} threads"
+                );
+            }
         }
     }
 
