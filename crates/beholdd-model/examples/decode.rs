@@ -3,7 +3,7 @@
 //! The Qwen2 tokenizer is loaded from the same GGUF as the model. This example accepts a
 //! plain completion prompt; it does not interpret the checkpoint's Jinja chat template.
 //!
-//! usage: cargo run -p beholdd-model --release --example decode -- <model.gguf> <new_tokens> <prompt text> [--weight-mode <streaming|resident>] [--logits-out <path>] [--fit-policy <exact|degrade|refuse>] [--memory-budget-bytes <bytes>] [--runtime-headroom-bytes <bytes>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>] [--prefetch-bytes <bytes>] [--prefetch-queue-depth <requests>] [--prefetch-workers <count>] [--step-timing-out <path>] [--checkpoint-sha256 <hex>] [--allow-unsafe-storage] [--plan-only]
+//! usage: cargo run -p beholdd-model --release --example decode -- <model.gguf> <new_tokens> <prompt text> [--weight-mode <streaming|resident>] [--logits-out <path>] [--fit-policy <exact|degrade|refuse>] [--memory-budget-bytes <bytes>] [--runtime-headroom-bytes <bytes>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>] [--prefetch-bytes <bytes>] [--prefetch-queue-depth <requests>] [--prefetch-workers <count>] [--step-timing-out <path>] [--checkpoint-sha256 <hex>] [--near-miss-prefetch] [--allow-unsafe-storage] [--plan-only]
 
 use std::io::Write;
 use std::path::Path;
@@ -26,7 +26,7 @@ use beholdd_model::execution::{
 use beholdd_model::{Qwen2Tokenizer, Qwen3Moe};
 
 const DEFAULT_RUNTIME_HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-const USAGE: &str = "usage: decode <model.gguf> <new_tokens> <prompt text> [--weight-mode <streaming|resident>] [--logits-out <path>] [--fit-policy <exact|degrade|refuse>] [--memory-budget-bytes <bytes>] [--runtime-headroom-bytes <bytes>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>] [--prefetch-bytes <bytes>] [--prefetch-queue-depth <requests>] [--prefetch-workers <count>] [--step-timing-out <path>] [--checkpoint-sha256 <hex>] [--allow-unsafe-storage] [--plan-only]";
+const USAGE: &str = "usage: decode <model.gguf> <new_tokens> <prompt text> [--weight-mode <streaming|resident>] [--logits-out <path>] [--fit-policy <exact|degrade|refuse>] [--memory-budget-bytes <bytes>] [--runtime-headroom-bytes <bytes>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>] [--prefetch-bytes <bytes>] [--prefetch-queue-depth <requests>] [--prefetch-workers <count>] [--step-timing-out <path>] [--checkpoint-sha256 <hex>] [--near-miss-prefetch] [--allow-unsafe-storage] [--plan-only]";
 
 #[derive(Debug)]
 enum ExecutionReport {
@@ -63,6 +63,7 @@ fn main() -> Result<()> {
     let mut memory_budget_bytes = None;
     let mut runtime_headroom_bytes = None;
     let mut checkpoint_sha256 = None;
+    let mut near_miss_prefetch = false;
     let mut allow_unsafe_storage = false;
     let mut plan_only = false;
     while let Some(flag) = args.next() {
@@ -146,6 +147,9 @@ fn main() -> Result<()> {
                 parse_checkpoint_sha256(&option_value(&mut args, "--checkpoint-sha256")?)?,
                 "--checkpoint-sha256",
             )?,
+            "--near-miss-prefetch" => {
+                set_flag_once(&mut near_miss_prefetch, "--near-miss-prefetch")?
+            }
             "--allow-unsafe-storage" => {
                 set_flag_once(&mut allow_unsafe_storage, "--allow-unsafe-storage")?
             }
@@ -257,11 +261,18 @@ fn main() -> Result<()> {
                         &weights,
                         &prompt,
                         max_new_tokens,
+                        near_miss_prefetch,
                     )?;
                     step_durations = Some(durations);
                     output
                 } else {
-                    model.greedy_decode(&device, &weights, &prompt, max_new_tokens)?
+                    model.greedy_decode(
+                        &device,
+                        &weights,
+                        &prompt,
+                        max_new_tokens,
+                        near_miss_prefetch,
+                    )?
                 };
                 let elapsed = started.elapsed();
                 let execution_process_memory = process_memory()?;
@@ -301,11 +312,18 @@ fn main() -> Result<()> {
                         &weights,
                         &prompt,
                         max_new_tokens,
+                        near_miss_prefetch,
                     )?;
                     step_durations = Some(durations);
                     output
                 } else {
-                    model.greedy_decode(&device, &weights, &prompt, max_new_tokens)?
+                    model.greedy_decode(
+                        &device,
+                        &weights,
+                        &prompt,
+                        max_new_tokens,
+                        near_miss_prefetch,
+                    )?
                 };
                 let elapsed = started.elapsed();
                 let execution_process_memory = process_memory()?;

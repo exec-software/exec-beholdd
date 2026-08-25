@@ -114,6 +114,30 @@ impl DecodeOutput {
     }
 }
 
+/// Why an incremental greedy generation call completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenerationFinishReason {
+    /// The requested maximum number of content tokens was emitted.
+    MaxNewTokens,
+    /// The model selected one of the caller-provided stop token IDs.
+    StopToken,
+}
+
+/// Result of serving-oriented incremental greedy generation.
+///
+/// `generated` contains exactly the token IDs successfully delivered to the callback.
+/// A matched stop token is sampled but neither delivered nor included in `generated`;
+/// it is reported separately so callers can account for that sampled token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerateOutput {
+    /// Generated content token IDs, in callback order.
+    pub generated: Vec<u32>,
+    /// Stop token selected by the model, if generation stopped on one.
+    pub stop_token: Option<u32>,
+    /// The condition that ended generation.
+    pub finish_reason: GenerationFinishReason,
+}
+
 /// One layer's selected experts at the position that produced one decode step.
 ///
 /// Diagnostic only, from [`Qwen3Moe::greedy_decode_with_trace`] -- a byproduct of the same
@@ -126,11 +150,17 @@ pub struct StepRoute {
     pub layer: usize,
     /// Selected expert indices at this layer, in router order (highest probability first).
     pub experts: Vec<usize>,
+    /// The [`NEAR_MISS_WINDOW`] highest-ranked experts immediately below the selection
+    /// cutoff -- ranks `k..k+NEAR_MISS_WINDOW`, not selected this step. Free byproduct of
+    /// the router's own full sort: a candidate signal for what the *next* step's routing
+    /// might pick, since it costs nothing beyond keeping a slice of a sort already done.
+    pub near_miss_experts: Vec<usize>,
 }
 
 struct LayerOutput {
     experts: Vec<usize>,
     expert_weights: Vec<f32>,
+    near_miss_experts: Vec<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -396,15 +426,29 @@ impl Qwen3Moe {
     /// no EOS policy or tokenizer dependency: callers decide how many IDs to request and
     /// how to turn them into text. Each choice and the exact logits that produced it are
     /// returned for Gate M1.3 reproducibility checks.
+    ///
+    /// `near_miss_prefetch` gates a speculative extra prefetch phase per layer: the
+    /// [`NEAR_MISS_WINDOW`] highest-ranked experts the router did NOT select, submitted
+    /// as a bet on a future step's routing. Off by default so its I/O cost is measured,
+    /// not assumed -- see `docs/research/model-streaming.md`.
     pub fn greedy_decode(
         &self,
         device: &dyn Device,
         weights: &dyn WeightSource,
         prompt: &[u32],
         max_new_tokens: usize,
+        near_miss_prefetch: bool,
     ) -> Result<DecodeOutput> {
         Self::with_prefetch_cleanup(weights, || {
-            self.greedy_decode_inner(device, weights, prompt, max_new_tokens, None, None)
+            self.greedy_decode_inner(
+                device,
+                weights,
+                prompt,
+                max_new_tokens,
+                None,
+                None,
+                near_miss_prefetch,
+            )
         })
     }
 
@@ -417,6 +461,7 @@ impl Qwen3Moe {
         weights: &dyn WeightSource,
         prompt: &[u32],
         max_new_tokens: usize,
+        near_miss_prefetch: bool,
     ) -> Result<(DecodeOutput, Vec<Vec<StepRoute>>)> {
         Self::with_prefetch_cleanup(weights, || {
             let mut route_trace = Vec::new();
@@ -427,6 +472,7 @@ impl Qwen3Moe {
                 max_new_tokens,
                 Some(&mut route_trace),
                 None,
+                near_miss_prefetch,
             )?;
             Ok((output, route_trace))
         })
@@ -448,6 +494,7 @@ impl Qwen3Moe {
         weights: &dyn WeightSource,
         prompt: &[u32],
         max_new_tokens: usize,
+        near_miss_prefetch: bool,
     ) -> Result<(DecodeOutput, Vec<Duration>)> {
         Self::with_prefetch_cleanup(weights, || {
             let mut step_durations = Vec::new();
@@ -458,11 +505,172 @@ impl Qwen3Moe {
                 max_new_tokens,
                 None,
                 Some(&mut step_durations),
+                near_miss_prefetch,
             )?;
             Ok((output, step_durations))
         })
     }
 
+    /// Incrementally generate greedy token IDs for a serving caller.
+    ///
+    /// The prompt is evaluated once and subsequent positions use the same per-layer KV
+    /// cache as [`Qwen3Moe::greedy_decode`]. Unlike that reproducibility-oriented API,
+    /// this method retains no per-step logits history: each selected content token is
+    /// delivered immediately to `emit_token`, then only its ID is kept in the returned
+    /// [`GenerateOutput`].
+    ///
+    /// `stop_tokens` should include every token-level terminator the caller recognizes,
+    /// including the tokenizer's EOS token. A matched stop token ends generation before
+    /// the callback and is reported through [`GenerateOutput::stop_token`]. Callback
+    /// errors abort generation and still cancel outstanding speculative weight reads.
+    /// `near_miss_prefetch` has the same meaning as on [`Qwen3Moe::greedy_decode`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_greedy(
+        &self,
+        device: &dyn Device,
+        weights: &dyn WeightSource,
+        prompt: &[u32],
+        max_new_tokens: usize,
+        stop_tokens: &[u32],
+        near_miss_prefetch: bool,
+        mut emit_token: impl FnMut(u32) -> Result<()>,
+    ) -> Result<GenerateOutput> {
+        self.generate_greedy_controlled(
+            device,
+            weights,
+            prompt,
+            max_new_tokens,
+            stop_tokens,
+            near_miss_prefetch,
+            || Ok(()),
+            &mut emit_token,
+        )
+    }
+
+    /// As [`Qwen3Moe::generate_greedy`], with a separate fallible serving-control poll.
+    ///
+    /// `control` is invoked before prefill and at every cached-forward transformer-layer
+    /// boundary. It can therefore stop a disconnected or timed-out request without
+    /// manufacturing a text callback or waiting for the first generated token.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_greedy_controlled(
+        &self,
+        device: &dyn Device,
+        weights: &dyn WeightSource,
+        prompt: &[u32],
+        max_new_tokens: usize,
+        stop_tokens: &[u32],
+        near_miss_prefetch: bool,
+        mut control: impl FnMut() -> Result<()>,
+        mut emit_token: impl FnMut(u32) -> Result<()>,
+    ) -> Result<GenerateOutput> {
+        Self::with_prefetch_cleanup(weights, || {
+            self.generate_greedy_inner(
+                device,
+                weights,
+                prompt,
+                max_new_tokens,
+                stop_tokens,
+                near_miss_prefetch,
+                &mut control,
+                &mut emit_token,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_greedy_inner(
+        &self,
+        device: &dyn Device,
+        weights: &dyn WeightSource,
+        prompt: &[u32],
+        max_new_tokens: usize,
+        stop_tokens: &[u32],
+        near_miss_prefetch: bool,
+        control: &mut dyn FnMut() -> Result<()>,
+        emit_token: &mut dyn FnMut(u32) -> Result<()>,
+    ) -> Result<GenerateOutput> {
+        if prompt.is_empty() {
+            bail!("greedy generation requires at least one prompt token");
+        }
+        self.validate_execution(device, weights, prompt, "greedy generation")?;
+        let final_len = prompt
+            .len()
+            .checked_add(max_new_tokens)
+            .context("generation token count overflows")?;
+        // The final selected token is not evaluated. This is the same context boundary
+        // as greedy_decode, applied to the requested maximum even when a stop token may
+        // let generation finish earlier.
+        let evaluated_len = final_len.saturating_sub(usize::from(max_new_tokens > 0));
+        if evaluated_len > self.cfg.context {
+            bail!(
+                "prompt plus {max_new_tokens} generated tokens needs {evaluated_len} evaluated positions, exceeding checkpoint context {}",
+                self.cfg.context
+            );
+        }
+
+        let mut generated = reserved_vec(max_new_tokens, "generated token IDs")?;
+        if max_new_tokens == 0 {
+            return Ok(GenerateOutput {
+                generated,
+                stop_token: None,
+                finish_reason: GenerationFinishReason::MaxNewTokens,
+            });
+        }
+
+        control().context("checking generation control before prefill")?;
+        let mut cache = DecodeCache::new(self.layers.len())?;
+        let mut output = self
+            .forward_cached_chunk(
+                device,
+                weights,
+                prompt,
+                &mut cache,
+                None,
+                near_miss_prefetch,
+                Some(control),
+            )
+            .context("prefilling greedy-generation KV cache")?;
+        for step in 0..max_new_tokens {
+            let logits = output
+                .last_logits()
+                .context("cached forward did not produce a final logits row")?;
+            let token = greedy_token(logits)
+                .with_context(|| format!("selecting greedy token at step {step}"))?;
+            if stop_tokens.contains(&token) {
+                return Ok(GenerateOutput {
+                    generated,
+                    stop_token: Some(token),
+                    finish_reason: GenerationFinishReason::StopToken,
+                });
+            }
+            emit_token(token).with_context(|| format!("emitting greedy token at step {step}"))?;
+            generated.push(token);
+            if step + 1 < max_new_tokens {
+                output = self
+                    .forward_cached_chunk(
+                        device,
+                        weights,
+                        &[token],
+                        &mut cache,
+                        None,
+                        near_miss_prefetch,
+                        Some(control),
+                    )
+                    .with_context(|| {
+                        format!("running cached greedy generation step {}", step + 1)
+                    })?;
+            }
+        }
+
+        Ok(GenerateOutput {
+            generated,
+            stop_token: None,
+            finish_reason: GenerationFinishReason::MaxNewTokens,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn greedy_decode_inner(
         &self,
         device: &dyn Device,
@@ -471,6 +679,7 @@ impl Qwen3Moe {
         max_new_tokens: usize,
         mut route_trace: Option<&mut Vec<Vec<StepRoute>>>,
         mut step_durations: Option<&mut Vec<Duration>>,
+        near_miss_prefetch: bool,
     ) -> Result<DecodeOutput> {
         if prompt.is_empty() {
             bail!("greedy decode requires at least one prompt token");
@@ -511,7 +720,15 @@ impl Qwen3Moe {
         let mut pending_trace = route_trace.is_some().then(Vec::new);
         let prefill_started = Instant::now();
         let mut output = self
-            .forward_cached_chunk(device, weights, prompt, &mut cache, pending_trace.as_mut())
+            .forward_cached_chunk(
+                device,
+                weights,
+                prompt,
+                &mut cache,
+                pending_trace.as_mut(),
+                near_miss_prefetch,
+                None,
+            )
             .context("prefilling greedy-decode KV cache")?;
         if let Some(durations) = step_durations.as_mut() {
             durations.push(prefill_started.elapsed());
@@ -538,6 +755,8 @@ impl Qwen3Moe {
                         &[token],
                         &mut cache,
                         pending_trace.as_mut(),
+                        near_miss_prefetch,
+                        None,
                     )
                     .with_context(|| format!("running cached greedy decode step {}", step + 1))?;
                 if let Some(durations) = step_durations.as_mut() {
@@ -573,6 +792,7 @@ impl Qwen3Moe {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_cached_chunk(
         &self,
         device: &dyn Device,
@@ -580,6 +800,8 @@ impl Qwen3Moe {
         tokens: &[u32],
         cache: &mut DecodeCache,
         mut trace: Option<&mut Vec<StepRoute>>,
+        near_miss_prefetch: bool,
+        mut control: Option<&mut dyn FnMut() -> Result<()>>,
     ) -> Result<ForwardOutput> {
         self.validate_execution(device, weights, tokens, "a cached forward")?;
         if cache.layers.len() != self.layers.len() {
@@ -612,10 +834,18 @@ impl Qwen3Moe {
 
         let checkpoint_len = checked_product(position_start, kv_width, "KV cache checkpoint")?;
         let top_k = self.cfg.n_experts_used;
+        let near_miss_len = NEAR_MISS_WINDOW.min(self.cfg.n_experts.saturating_sub(top_k));
         let result = (|| {
             let n_positions = tokens.len();
             let mut hidden = self.embed_tokens(device, weights, tokens)?;
             for (layer_index, layer_cache) in cache.layers.iter_mut().enumerate() {
+                if let Some(control) = control.as_deref_mut() {
+                    control().with_context(|| {
+                        format!(
+                            "checking generation control before cached transformer layer {layer_index}"
+                        )
+                    })?;
+                }
                 let routes = self
                     .forward_layer_cached(
                         device,
@@ -625,15 +855,23 @@ impl Qwen3Moe {
                         position_start,
                         &mut hidden,
                         layer_cache,
+                        near_miss_prefetch,
                     )
                     .with_context(|| format!("executing cached transformer layer {layer_index}"))?;
                 if let Some(trace) = trace.as_mut() {
                     let last = (n_positions - 1) * top_k;
+                    let nm_last = (n_positions - 1) * near_miss_len;
                     trace.push(StepRoute {
                         layer: layer_index,
                         experts: routes.experts[last..last + top_k].to_vec(),
+                        near_miss_experts: routes.near_miss_experts
+                            [nm_last..nm_last + near_miss_len]
+                            .to_vec(),
                     });
                 }
+            }
+            if let Some(control) = control.as_deref_mut() {
+                control().context("checking generation control before output projection")?;
             }
             let logits = self.project_logits(device, weights, n_positions, &hidden)?;
             Ok(ForwardOutput {
@@ -726,7 +964,19 @@ impl Qwen3Moe {
         n_positions: usize,
         hidden: &mut [f32],
     ) -> Result<LayerOutput> {
-        self.forward_layer_at(device, weights, layer_index, n_positions, 0, hidden, None)
+        // Near-miss speculative prefetch predicts a FUTURE decode step's routing; a
+        // non-cached forward has no future step to predict for, so it stays off here
+        // unconditionally rather than taking a parameter nothing would ever set.
+        self.forward_layer_at(
+            device,
+            weights,
+            layer_index,
+            n_positions,
+            0,
+            hidden,
+            None,
+            false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -739,6 +989,7 @@ impl Qwen3Moe {
         position_start: usize,
         hidden: &mut [f32],
         cache: &mut LayerKvCache,
+        near_miss_prefetch: bool,
     ) -> Result<LayerOutput> {
         self.forward_layer_at(
             device,
@@ -748,6 +999,7 @@ impl Qwen3Moe {
             position_start,
             hidden,
             Some(cache),
+            near_miss_prefetch,
         )
     }
 
@@ -761,6 +1013,7 @@ impl Qwen3Moe {
         position_start: usize,
         hidden: &mut [f32],
         cache: Option<&mut LayerKvCache>,
+        near_miss_prefetch: bool,
     ) -> Result<LayerOutput> {
         let layer = self.layers.get(layer_index).with_context(|| {
             format!(
@@ -1006,9 +1259,17 @@ impl Qwen3Moe {
             self.cfg.n_experts_used,
             "selected expert routes",
         )?;
+        let near_miss_per_position =
+            NEAR_MISS_WINDOW.min(self.cfg.n_experts.saturating_sub(self.cfg.n_experts_used));
+        let near_miss_len = checked_product(
+            n_positions,
+            near_miss_per_position,
+            "near-miss expert routes",
+        )?;
         let mut probabilities = zeroed_f32(route_len, "router probabilities")?;
         let mut experts = reserved_vec(selected_len, "selected expert indices")?;
         let mut expert_weights = reserved_vec(selected_len, "selected expert weights")?;
+        let mut near_miss_experts = reserved_vec(near_miss_len, "near-miss expert indices")?;
         {
             let router = self.load_bound(weights, &layer.router, "expert router")?;
             for position in 0..n_positions {
@@ -1024,13 +1285,27 @@ impl Qwen3Moe {
                 device
                     .softmax(probs)
                     .context("normalising expert-router logits")?;
-                let (selected, weights) = stable_top_k(probs, self.cfg.n_experts_used)?;
+                let (selected, weights, near_miss) = stable_top_k(probs, self.cfg.n_experts_used)?;
                 experts.extend(selected);
                 expert_weights.extend(weights);
+                near_miss_experts.extend(near_miss);
             }
         }
         drop(probabilities);
         self.prefetch_selected_experts(weights, layer, &experts)?;
+        // Probe: restrict to the last NEAR_MISS_LAST_LAYERS layers rather than shrinking
+        // NEAR_MISS_WINDOW. A shared, bounded prefetch queue accumulates near-miss
+        // pressure across every layer that contributes to it; a smaller per-layer window
+        // barely changed admission counts (measured), because the bottleneck is
+        // cumulative outstanding requests over 48 layers, not any one layer's volume.
+        // Restricting which layers contribute at all should cut that accumulation
+        // directly, and the last layers' near-miss requests also sit in the queue for
+        // the least time before the next token's real demand could consume them.
+        let is_near_miss_layer =
+            layer_index + NEAR_MISS_LAST_LAYERS >= self.layers.len().max(NEAR_MISS_LAST_LAYERS);
+        if near_miss_prefetch && is_near_miss_layer {
+            self.prefetch_near_miss_experts(weights, layer, &near_miss_experts)?;
+        }
 
         let mut moe = zeroed_f32(hidden_len, "MoE output")?;
         let mut gate = zeroed_f32(self.cfg.expert_ff, "expert gate scratch")?;
@@ -1080,6 +1355,7 @@ impl Qwen3Moe {
         Ok(LayerOutput {
             experts,
             expert_weights,
+            near_miss_experts,
         })
     }
 
@@ -1172,6 +1448,42 @@ impl Qwen3Moe {
         source
             .prefetch_phase(&requests)
             .context("submitting selected-expert prefetch phase")
+    }
+
+    /// Submit gate/up/down prefetch requests for experts this layer did NOT select this
+    /// step, on the bet that a future step's routing does select them.
+    ///
+    /// Always issued after [`Qwen3Moe::prefetch_selected_experts`], in a separate
+    /// [`WeightSource::prefetch_phase`] call: the source admits speculative requests up
+    /// to its queue-depth budget in submission order, so requests genuinely needed this
+    /// step already claimed their slot before a near-miss candidate can compete for what
+    /// remains. A wrong bet costs a wasted prefetch (already tracked in
+    /// [`beholdd_memory::CacheStats`]); it can never serve the wrong bytes to the
+    /// foreground, because the foreground always names the exact range it needs.
+    fn prefetch_near_miss_experts(
+        &self,
+        source: &dyn WeightSource,
+        layer: &Layer,
+        near_miss_experts: &[usize],
+    ) -> Result<()> {
+        let capacity = checked_product(near_miss_experts.len(), 3, "near-miss prefetch requests")?;
+        let mut requests = reserved_vec(capacity, "near-miss prefetch requests")?;
+        for &expert in near_miss_experts {
+            requests.push(self.expert_request(
+                &layer.gate_exps,
+                expert,
+                "near-miss expert gate",
+            )?);
+            requests.push(self.expert_request(&layer.up_exps, expert, "near-miss expert up")?);
+            requests.push(self.expert_request(
+                &layer.down_exps,
+                expert,
+                "near-miss expert down",
+            )?);
+        }
+        source
+            .prefetch_phase(&requests)
+            .context("submitting near-miss expert prefetch phase")
     }
 
     fn prefetch_output(&self, source: &dyn WeightSource) -> Result<()> {
@@ -1405,7 +1717,23 @@ fn rope_at(frequencies: &[f64], position: usize, cos: &mut [f32], sin: &mut [f32
     Ok(())
 }
 
-fn stable_top_k(probabilities: &[f32], k: usize) -> Result<(Vec<usize>, Vec<f32>)> {
+/// How many below-cutoff ranks [`stable_top_k`] also reports as `near_miss`. Diagnostic
+/// only: this window does not change which experts are selected or how their weights are
+/// renormalised, only how much of the router's own already-computed sort is kept instead
+/// of discarded at the cutoff.
+const NEAR_MISS_WINDOW: usize = 8;
+
+/// Near-miss prefetch is only submitted for the last this-many layers of the model, not
+/// every layer. Probe constant, see the comment at its call site in `forward_layer_at`.
+const NEAR_MISS_LAST_LAYERS: usize = 8;
+
+/// Selects the top `k` experts by probability, breaking ties by lower index, and
+/// renormalises their probabilities to sum to one.
+///
+/// Also returns up to [`NEAR_MISS_WINDOW`] further experts immediately below the cutoff
+/// (ranks `k..k+NEAR_MISS_WINDOW`), unselected this call. This costs only keeping a slice
+/// of the sort already required to find the top `k` -- no separate ranking pass.
+fn stable_top_k(probabilities: &[f32], k: usize) -> Result<(Vec<usize>, Vec<f32>, Vec<usize>)> {
     if k == 0 || k > probabilities.len() {
         bail!(
             "top-k must be between 1 and {}, got {k}",
@@ -1426,6 +1754,8 @@ fn stable_top_k(probabilities: &[f32], k: usize) -> Result<(Vec<usize>, Vec<f32>
             .total_cmp(&probabilities[*left])
             .then_with(|| left.cmp(right))
     });
+    let near_miss_len = NEAR_MISS_WINDOW.min(indices.len().saturating_sub(k));
+    let near_miss = indices[k..k + near_miss_len].to_vec();
     indices.truncate(k);
     let sum: f64 = indices
         .iter()
@@ -1440,7 +1770,7 @@ fn stable_top_k(probabilities: &[f32], k: usize) -> Result<(Vec<usize>, Vec<f32>
             .iter()
             .map(|&index| (probabilities[index] as f64 / sum) as f32),
     );
-    Ok((indices, weights))
+    Ok((indices, weights, near_miss))
 }
 
 #[cfg(test)]
@@ -1750,9 +2080,27 @@ mod tests {
 
     #[test]
     fn stable_top_k_breaks_ties_by_expert_index_and_renormalises() {
-        let (indices, weights) = stable_top_k(&[0.1, 0.4, 0.4, 0.1], 2).unwrap();
+        let (indices, weights, near_miss) = stable_top_k(&[0.1, 0.4, 0.4, 0.1], 2).unwrap();
         assert_eq!(indices, vec![1, 2]);
         assert_eq!(weights, vec![0.5, 0.5]);
+        assert_eq!(
+            near_miss,
+            vec![0, 3],
+            "near miss keeps every remaining rank when fewer than the window remain"
+        );
+    }
+
+    #[test]
+    fn stable_top_k_near_miss_window_is_bounded_and_never_overlaps_the_selection() {
+        let probabilities: Vec<f32> = (0..40).map(|i| 40 - i).map(|i| i as f32).collect();
+        let (selected, _, near_miss) = stable_top_k(&probabilities, 3).unwrap();
+        assert_eq!(selected, vec![0, 1, 2]);
+        assert_eq!(
+            near_miss,
+            (3..3 + NEAR_MISS_WINDOW).collect::<Vec<_>>(),
+            "capped at NEAR_MISS_WINDOW"
+        );
+        assert!(near_miss.iter().all(|index| !selected.contains(index)));
     }
 
     #[test]
@@ -1894,6 +2242,76 @@ mod tests {
             );
         }
         assert_eq!(source.cancellations.load(Ordering::Relaxed), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn near_miss_prefetch_is_gated_and_adds_exactly_the_near_miss_experts() {
+        let dir = tempdir("near-miss-prefetch");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint(&path, true);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let model = Qwen3Moe::load(&checkpoint).unwrap();
+        let device = Cpu::new();
+        let expert_count = model.cfg.n_experts;
+        let selected_count = model.cfg.n_experts_used;
+        let near_miss_count = NEAR_MISS_WINDOW.min(expert_count.saturating_sub(selected_count));
+        assert!(
+            near_miss_count > 0,
+            "fixture must leave a near-miss candidate"
+        );
+
+        let off_source = RecordingSource::new(&checkpoint, None);
+        let off_output = model
+            .greedy_decode(&device, &off_source, &[0], 1, false)
+            .unwrap();
+        let off_requested: Vec<WeightRequest> = off_source
+            .phases
+            .lock()
+            .unwrap()
+            .clone()
+            .into_iter()
+            .flatten()
+            .collect();
+        // embedding(1) + layer weights(9) + selected experts(3 each) + output(2:
+        // out_norm, LM head) -- greedy_decode runs the full stack, unlike forward_block.
+        let base = 1 + 9 + selected_count * 3 + 2;
+        assert_eq!(
+            off_requested.len(),
+            base,
+            "no near-miss phase when the flag is off"
+        );
+
+        let on_source = RecordingSource::new(&checkpoint, None);
+        let on_output = model
+            .greedy_decode(&device, &on_source, &[0], 1, true)
+            .unwrap();
+        let on_requested: Vec<WeightRequest> = on_source
+            .phases
+            .lock()
+            .unwrap()
+            .clone()
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(
+            on_requested.len(),
+            base + near_miss_count * 3,
+            "near-miss phase adds exactly gate/up/down per near-miss expert"
+        );
+
+        assert_eq!(
+            off_output, on_output,
+            "a purely speculative extra phase must never change the decode itself"
+        );
+        for request in &off_requested {
+            assert!(
+                on_requested.contains(request),
+                "turning near-miss prefetch on must not drop a genuinely required request"
+            );
+        }
+        let extra = on_requested.len() - off_requested.len();
+        assert_eq!(extra, near_miss_count * 3);
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -2070,7 +2488,7 @@ mod tests {
         let mut cache = DecodeCache::new(model.layers.len()).unwrap();
 
         let prefill = model
-            .forward_cached_chunk(&device, &source, &[0, 1], &mut cache, None)
+            .forward_cached_chunk(&device, &source, &[0, 1], &mut cache, None, false, None)
             .unwrap();
         let full_prefill = model.forward(&device, &source, &[0, 1]).unwrap();
         assert_eq!(
@@ -2101,7 +2519,7 @@ mod tests {
         let mut prefix = vec![0, 1];
         for &token in &[0, 1] {
             let cached = model
-                .forward_cached_chunk(&device, &source, &[token], &mut cache, None)
+                .forward_cached_chunk(&device, &source, &[token], &mut cache, None, false, None)
                 .unwrap();
             prefix.push(token);
             let recomputed = model.forward(&device, &source, &prefix).unwrap();
@@ -2161,7 +2579,15 @@ mod tests {
             };
             let mut cache = DecodeCache::new(model.layers.len()).unwrap();
             let error = model
-                .forward_cached_chunk(&device, &refusing_source, &[0, 1], &mut cache, None)
+                .forward_cached_chunk(
+                    &device,
+                    &refusing_source,
+                    &[0, 1],
+                    &mut cache,
+                    None,
+                    false,
+                    None,
+                )
                 .unwrap_err();
             assert!(format!("{error:#}").contains("injected tensor load failure"));
             assert_eq!(cache.n_positions, 0);
@@ -2170,7 +2596,15 @@ mod tests {
             }));
 
             let retried = model
-                .forward_cached_chunk(&device, &normal_source, &[0, 1], &mut cache, None)
+                .forward_cached_chunk(
+                    &device,
+                    &normal_source,
+                    &[0, 1],
+                    &mut cache,
+                    None,
+                    false,
+                    None,
+                )
                 .unwrap();
             let recomputed = model.forward(&device, &normal_source, &[0, 1]).unwrap();
             assert_eq!(
@@ -2200,7 +2634,9 @@ mod tests {
         let device = Cpu::new();
 
         let prompt = [0, 1];
-        let decoded = model.greedy_decode(&device, &source, &prompt, 3).unwrap();
+        let decoded = model
+            .greedy_decode(&device, &source, &prompt, 3, false)
+            .unwrap();
         assert_eq!(decoded.prompt_len, prompt.len());
         assert_eq!(decoded.tokens.len(), 5);
         assert_eq!(&decoded.tokens[..prompt.len()], &prompt);
@@ -2233,24 +2669,203 @@ mod tests {
         }
         assert!(decoded.logits_for_step(3).is_none());
 
-        let empty_decode = model.greedy_decode(&device, &source, &prompt, 0).unwrap();
+        let empty_decode = model
+            .greedy_decode(&device, &source, &prompt, 0, false)
+            .unwrap();
         assert_eq!(empty_decode.tokens, prompt);
         assert!(empty_decode.generated.is_empty());
         assert!(empty_decode.step_logits.is_empty());
 
         let boundary = model
-            .greedy_decode(&device, &source, &[0], model.cfg.context)
+            .greedy_decode(&device, &source, &[0], model.cfg.context, false)
             .unwrap();
         assert_eq!(boundary.tokens.len(), model.cfg.context + 1);
 
         let error = model
-            .greedy_decode(&device, &source, &[0], model.cfg.context + 1)
+            .greedy_decode(&device, &source, &[0], model.cfg.context + 1, false)
             .unwrap_err()
             .to_string();
         assert!(
             error.contains("exceeding checkpoint context"),
             "got: {error}"
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn incremental_generation_suppresses_a_matched_stop_token() {
+        let dir = tempdir("generation-stop");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint_layers(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let model = Qwen3Moe::load(&checkpoint).unwrap();
+        let device = Cpu::new();
+        let reference_source = ResidentSource::new(&checkpoint);
+        let stop_token = model
+            .greedy_decode(&device, &reference_source, &[0, 1], 1, false)
+            .unwrap()
+            .generated[0];
+
+        let source = RecordingSource::new(&checkpoint, None);
+        let mut emitted = Vec::new();
+        let output = model
+            .generate_greedy(
+                &device,
+                &source,
+                &[0, 1],
+                4,
+                &[stop_token],
+                false,
+                |token| {
+                    emitted.push(token);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        assert!(output.generated.is_empty());
+        assert!(emitted.is_empty(), "the stop token must not reach the sink");
+        assert_eq!(output.stop_token, Some(stop_token));
+        assert_eq!(output.finish_reason, GenerationFinishReason::StopToken);
+        assert_eq!(source.cancellations.load(Ordering::Relaxed), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn incremental_generation_emits_in_order_and_matches_greedy_decode() {
+        let dir = tempdir("generation-regression");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint_layers(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let model = Qwen3Moe::load(&checkpoint).unwrap();
+        let source = ResidentSource::new(&checkpoint);
+        let device = Cpu::new();
+        let prompt = [0, 1];
+
+        let reference = model
+            .greedy_decode(&device, &source, &prompt, 4, false)
+            .unwrap();
+        let mut emitted = Vec::new();
+        let output = model
+            .generate_greedy(&device, &source, &prompt, 4, &[], false, |token| {
+                emitted.push(token);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(output.generated, reference.generated);
+        assert_eq!(emitted, reference.generated, "callback order changed");
+        assert_eq!(output.generated.len(), 4, "maximum must be inclusive");
+        assert_eq!(output.stop_token, None);
+        assert_eq!(output.finish_reason, GenerationFinishReason::MaxNewTokens);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn incremental_generation_callback_failure_aborts_and_cancels_prefetch() {
+        let dir = tempdir("generation-callback-failure");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint_layers(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let model = Qwen3Moe::load(&checkpoint).unwrap();
+        let device = Cpu::new();
+        let reference_source = ResidentSource::new(&checkpoint);
+        let reference = model
+            .greedy_decode(&device, &reference_source, &[0, 1], 3, false)
+            .unwrap();
+        let source = RecordingSource::new(&checkpoint, None);
+        let mut seen = Vec::new();
+
+        let error = model
+            .generate_greedy(&device, &source, &[0, 1], 3, &[], true, |token| {
+                seen.push(token);
+                if seen.len() == 2 {
+                    bail!("synthetic sink cancellation");
+                }
+                Ok(())
+            })
+            .unwrap_err();
+
+        assert_eq!(seen, reference.generated[..2]);
+        let message = format!("{error:#}");
+        assert!(message.contains("emitting greedy token at step 1"));
+        assert!(message.contains("synthetic sink cancellation"));
+        assert_eq!(
+            source.cancellations.load(Ordering::Relaxed),
+            1,
+            "callback failure must cross the prefetch-cleanup boundary"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn incremental_generation_control_cancels_between_prefill_layers_without_text() {
+        let dir = tempdir("generation-control-cancellation");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint_layers(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let model = Qwen3Moe::load(&checkpoint).unwrap();
+        let source = RecordingSource::new(&checkpoint, None);
+        let mut checks = 0;
+        let mut emitted = Vec::new();
+
+        let error = model
+            .generate_greedy_controlled(
+                &Cpu::new(),
+                &source,
+                &[0, 1],
+                3,
+                &[],
+                false,
+                || {
+                    checks += 1;
+                    if checks == 3 {
+                        bail!("synthetic prefill cancellation");
+                    }
+                    Ok(())
+                },
+                |token| {
+                    emitted.push(token);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+
+        assert_eq!(checks, 3);
+        assert!(emitted.is_empty(), "control polls must not emit empty text");
+        let message = format!("{error:#}");
+        assert!(message.contains("cached transformer layer 1"), "{message}");
+        assert!(
+            message.contains("synthetic prefill cancellation"),
+            "{message}"
+        );
+        assert_eq!(source.cancellations.load(Ordering::Relaxed), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn incremental_generation_zero_max_emits_nothing() {
+        let dir = tempdir("generation-zero-max");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint(&path, true);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let model = Qwen3Moe::load(&checkpoint).unwrap();
+        let source = RecordingSource::new(&checkpoint, None);
+        let mut callback_count = 0;
+
+        let output = model
+            .generate_greedy(&Cpu::new(), &source, &[0], 0, &[0, 1], false, |_| {
+                callback_count += 1;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(output.generated.is_empty());
+        assert_eq!(output.stop_token, None);
+        assert_eq!(output.finish_reason, GenerationFinishReason::MaxNewTokens);
+        assert_eq!(callback_count, 0);
+        assert!(source.loads.lock().unwrap().is_empty());
+        assert_eq!(source.cancellations.load(Ordering::Relaxed), 1);
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -2265,9 +2880,11 @@ mod tests {
         let device = Cpu::new();
 
         let prompt = [0, 1];
-        let plain = model.greedy_decode(&device, &source, &prompt, 3).unwrap();
+        let plain = model
+            .greedy_decode(&device, &source, &prompt, 3, false)
+            .unwrap();
         let (traced, route_trace) = model
-            .greedy_decode_with_trace(&device, &source, &prompt, 3)
+            .greedy_decode_with_trace(&device, &source, &prompt, 3, false)
             .unwrap();
 
         assert_eq!(
@@ -2275,17 +2892,31 @@ mod tests {
             "collecting a trace must not change the decode itself"
         );
         assert_eq!(route_trace.len(), 3, "one entry per decode step");
+        let expected_near_miss_len =
+            NEAR_MISS_WINDOW.min(model.cfg.n_experts.saturating_sub(model.cfg.n_experts_used));
         for step_routes in &route_trace {
             assert_eq!(step_routes.len(), model.layers.len());
             for (layer_index, route) in step_routes.iter().enumerate() {
                 assert_eq!(route.layer, layer_index);
                 assert_eq!(route.experts.len(), model.cfg.n_experts_used);
                 assert!(route.experts.iter().all(|&e| e < model.cfg.n_experts));
+                assert_eq!(route.near_miss_experts.len(), expected_near_miss_len);
+                assert!(route
+                    .near_miss_experts
+                    .iter()
+                    .all(|&e| e < model.cfg.n_experts));
+                assert!(
+                    route
+                        .near_miss_experts
+                        .iter()
+                        .all(|e| !route.experts.contains(e)),
+                    "near-miss experts must never overlap the actual selection"
+                );
             }
         }
 
         let empty = model
-            .greedy_decode_with_trace(&device, &source, &prompt, 0)
+            .greedy_decode_with_trace(&device, &source, &prompt, 0, false)
             .unwrap();
         assert!(empty.1.is_empty(), "zero new tokens trace nothing");
         std::fs::remove_dir_all(dir).ok();
@@ -2302,9 +2933,11 @@ mod tests {
         let device = Cpu::new();
 
         let prompt = [0, 1];
-        let plain = model.greedy_decode(&device, &source, &prompt, 3).unwrap();
+        let plain = model
+            .greedy_decode(&device, &source, &prompt, 3, false)
+            .unwrap();
         let (timed, step_durations) = model
-            .greedy_decode_with_step_timings(&device, &source, &prompt, 3)
+            .greedy_decode_with_step_timings(&device, &source, &prompt, 3, false)
             .unwrap();
 
         assert_eq!(
@@ -2314,7 +2947,7 @@ mod tests {
         assert_eq!(step_durations.len(), 3, "one duration per decode step");
 
         let empty = model
-            .greedy_decode_with_step_timings(&device, &source, &prompt, 0)
+            .greedy_decode_with_step_timings(&device, &source, &prompt, 0, false)
             .unwrap();
         assert!(empty.1.is_empty(), "zero new tokens time nothing");
         std::fs::remove_dir_all(dir).ok();
@@ -2337,10 +2970,17 @@ mod tests {
         let prefetched = StreamingSource::new(checkpoint, prefetch_config).unwrap();
         let device = Cpu::new();
 
-        let expected = model.greedy_decode(&device, &resident, &[0, 1], 3).unwrap();
-        let actual = model.greedy_decode(&device, &streamed, &[0, 1], 3).unwrap();
+        let expected = model
+            .greedy_decode(&device, &resident, &[0, 1], 3, false)
+            .unwrap();
+        let actual = model
+            .greedy_decode(&device, &streamed, &[0, 1], 3, false)
+            .unwrap();
+        // near_miss_prefetch=true here (unlike the two calls above): proves the
+        // speculative phase composes with the worker pool over a real streaming source
+        // and still lands on the exact same bytes -- a wrong guess must never surface.
         let prefetched_actual = model
-            .greedy_decode(&device, &prefetched, &[0, 1], 3)
+            .greedy_decode(&device, &prefetched, &[0, 1], 3, true)
             .unwrap();
 
         assert_eq!(actual, expected);
@@ -2457,6 +3097,33 @@ mod tests {
         assert!(model.greedy_decode_buffer_bytes(0, 1).is_err());
         assert!(model
             .greedy_decode_buffer_bytes(1, model.cfg.context + 1)
+            .is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn generation_buffer_bound_omits_only_retained_logits_history() {
+        let dir = tempdir("generation-memory");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint_layers(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let model = Qwen3Moe::load(&checkpoint).unwrap();
+
+        let prompt_tokens = 4;
+        let max_new_tokens = 4;
+        let decode = model
+            .greedy_decode_buffer_bytes(prompt_tokens, max_new_tokens)
+            .unwrap();
+        let generate = model
+            .greedy_generate_buffer_bytes(prompt_tokens, max_new_tokens)
+            .unwrap();
+        let retained_logits = u64::try_from(max_new_tokens * model.cfg.vocab).unwrap()
+            * u64::try_from(std::mem::size_of::<f32>()).unwrap();
+        assert_eq!(decode - generate, retained_logits);
+        assert!(generate > 0);
+        assert!(model.greedy_generate_buffer_bytes(0, 1).is_err());
+        assert!(model
+            .greedy_generate_buffer_bytes(1, model.cfg.context + 1)
             .is_err());
         std::fs::remove_dir_all(dir).ok();
     }

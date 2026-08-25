@@ -36,7 +36,9 @@ use beholdd_format::{CheckpointId, Gguf, GgufTensor};
 
 mod forward;
 
-pub use forward::{BlockOutput, DecodeOutput, ForwardOutput, StepRoute};
+pub use forward::{
+    BlockOutput, DecodeOutput, ForwardOutput, GenerateOutput, GenerationFinishReason, StepRoute,
+};
 
 /// Weight-memory facts needed to plan exact streaming without loading tensor payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -561,6 +563,31 @@ impl Qwen3Moe {
         )?; // stable-top-k sort indices retain expert-count capacity
 
         u64::try_from(bytes).context("decode buffer byte bound does not fit u64")
+    }
+
+    /// Conservative logical bytes used by [`Qwen3Moe::generate_greedy`] buffers.
+    ///
+    /// This has the same scope and context checks as
+    /// [`Qwen3Moe::greedy_decode_buffer_bytes`], except that incremental generation does
+    /// not retain `max_new_tokens * vocabulary` logits. The decode bound's full token-ID
+    /// allowance remains in this estimate to cover the generated IDs plus transient
+    /// [`crate::ForwardOutput`] token vectors conservatively. Callback-owned storage is
+    /// outside the model allocation and must be budgeted by its caller.
+    pub fn greedy_generate_buffer_bytes(
+        &self,
+        prompt_tokens: usize,
+        max_new_tokens: usize,
+    ) -> Result<u64> {
+        let decode_bytes = self.greedy_decode_buffer_bytes(prompt_tokens, max_new_tokens)?;
+        let retained_logits_bytes = (max_new_tokens as u128)
+            .checked_mul(self.cfg.vocab as u128)
+            .and_then(|elements| elements.checked_mul(std::mem::size_of::<f32>() as u128))
+            .context("generation logit-history byte count overflows")?;
+        let retained_logits_bytes = u64::try_from(retained_logits_bytes)
+            .context("generation logit-history bytes do not fit u64")?;
+        decode_bytes
+            .checked_sub(retained_logits_bytes)
+            .context("generation buffer bound exceeds decode buffer bound")
     }
 
     /// Bind every tensor, checking each against the shape the config implies.

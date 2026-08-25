@@ -62,7 +62,7 @@ fn main() -> Result<()> {
 
     let decode_started = std::time::Instant::now();
     let (output, route_trace) =
-        model.greedy_decode_with_trace(&device, &weights, &prompt, max_new_tokens)?;
+        model.greedy_decode_with_trace(&device, &weights, &prompt, max_new_tokens, false)?;
     let decode_elapsed = decode_started.elapsed().as_secs_f64();
     eprintln!(
         "decoded in {decode_elapsed:.1}s ({:.3}s/token)",
@@ -77,7 +77,7 @@ fn main() -> Result<()> {
     let file =
         File::create(&trace_path).with_context(|| format!("creating trace output {trace_path}"))?;
     let mut out = BufWriter::new(file);
-    writeln!(out, "step\ttoken_id\tlayer\texperts")?;
+    writeln!(out, "step\ttoken_id\tlayer\texperts\tnear_miss")?;
     for (step, step_routes) in route_trace.iter().enumerate() {
         // route_trace[0] is the last prompt position; route_trace[i>0] is generated[i-1] --
         // see Qwen3Moe::greedy_decode_with_trace.
@@ -88,11 +88,17 @@ fn main() -> Result<()> {
         };
         for route in step_routes {
             let experts: Vec<String> = route.experts.iter().map(usize::to_string).collect();
+            let near_miss: Vec<String> = route
+                .near_miss_experts
+                .iter()
+                .map(usize::to_string)
+                .collect();
             writeln!(
                 out,
-                "{step}\t{token_id}\t{}\t{}",
+                "{step}\t{token_id}\t{}\t{}\t{}",
                 route.layer,
-                experts.join(",")
+                experts.join(","),
+                near_miss.join(",")
             )?;
         }
     }
