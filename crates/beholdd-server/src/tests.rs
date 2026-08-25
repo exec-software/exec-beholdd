@@ -80,6 +80,7 @@ struct CancellationRuntime {
     entered: Arc<Notify>,
     gate: Arc<(Mutex<bool>, Condvar)>,
     cancelled: Arc<AtomicBool>,
+    control_polls: Arc<AtomicUsize>,
     text_emitted: Arc<AtomicBool>,
     finished: Arc<Notify>,
 }
@@ -98,10 +99,16 @@ impl CancellationRuntime {
         }
         drop(open);
 
-        if let Err(error) = control() {
-            self.cancelled.store(true, Ordering::Release);
-            self.finished.notify_one();
-            return Err(error);
+        // Keep inference in a synthetic prefill phase so tests can disconnect either
+        // before the first control boundary or after several successful boundaries.
+        for _ in 0..200 {
+            self.control_polls.fetch_add(1, Ordering::AcqRel);
+            if let Err(error) = control() {
+                self.cancelled.store(true, Ordering::Release);
+                self.finished.notify_one();
+                return Err(error);
+            }
+            thread::sleep(Duration::from_millis(5));
         }
         let mut callback = Ok(());
         for _ in 0..200 {
@@ -334,12 +341,14 @@ async fn dropping_nonstream_request_cancels_at_a_progress_boundary_without_text(
     let entered = Arc::new(Notify::new());
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let cancelled = Arc::new(AtomicBool::new(false));
+    let control_polls = Arc::new(AtomicUsize::new(0));
     let text_emitted = Arc::new(AtomicBool::new(false));
     let finished = Arc::new(Notify::new());
     let runtime = Arc::new(CancellationRuntime {
         entered: entered.clone(),
         gate: gate.clone(),
         cancelled: cancelled.clone(),
+        control_polls,
         text_emitted: text_emitted.clone(),
         finished: finished.clone(),
     });
@@ -374,6 +383,64 @@ async fn dropping_nonstream_request_cancels_at_a_progress_boundary_without_text(
     assert!(
         !text_emitted.load(Ordering::Acquire),
         "serving control cancellation was converted into a text callback"
+    );
+}
+
+#[tokio::test]
+async fn delayed_nonstream_disconnect_cancels_after_successful_progress_boundaries() {
+    let entered = Arc::new(Notify::new());
+    let gate = Arc::new((Mutex::new(true), Condvar::new()));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let control_polls = Arc::new(AtomicUsize::new(0));
+    let text_emitted = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(Notify::new());
+    let runtime = Arc::new(CancellationRuntime {
+        entered: entered.clone(),
+        gate,
+        cancelled: cancelled.clone(),
+        control_polls: control_polls.clone(),
+        text_emitted: text_emitted.clone(),
+        finished: finished.clone(),
+    });
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(super::serve(listener, runtime));
+    let body = completion_request(json!({})).to_string();
+    let wire = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut connection = TcpStream::connect(address).unwrap();
+    connection.write_all(wire.as_bytes()).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .expect("generation did not start");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while control_polls.load(Ordering::Acquire) < 10 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("generation did not cross repeated control boundaries");
+    assert!(!cancelled.load(Ordering::Acquire));
+
+    // This models a headers-timeout client: the request remains connected while native
+    // work is active, then closes before the non-streaming response headers exist.
+    drop(connection);
+    tokio::time::timeout(Duration::from_secs(2), finished.notified())
+        .await
+        .expect("delayed disconnect did not stop generation");
+    server.abort();
+    let _ = server.await;
+
+    assert!(cancelled.load(Ordering::Acquire));
+    assert!(control_polls.load(Ordering::Acquire) >= 10);
+    assert!(
+        !text_emitted.load(Ordering::Acquire),
+        "delayed serving-control cancellation was converted into a text callback"
     );
 }
 
