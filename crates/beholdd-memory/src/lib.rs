@@ -875,6 +875,8 @@ struct CacheState {
     prefetch_queue: VecDeque<Arc<Flight>>,
     pinning_closed: bool,
     shutdown: bool,
+    #[cfg(feature = "test-fault-injection")]
+    terminate_workers_for_test: bool,
     clock: u64,
     next_generation: u64,
     requests: u64,
@@ -1244,6 +1246,10 @@ fn prefetch_worker(
                 Err(_) => return,
             };
             loop {
+                #[cfg(feature = "test-fault-injection")]
+                if state.terminate_workers_for_test {
+                    return;
+                }
                 if state.shutdown {
                     return;
                 }
@@ -1465,6 +1471,84 @@ impl StreamingSource {
             .lock()
             .map_err(|_| anyhow!("streaming weight-cache lock is poisoned"))?;
         Ok(state.stats())
+    }
+
+    /// Probe whether this source can still serve requests.
+    ///
+    /// This checks the live cache state and every configured prefetch worker rather than
+    /// trusting the fact that construction once succeeded. A source with no prefetch
+    /// workers is healthy when its cache lock is usable; a configured worker that has
+    /// exited is a failed source even if foreground reads could otherwise continue.
+    pub fn probe(&self) -> Result<()> {
+        let state = self
+            .shared
+            .cache
+            .lock()
+            .map_err(|_| anyhow!("streaming weight-cache lock is poisoned"))?;
+        if state.shutdown {
+            return Err(anyhow!("streaming weight source is shutting down"));
+        }
+        drop(state);
+
+        let stopped = self
+            .workers
+            .iter()
+            .filter(|worker| worker.is_finished())
+            .count();
+        if stopped != 0 {
+            return Err(anyhow!(
+                "{stopped} of {} checkpoint-prefetch worker(s) exited",
+                self.workers.len()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Stop every real prefetch worker while leaving this source published for probing.
+    ///
+    /// This exists only under the non-default `test-fault-injection` feature. It is the
+    /// narrow fault seam for the M3.3 registry gate: production builds have no callable
+    /// worker-stop control, and HTTP never enables or exposes this feature. The method
+    /// uses a separate test-only flag rather than the source's normal `shutdown` state,
+    /// then waits until every worker handle reports completion. A successful return
+    /// therefore proves that a subsequent failed liveness probe detects the exited real
+    /// worker rather than merely detecting a requested source shutdown.
+    #[cfg(feature = "test-fault-injection")]
+    #[doc(hidden)]
+    pub fn terminate_prefetch_workers_for_test(&self, timeout: Duration) -> Result<usize> {
+        if self.workers.is_empty() {
+            return Err(anyhow!(
+                "test fault injection requires at least one checkpoint-prefetch worker"
+            ));
+        }
+        let mut state = self
+            .shared
+            .cache
+            .lock()
+            .map_err(|_| anyhow!("streaming weight-cache lock is poisoned"))?;
+        state.terminate_workers_for_test = true;
+        self.shared.worker_wake.notify_all();
+        drop(state);
+
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .context("test worker-termination deadline overflows")?;
+        while self.workers.iter().any(|worker| !worker.is_finished()) {
+            let now = Instant::now();
+            if now >= deadline {
+                let running = self
+                    .workers
+                    .iter()
+                    .filter(|worker| !worker.is_finished())
+                    .count();
+                return Err(anyhow!(
+                    "{running} of {} checkpoint-prefetch worker(s) did not exit within {timeout:?}",
+                    self.workers.len()
+                ));
+            }
+            thread::sleep(Duration::from_millis(1).min(deadline - now));
+        }
+        Ok(self.workers.len())
     }
 
     /// Cancel speculative work, wait for the worker's current positional read, and
@@ -2855,6 +2939,26 @@ mod tests {
             .unwrap()
             .with_prefetch(1, 1, 1)
             .is_err());
+    }
+
+    #[test]
+    fn streaming_probe_observes_live_and_stopped_workers() {
+        let dir = tmpdir("streaming-probe");
+        let path = dir.join("m.gguf");
+        write_fixture(&path);
+        let checkpoint = Arc::new(Gguf::open(&path).unwrap());
+        let config = CacheConfig::new(0, 0)
+            .unwrap()
+            .with_prefetch(8, 1, 1)
+            .unwrap();
+        let mut source = StreamingSource::new(checkpoint, config).unwrap();
+
+        source.probe().unwrap();
+        source.stop_workers().unwrap();
+        assert!(source.probe().is_err());
+
+        drop(source);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
