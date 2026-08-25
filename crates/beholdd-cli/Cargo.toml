@@ -5,8 +5,13 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[[bin]]
+name = "beholdd"
+path = "src/main.rs"
+
 [dependencies]
 anyhow.workspace = true
 thiserror.workspace = true
 beholdd-runtime = { path = "../beholdd-runtime" }
 beholdd-server = { path = "../beholdd-server" }
+tokio = { version = "=1.52.3", features = ["macros", "net", "rt-multi-thread"] }

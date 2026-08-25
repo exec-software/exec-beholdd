@@ -1,0 +1,627 @@
+use std::io::Write;
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
+use axum::response::Response;
+use beholdd_runtime::{FinishReason, GenerateRequest, Generation, InferenceRuntime, ModelInfo};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tokio::sync::Notify;
+use tower::ServiceExt;
+
+use super::{router, DEFAULT_MAX_TOKENS, MAX_TOKENS};
+
+struct FakeRuntime {
+    model: ModelInfo,
+    generation: Generation,
+    chunks: Vec<String>,
+    requests: Mutex<Vec<GenerateRequest>>,
+    gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+}
+
+impl FakeRuntime {
+    fn new(text: &str, chunks: &[&str]) -> Self {
+        Self {
+            model: ModelInfo {
+                id: "qwen-test".to_owned(),
+                loaded: true,
+            },
+            generation: Generation {
+                text: text.to_owned(),
+                token_ids: vec![1, 2],
+                prompt_tokens: 7,
+                completion_tokens: 2,
+                finish_reason: FinishReason::Stop,
+            },
+            chunks: chunks.iter().map(|chunk| (*chunk).to_owned()).collect(),
+            requests: Mutex::new(Vec::new()),
+            gate: None,
+        }
+    }
+
+    fn gated(text: &str, gate: Arc<(Mutex<bool>, Condvar)>) -> Self {
+        let mut runtime = Self::new(text, &[text]);
+        runtime.gate = Some(gate);
+        runtime
+    }
+}
+
+impl InferenceRuntime for FakeRuntime {
+    fn models(&self) -> anyhow::Result<Vec<ModelInfo>> {
+        Ok(vec![self.model.clone()])
+    }
+
+    fn generate(
+        &self,
+        request: GenerateRequest,
+        on_text: &mut (dyn FnMut(&str) -> anyhow::Result<()> + Send),
+    ) -> anyhow::Result<Generation> {
+        self.requests.lock().unwrap().push(request);
+        if let Some(gate) = &self.gate {
+            let (lock, ready) = &**gate;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = ready.wait(open).unwrap();
+            }
+        }
+        for chunk in &self.chunks {
+            on_text(chunk)?;
+        }
+        Ok(self.generation.clone())
+    }
+}
+
+struct CancellationRuntime {
+    entered: Arc<Notify>,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+    cancelled: Arc<AtomicBool>,
+    text_emitted: Arc<AtomicBool>,
+    finished: Arc<Notify>,
+}
+
+impl CancellationRuntime {
+    fn run(
+        &self,
+        control: &mut (dyn FnMut() -> anyhow::Result<()> + Send),
+        on_text: &mut (dyn FnMut(&str) -> anyhow::Result<()> + Send),
+    ) -> anyhow::Result<Generation> {
+        self.entered.notify_one();
+        let (lock, ready) = &*self.gate;
+        let mut open = lock.lock().unwrap();
+        while !*open {
+            open = ready.wait(open).unwrap();
+        }
+        drop(open);
+
+        if let Err(error) = control() {
+            self.cancelled.store(true, Ordering::Release);
+            self.finished.notify_one();
+            return Err(error);
+        }
+        let mut callback = Ok(());
+        for _ in 0..200 {
+            self.text_emitted.store(true, Ordering::Release);
+            callback = on_text("late token");
+            if callback.is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.cancelled.store(callback.is_err(), Ordering::Release);
+        self.finished.notify_one();
+        callback?;
+        Ok(Generation {
+            text: "late token".to_owned(),
+            token_ids: vec![1],
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            finish_reason: FinishReason::Stop,
+        })
+    }
+}
+
+impl InferenceRuntime for CancellationRuntime {
+    fn models(&self) -> anyhow::Result<Vec<ModelInfo>> {
+        Ok(vec![ModelInfo {
+            id: "qwen-test".to_owned(),
+            loaded: true,
+        }])
+    }
+
+    fn generate(
+        &self,
+        _request: GenerateRequest,
+        on_text: &mut (dyn FnMut(&str) -> anyhow::Result<()> + Send),
+    ) -> anyhow::Result<Generation> {
+        self.run(&mut || Ok(()), on_text)
+    }
+
+    fn generate_controlled(
+        &self,
+        _request: GenerateRequest,
+        control: &mut (dyn FnMut() -> anyhow::Result<()> + Send),
+        on_text: &mut (dyn FnMut(&str) -> anyhow::Result<()> + Send),
+    ) -> anyhow::Result<Generation> {
+        self.run(control, on_text)
+    }
+}
+
+struct PanicRuntime;
+
+impl InferenceRuntime for PanicRuntime {
+    fn models(&self) -> anyhow::Result<Vec<ModelInfo>> {
+        Ok(vec![ModelInfo {
+            id: "qwen-test".to_owned(),
+            loaded: true,
+        }])
+    }
+
+    fn generate(
+        &self,
+        _request: GenerateRequest,
+        _on_text: &mut (dyn FnMut(&str) -> anyhow::Result<()> + Send),
+    ) -> anyhow::Result<Generation> {
+        panic!("synthetic inference panic")
+    }
+}
+
+struct AdmissionRuntime {
+    entered: Arc<Notify>,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+    calls: AtomicUsize,
+}
+
+impl InferenceRuntime for AdmissionRuntime {
+    fn models(&self) -> anyhow::Result<Vec<ModelInfo>> {
+        Ok(vec![ModelInfo {
+            id: "qwen-test".to_owned(),
+            loaded: false,
+        }])
+    }
+
+    fn generate(
+        &self,
+        _request: GenerateRequest,
+        on_text: &mut (dyn FnMut(&str) -> anyhow::Result<()> + Send),
+    ) -> anyhow::Result<Generation> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        self.entered.notify_one();
+        let (lock, ready) = &*self.gate;
+        let mut open = lock.lock().unwrap();
+        while !*open {
+            open = ready.wait(open).unwrap();
+        }
+        drop(open);
+        on_text("ok")?;
+        Ok(Generation {
+            text: "ok".to_owned(),
+            token_ids: vec![1],
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            finish_reason: FinishReason::Stop,
+        })
+    }
+}
+
+fn admission_runtime() -> (Arc<AdmissionRuntime>, Arc<(Mutex<bool>, Condvar)>) {
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    (
+        Arc::new(AdmissionRuntime {
+            entered: Arc::new(Notify::new()),
+            gate: Arc::clone(&gate),
+            calls: AtomicUsize::new(0),
+        }),
+        gate,
+    )
+}
+
+fn open_gate(gate: &Arc<(Mutex<bool>, Condvar)>) {
+    let (lock, ready) = &**gate;
+    *lock.lock().unwrap() = true;
+    ready.notify_all();
+}
+
+fn request(method: Method, uri: &str, body: Value) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn completion_request(extra: Value) -> Value {
+    let mut base = json!({
+        "model": "qwen-test",
+        "messages": [{"role": "user", "content": "Hello"}]
+    });
+    base.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    base
+}
+
+fn write_tool() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Write a file",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                    "overwrite": {"type": "boolean"}
+                },
+                "required": ["path", "content"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+async fn body_json(response: Response) -> Value {
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn body_text(response: Response) -> String {
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn health_and_models_have_stable_openai_shapes() {
+    let runtime = Arc::new(FakeRuntime::new("ok", &["ok"]));
+    let app = router(runtime);
+
+    let health_response = app
+        .clone()
+        .oneshot(request(Method::GET, "/health", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(health_response.status(), StatusCode::OK);
+    assert_eq!(body_json(health_response).await, json!({"status":"ok"}));
+
+    let models_response = app
+        .oneshot(request(Method::GET, "/v1/models", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(models_response.status(), StatusCode::OK);
+    let models = body_json(models_response).await;
+    assert_eq!(models["object"], "list");
+    assert_eq!(models["data"][0]["id"], "qwen-test");
+    assert_eq!(models["data"][0]["loaded"], true);
+    assert!(models["data"][0].get("path").is_none());
+}
+
+#[tokio::test]
+async fn nonstream_completion_has_usage_and_renders_qwen_prompt() {
+    let runtime = Arc::new(FakeRuntime::new("Hello back", &["Hello ", "back"]));
+    let app = router(runtime.clone());
+    let response = app
+        .oneshot(request(
+            Method::POST,
+            "/v1/chat/completions",
+            completion_request(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["object"], "chat.completion");
+    assert_eq!(body["choices"][0]["message"]["role"], "assistant");
+    assert_eq!(body["choices"][0]["message"]["content"], "Hello back");
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+    assert_eq!(body["usage"]["total_tokens"], 9);
+
+    let requests = runtime.requests.lock().unwrap();
+    assert_eq!(requests[0].max_new_tokens, DEFAULT_MAX_TOKENS);
+    assert_eq!(
+        requests[0].prompt,
+        "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n"
+    );
+}
+
+#[tokio::test]
+async fn dropping_nonstream_request_cancels_at_a_progress_boundary_without_text() {
+    let entered = Arc::new(Notify::new());
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let text_emitted = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(Notify::new());
+    let runtime = Arc::new(CancellationRuntime {
+        entered: entered.clone(),
+        gate: gate.clone(),
+        cancelled: cancelled.clone(),
+        text_emitted: text_emitted.clone(),
+        finished: finished.clone(),
+    });
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(super::serve(listener, runtime));
+    let body = completion_request(json!({})).to_string();
+    let wire = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut connection = TcpStream::connect(address).unwrap();
+    connection.write_all(wire.as_bytes()).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .expect("generation did not start");
+    drop(connection);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let (lock, ready) = &*gate;
+    *lock.lock().unwrap() = true;
+    ready.notify_all();
+    tokio::time::timeout(Duration::from_secs(2), finished.notified())
+        .await
+        .expect("cancelled generation did not stop");
+    server.abort();
+    let _ = server.await;
+    assert!(cancelled.load(Ordering::Acquire));
+    assert!(
+        !text_emitted.load(Ordering::Acquire),
+        "serving control cancellation was converted into a text callback"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_waits_asynchronously_before_starting_a_second_generation() {
+    let (runtime, gate) = admission_runtime();
+    let app = router(runtime.clone());
+    let first = tokio::spawn(app.clone().oneshot(request(
+        Method::POST,
+        "/v1/chat/completions",
+        completion_request(json!({})),
+    )));
+    tokio::time::timeout(Duration::from_secs(1), runtime.entered.notified())
+        .await
+        .expect("first generation did not enter the runtime");
+
+    let second = tokio::spawn(app.oneshot(request(
+        Method::POST,
+        "/v1/chat/completions",
+        completion_request(json!({})),
+    )));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        runtime.calls.load(Ordering::Acquire),
+        1,
+        "a queued request entered the runtime before admission was released"
+    );
+
+    open_gate(&gate);
+    let first = tokio::time::timeout(Duration::from_secs(1), first)
+        .await
+        .expect("first response did not finish")
+        .unwrap()
+        .unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(1), second)
+        .await
+        .expect("second response did not finish")
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(second.status(), StatusCode::OK);
+    assert_eq!(runtime.calls.load(Ordering::Acquire), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnected_queued_sse_never_enters_native_inference() {
+    let (runtime, gate) = admission_runtime();
+    let app = router(runtime.clone());
+    let first = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/v1/chat/completions",
+            completion_request(json!({"stream": true})),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), runtime.entered.notified())
+        .await
+        .expect("first SSE generation did not enter the runtime");
+
+    let queued = app
+        .oneshot(request(
+            Method::POST,
+            "/v1/chat/completions",
+            completion_request(json!({"stream": true})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(runtime.calls.load(Ordering::Acquire), 1);
+    drop(queued);
+
+    open_gate(&gate);
+    let body = tokio::time::timeout(Duration::from_secs(1), body_text(first))
+        .await
+        .expect("admitted SSE response did not finish");
+    assert!(body.contains("data: [DONE]"));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        runtime.calls.load(Ordering::Acquire),
+        1,
+        "the disconnected queued stream started native inference"
+    );
+}
+
+#[tokio::test]
+async fn strict_request_errors_use_openai_error_envelopes() {
+    let runtime = Arc::new(FakeRuntime::new("unused", &["unused"]));
+    let app = router(runtime);
+    for (body, status, code) in [
+        (
+            completion_request(json!({"temperature": 0.2})),
+            StatusCode::BAD_REQUEST,
+            "unsupported_value",
+        ),
+        (
+            completion_request(json!({"max_tokens": MAX_TOKENS + 1})),
+            StatusCode::BAD_REQUEST,
+            "invalid_value",
+        ),
+        (
+            completion_request(json!({"unknown_field": true})),
+            StatusCode::BAD_REQUEST,
+            "invalid_json",
+        ),
+        (
+            json!({"model":"missing", "messages":[{"role":"user","content":"x"}]}),
+            StatusCode::NOT_FOUND,
+            "model_not_found",
+        ),
+        (
+            json!({"model":"qwen-test", "messages":[{
+                "role":"user", "content":[{"type":"text", "text":"x"}]
+            }]}),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request(Method::POST, "/v1/chat/completions", body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["code"], code);
+        assert!(body["error"]["message"].is_string());
+    }
+}
+
+#[tokio::test]
+async fn nonstream_tool_call_is_translated_and_malformed_xml_is_an_error() {
+    let native = "<tool_call>\n<function=write_file>\n\
+        <parameter=path>\nsrc/main.rs\n</parameter>\n\
+        <parameter=content>\nfn main() {}\n</parameter>\n\
+        <parameter=overwrite>\ntrue\n</parameter>\n\
+        </function>\n</tool_call>";
+    let runtime = Arc::new(FakeRuntime::new(native, &[native]));
+    let app = router(runtime);
+    let response = app
+        .oneshot(request(
+            Method::POST,
+            "/v1/chat/completions",
+            completion_request(json!({"tools":[write_tool()]})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+    let call = &body["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(call["function"]["name"], "write_file");
+    let arguments: Value =
+        serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        arguments,
+        json!({"path":"src/main.rs", "content":"fn main() {}", "overwrite":true})
+    );
+
+    let malformed = Arc::new(FakeRuntime::new(
+        "<tool_call><function=write_file>",
+        &["<tool_call><function=write_file>"],
+    ));
+    let response = router(malformed)
+        .oneshot(request(
+            Method::POST,
+            "/v1/chat/completions",
+            completion_request(json!({"tools":[write_tool()]})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "tool_call_parse_error");
+    assert!(body.get("choices").is_none());
+}
+
+#[tokio::test]
+async fn text_sse_returns_headers_before_generation_and_ends_with_done() {
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let runtime = Arc::new(FakeRuntime::gated("héllo", gate.clone()));
+    let app = router(runtime);
+    let response_result = tokio::time::timeout(
+        Duration::from_millis(100),
+        app.oneshot(request(
+            Method::POST,
+            "/v1/chat/completions",
+            completion_request(json!({"stream":true})),
+        )),
+    )
+    .await;
+    if response_result.is_err() {
+        let (lock, ready) = &*gate;
+        *lock.lock().unwrap() = true;
+        ready.notify_all();
+        panic!("streaming handler waited for generation before returning headers");
+    }
+    let response = response_result.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers()[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .starts_with("text/event-stream"));
+    let (lock, ready) = &*gate;
+    *lock.lock().unwrap() = true;
+    ready.notify_all();
+    let body = body_text(response).await;
+    assert!(body.contains("\"role\":\"assistant\""));
+    assert!(body.contains("héllo"));
+    assert!(body.contains("\"finish_reason\":\"stop\""));
+    assert!(body.contains("data: [DONE]"));
+}
+
+#[tokio::test]
+async fn tool_sse_buffers_native_xml_and_emits_openai_delta() {
+    let native = "<tool_call>\n<function=write_file>\n\
+        <parameter=path>\nx\n</parameter>\n\
+        <parameter=content>\ny\n</parameter>\n\
+        </function>\n</tool_call>";
+    let runtime = Arc::new(FakeRuntime::new(native, &["<tool_", "call>", native]));
+    let response = router(runtime)
+        .oneshot(request(
+            Method::POST,
+            "/v1/chat/completions",
+            completion_request(json!({"stream":true, "tools":[write_tool()]})),
+        ))
+        .await
+        .unwrap();
+    let body = body_text(response).await;
+    assert!(!body.contains("<tool_call>"));
+    assert!(body.contains("\"tool_calls\""));
+    assert!(body.contains("\"name\":\"write_file\""));
+    assert!(body.contains("\"finish_reason\":\"tool_calls\""));
+    assert!(body.contains("data: [DONE]"));
+}
+
+#[tokio::test]
+async fn streaming_worker_panic_emits_an_error_without_panicking_the_watcher() {
+    let response = router(Arc::new(PanicRuntime))
+        .oneshot(request(
+            Method::POST,
+            "/v1/chat/completions",
+            completion_request(json!({"stream":true})),
+        ))
+        .await
+        .unwrap();
+    let body = body_text(response).await;
+    assert!(body.contains("event: error"));
+    assert!(body.contains("\"error\""));
+    assert!(!body.contains("data: [DONE]"));
+}

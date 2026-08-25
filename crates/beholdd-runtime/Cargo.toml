@@ -5,10 +5,16 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+test-fault-injection = ["beholdd-memory/test-fault-injection"]
+
 [dependencies]
 anyhow.workspace = true
 thiserror.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true
 beholdd-core = { path = "../beholdd-core" }
+beholdd-format = { path = "../beholdd-format" }
 beholdd-model = { path = "../beholdd-model" }
 beholdd-memory = { path = "../beholdd-memory" }
 beholdd-backend = { path = "../beholdd-backend" }

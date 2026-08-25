@@ -325,6 +325,25 @@ within a second.
 **Gate M3.4** — `beholdd-embed` runs the same prompt in-process with no port open, and
 gets the same tokens as the server.
 
+> **M3 validation status (2026-08-25).**
+>
+> - **M3.1: native half passed; product-client smoke pending.** A guarded release server
+>   streamed a real Qwen3-Coder response with an assistant-role delta, UTF-8 content,
+>   terminal finish reason, keepalives, and `[DONE]`. The final Stringboard-driven live
+>   smoke remains before declaring the consumer half passed.
+> - **M3.2: translation passed; execution/replay pending.** The real checkpoint accepted
+>   a `write_file` JSON schema and returned a validated OpenAI `tool_calls` envelope with
+>   no native XML leak. Metadata-free tests cover replay and malformed calls; the final
+>   client-driven tool execution and response replay remain.
+> - **M3.3: PASSED.** A feature-gated test publishes a real streaming source through
+>   `NativeRuntime`, terminates its actual prefetch worker without setting normal source
+>   shutdown, and observes `loaded: false` through the public registry within one second.
+>   The test performs zero payload reads and exposes no production fault endpoint.
+> - **M3.4: PASSED.** A guarded release test ran the same one-token prompt through one
+>   shared `NativeRuntime` in process and through the HTTP router. Both returned token ID
+>   `9707` (`Hello`) with identical usage and finish metadata. The run stayed below its
+>   48 GiB no-swap cgroup and thermal limits.
+
 ---
 
 ## M4 — Vulkan

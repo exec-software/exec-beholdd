@@ -10,7 +10,9 @@ Developed in-house, for in-house use: daily development work both local and host
 embedded in game projects, and as the substrate for our transformer research and for Liz.
 Intended to be open-sourced once it has earned it.
 
-**Status: M2 in progress.** The storage formats and CPU arithmetic are implemented; one
+**Status: M3 native serving is implemented; final product-client validation is in progress.**
+The storage formats and CPU arithmetic
+are implemented; one
 real Qwen3-MoE block agrees with an independent f64 oracle to 8.56e-7 relative L2, and the
 full 48-layer model greedily decodes coherent text with incremental KV caches. Exact-byte
 streaming now has bounded cyclic/demand caches, checked fit planning, cgroup-aware memory
@@ -24,8 +26,13 @@ several-times-larger-than-physical-RAM gate. Streamed and resident execution are
 byte-identical on the 30B checkpoint. The
 [model-agnostic streaming program](docs/research/model-streaming.md) now has its Qwen
 baseline; Kimi K3 (2.8T parameters, a 1.56 TB checkpoint) is the next stress target for the
-same substrate, not a separate implementation. Nothing here serves traffic yet; the
-previous generation (`exec-bog`) continues to do that while this is built.
+same substrate, not a separate implementation. The first native runtime, HTTP/SSE server,
+Qwen tool translation, CLI, and in-process embedding path are now wired through that same
+arithmetic. Real-checkpoint non-streaming, SSE, native-to-OpenAI tool translation, worker
+liveness, and embedded/HTTP parity gates have run successfully under hard memory and
+thermal containment. The final client-driven tool execution/replay smoke remains; the
+previous generation (`exec-bog`) stays on port 6767 while v2 is validated separately on
+port 6768.
 
 ---
 
@@ -278,6 +285,30 @@ Linux is the primary target and the one that must always work. macOS and Windows
 supported for the embedded and CLI paths. Nothing platform-specific may live above
 `beholdd-backend`.
 
+## Native serving (M3 validation)
+
+The native serving slice is available for validation with a strict YAML configuration:
+
+```sh
+beholdd serve --config ./config.example.yaml
+```
+
+It binds `127.0.0.1:6768` by default; `--host` and `--port` override either value. Port
+6768 deliberately avoids the legacy v1 service on 6767 during migration. Models are
+registered without opening their checkpoints and load lazily on the first completion.
+The M3 runtime serializes generation process-wide and keeps only the selected model bound;
+switching model IDs evicts the previously bound model before loading the next one.
+Today the native runtime accepts only GGUF checkpoints whose `general.architecture` is
+`qwen3moe`, and it refuses unsafe checkpoint storage unless the configuration explicitly
+opts in.
+
+See [Native serving](docs/serving.md) for the complete configuration schema, resident and
+streaming modes, OpenAI-compatible curl examples, Qwen-native tool calls, SSE, and the
+in-process `beholdd-embed` entry point. The checked-in
+[`config.example.yaml`](config.example.yaml) selects the 32.48 GB Qwen3-Coder-30B Q8_0
+checkpoint used for the first real-model validation; it is an example, not a claim that
+the M3 gates have passed.
+
 ---
 
 ## Non-goals
@@ -317,6 +348,7 @@ These are undecided, and should be decided by measurement rather than by argumen
 crates/          the workspace
 docs/adr/        architecture decision records — what was decided, and what it cost
 docs/            design notes
+config.example.yaml  strict native-runtime example configuration
 ```
 
 Engineering notes and measurements live in the `exec-bog` notebook until this project has
