@@ -19,6 +19,9 @@ usage: thermal_guard.py [--warn-c N] [--critical-c N] [--poll-seconds N]
 
 import argparse
 import json
+import math
+import os
+import signal
 import subprocess
 import sys
 import time
@@ -32,6 +35,19 @@ DEFAULT_GRACE_SECONDS = 5.0
 
 class ThermalGuardError(ValueError):
     """The supervised run cannot proceed or could not be judged safe."""
+
+
+class ThermalGuardTermination(BaseException):
+    """A termination signal requested fail-closed process-group cleanup."""
+
+    def __init__(self, signum):
+        super().__init__(f"received signal {signum}")
+        self.signum = signum
+
+
+def raise_for_termination(signum, _frame):
+    """Turn SIGTERM into an exception so ``supervise`` can run its cleanup path."""
+    raise ThermalGuardTermination(signum)
 
 
 def find_k10temp_input(hwmon_root="/sys/class/hwmon"):
@@ -51,6 +67,41 @@ def read_tctl_c(path):
     return int(raw) / 1000.0
 
 
+def process_group_alive(process_group):
+    """Return whether a supervised POSIX process group still has any members."""
+    try:
+        os.killpg(process_group, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def terminate_process_group(process, grace_seconds, signal_group, group_alive):
+    """Terminate the supervised group and return the direct child's exit code.
+
+    Waiting only for the direct child is unsafe because launchers such as Cargo can
+    terminate while a test or model process remains in their process group. Probe the
+    group after the leader exits and hard-kill any remaining descendants.
+    """
+
+    try:
+        signal_group(signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        exit_code = process.wait(timeout=grace_seconds)
+    except subprocess.TimeoutExpired:
+        exit_code = None
+
+    if exit_code is None or group_alive():
+        try:
+            signal_group(signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        exit_code = process.wait(timeout=grace_seconds)
+    return exit_code
+
+
 def supervise(
     command,
     *,
@@ -64,6 +115,8 @@ def supervise(
     sleep=time.sleep,
     clock=time.monotonic,
     popen=subprocess.Popen,
+    signal_group=None,
+    group_alive=None,
 ):
     """Run `command`, polling Tctl until it exits or a critical temperature is hit.
 
@@ -78,6 +131,14 @@ def supervise(
         raise ThermalGuardError(
             f"thresholds must satisfy 0 < warn_c < critical_c < 100, got warn_c={warn_c}, "
             f"critical_c={critical_c}"
+        )
+    if not math.isfinite(poll_seconds) or poll_seconds <= 0.0:
+        raise ThermalGuardError(
+            f"poll_seconds must be a finite positive number, got {poll_seconds}"
+        )
+    if not math.isfinite(grace_seconds) or grace_seconds <= 0.0:
+        raise ThermalGuardError(
+            f"grace_seconds must be a finite positive number, got {grace_seconds}"
         )
 
     resolved_read_temp = read_temp
@@ -94,58 +155,101 @@ def supervise(
             handle.write(json.dumps(record, sort_keys=True) + "\n")
 
     started = clock()
-    process = popen(command)
+    # A benchmark command can itself be a runner (cargo, a shell harness, timeout) that
+    # owns the model process. Give the whole tree a fresh process group so a thermal
+    # abort cannot strand a compute-heavy grandchild after killing only its parent.
+    process = popen(command, start_new_session=True)
+    resolved_signal_group = signal_group or (lambda sig: os.killpg(process.pid, sig))
+    resolved_group_alive = group_alive or (lambda: process_group_alive(process.pid))
     samples = 0
     max_tctl_c = None
     abort_reason = None
     exit_code = None
+    residual_group_cleaned = False
 
-    while True:
-        exit_code = process.poll()
-        if exit_code is not None:
-            break
+    cleanup_completed = False
+    try:
+        while True:
+            exit_code = process.poll()
+            if exit_code is not None:
+                # The direct command may be only a launcher. Because it owns a fresh
+                # process group, a surviving member is one of its descendants and must
+                # not outlive supervision after the launcher exits. Preserve the
+                # launcher's real status while terminating the residual group.
+                if resolved_group_alive():
+                    launcher_exit_code = exit_code
+                    terminate_process_group(
+                        process,
+                        grace_seconds,
+                        resolved_signal_group,
+                        resolved_group_alive,
+                    )
+                    cleanup_completed = True
+                    residual_group_cleaned = True
+                    exit_code = launcher_exit_code
+                break
 
-        samples += 1
-        elapsed_s = clock() - started
-        try:
-            tctl_c = resolved_read_temp()
-        except OSError as error:
+            samples += 1
+            elapsed_s = clock() - started
+            try:
+                tctl_c = resolved_read_temp()
+            except OSError as error:
+                emit(
+                    {
+                        "sample": samples,
+                        "elapsed_s": elapsed_s,
+                        "tctl_c": None,
+                        "sensor_ok": False,
+                        "error": str(error),
+                    }
+                )
+                abort_reason = (
+                    f"thermal sensor became unreadable ({error}); aborting as a fail-safe"
+                )
+                break
+
+            max_tctl_c = tctl_c if max_tctl_c is None else max(max_tctl_c, tctl_c)
             emit(
                 {
                     "sample": samples,
                     "elapsed_s": elapsed_s,
-                    "tctl_c": None,
-                    "sensor_ok": False,
-                    "error": str(error),
+                    "tctl_c": tctl_c,
+                    "sensor_ok": True,
+                    "warn": tctl_c >= warn_c,
                 }
             )
-            abort_reason = f"thermal sensor became unreadable ({error}); aborting as a fail-safe"
-            break
 
-        max_tctl_c = tctl_c if max_tctl_c is None else max(max_tctl_c, tctl_c)
-        emit(
-            {
-                "sample": samples,
-                "elapsed_s": elapsed_s,
-                "tctl_c": tctl_c,
-                "sensor_ok": True,
-                "warn": tctl_c >= warn_c,
-            }
-        )
+            if tctl_c >= critical_c:
+                abort_reason = (
+                    f"Tctl {tctl_c:.1f}C reached the critical threshold {critical_c:.1f}C"
+                )
+                break
 
-        if tctl_c >= critical_c:
-            abort_reason = f"Tctl {tctl_c:.1f}C reached the critical threshold {critical_c:.1f}C"
-            break
+            sleep(poll_seconds)
 
-        sleep(poll_seconds)
-
-    if abort_reason is not None:
-        process.terminate()
-        try:
-            exit_code = process.wait(timeout=grace_seconds)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            exit_code = process.wait(timeout=grace_seconds)
+        if abort_reason is not None:
+            exit_code = terminate_process_group(
+                process,
+                grace_seconds,
+                resolved_signal_group,
+                resolved_group_alive,
+            )
+            cleanup_completed = True
+    except BaseException as error:
+        if not cleanup_completed:
+            try:
+                terminate_process_group(
+                    process,
+                    grace_seconds,
+                    resolved_signal_group,
+                    resolved_group_alive,
+                )
+            except BaseException as cleanup_error:
+                error.add_note(
+                    "thermal guard also failed while terminating the supervised process group: "
+                    f"{cleanup_error}"
+                )
+        raise
 
     return {
         "ok": abort_reason is None,
@@ -154,6 +258,7 @@ def supervise(
         "max_tctl_c": max_tctl_c,
         "samples": samples,
         "exit_code": exit_code,
+        "residual_group_cleaned": residual_group_cleaned,
         "pid": process.pid,
     }
 
@@ -180,19 +285,31 @@ def parse_arguments(argv):
 
 
 def main(argv=None):
+    previous_sigterm = signal.signal(signal.SIGTERM, raise_for_termination)
     try:
-        options, command = parse_arguments(sys.argv[1:] if argv is None else argv)
-        report = supervise(
-            command,
-            warn_c=options.warn_c,
-            critical_c=options.critical_c,
-            poll_seconds=options.poll_seconds,
-            grace_seconds=options.grace_seconds,
-            log_path=options.log,
-        )
-    except ThermalGuardError as error:
-        print(json.dumps({"ok": False, "error": str(error)}, sort_keys=True))
-        raise SystemExit(2) from None
+        try:
+            options, command = parse_arguments(sys.argv[1:] if argv is None else argv)
+            report = supervise(
+                command,
+                warn_c=options.warn_c,
+                critical_c=options.critical_c,
+                poll_seconds=options.poll_seconds,
+                grace_seconds=options.grace_seconds,
+                log_path=options.log,
+            )
+        except ThermalGuardError as error:
+            print(json.dumps({"ok": False, "error": str(error)}, sort_keys=True))
+            raise SystemExit(2) from None
+        except ThermalGuardTermination as error:
+            print(
+                json.dumps(
+                    {"ok": False, "error": str(error), "signal": error.signum},
+                    sort_keys=True,
+                )
+            )
+            raise SystemExit(128 + error.signum) from None
+    finally:
+        signal.signal(signal.SIGTERM, previous_sigterm)
 
     print(json.dumps(report, sort_keys=True))
     if report["aborted_for_heat"]:
