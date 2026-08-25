@@ -4,7 +4,7 @@
 //! regions rather than a few dozen, which is the thing that made thread count matter
 //! 9.5x more than it should. They are written here as plain loops over slices, with no
 //! threading of their own, so that a scheduler above can decide whether a given call is
-//! worth a region at all — see [`granularity`].
+//! worth a region at all — see `granularity`.
 //!
 //! Accumulation is f64 where a reduction runs over a whole hidden dimension and f32
 //! where it does not. That is not caution, it is the same reasoning applied twice:

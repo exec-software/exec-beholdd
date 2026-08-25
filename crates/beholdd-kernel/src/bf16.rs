@@ -121,7 +121,9 @@ mod tests {
             let w: Vec<u16> = (0..rows * cols)
                 .map(|i| bf(((i as f32) * 0.013).sin() * 0.4))
                 .collect();
-            let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.021).cos() * 0.6).collect();
+            let x: Vec<f32> = (0..cols)
+                .map(|i| ((i as f32) * 0.021).cos() * 0.6)
+                .collect();
             let mut a = vec![0.0f32; rows];
             let mut b = vec![0.0f32; rows];
             matvec_scalar(&mut a, &x, &w, rows, cols);

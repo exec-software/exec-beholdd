@@ -28,7 +28,11 @@ pub fn matvec_scalar(y: &mut [f32], x: &[f32], w: &[u8], scale: &[f32], rows: us
     assert_eq!(w.len(), rows * cols);
     let nrb = rows.div_ceil(BLOCK);
     let ncb = cols.div_ceil(BLOCK);
-    assert_eq!(scale.len(), nrb * ncb, "scale grid must be ceil(rows/128) x ceil(cols/128)");
+    assert_eq!(
+        scale.len(),
+        nrb * ncb,
+        "scale grid must be ceil(rows/128) x ceil(cols/128)"
+    );
 
     for (r, out) in y.iter_mut().enumerate() {
         let row = &w[r * cols..(r + 1) * cols];
@@ -89,8 +93,10 @@ pub(crate) mod avx512 {
         // No `unsafe` block needed: these intrinsics are safe to call once the enabling
         // target features are guaranteed, which `#[target_feature]` does.
         let b16 = _mm512_cvtepu8_epi16(bytes);
-        let sign =
-            _mm512_slli_epi16(_mm512_and_si512(b16, _mm512_set1_epi16(0x0080u16 as i16)), 8);
+        let sign = _mm512_slli_epi16(
+            _mm512_and_si512(b16, _mm512_set1_epi16(0x0080u16 as i16)),
+            8,
+        );
         let rest = _mm512_slli_epi16(_mm512_and_si512(b16, _mm512_set1_epi16(0x007F)), 7);
         let h = _mm512_or_si512(sign, rest);
         (
@@ -161,12 +167,18 @@ mod tests {
         let mut s = seed;
         (0..n)
             .map(|_| {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 // Avoid 0x7F/0xFF: those are e4m3 NaN, and the fast decode deliberately
                 // returns +-480 there. A checkpoint containing them is broken; a test
                 // containing them would only measure that deviation.
                 let b = (s >> 33) as u8;
-                if b & 0x7F == 0x7F { b ^ 0x01 } else { b }
+                if b & 0x7F == 0x7F {
+                    b ^ 0x01
+                } else {
+                    b
+                }
             })
             .collect()
     }

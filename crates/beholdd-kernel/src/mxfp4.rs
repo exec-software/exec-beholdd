@@ -20,7 +20,7 @@
 //! finished sum keeps `0 * scale == 0` and costs one multiply per 32 values rather than
 //! one per value.
 
-use beholdd_core::{E2M1, e8m0_scale};
+use beholdd_core::{e8m0_scale, E2M1};
 
 /// The scalar definition. Every other path is diffed against this.
 ///
@@ -36,7 +36,10 @@ pub fn matvec_scalar(
 ) {
     assert_eq!(x.len(), n_in);
     assert_eq!(y.len(), rows);
-    assert!(n_in.is_multiple_of(group), "in must be a whole number of groups");
+    assert!(
+        n_in.is_multiple_of(group),
+        "in must be a whole number of groups"
+    );
     assert_eq!(packed.len(), rows * n_in / 2);
     assert_eq!(scales.len(), rows * n_in / group);
 
@@ -53,7 +56,11 @@ pub fn matvec_scalar(
             for i in 0..group {
                 let idx = g * group + i;
                 let byte = prow[idx / 2];
-                let code = if idx.is_multiple_of(2) { byte & 0xF } else { byte >> 4 };
+                let code = if idx.is_multiple_of(2) {
+                    byte & 0xF
+                } else {
+                    byte >> 4
+                };
                 sub += E2M1[code as usize] * x[idx];
             }
             acc += sub * e8m0_scale(s);
@@ -103,7 +110,7 @@ pub(crate) mod avx512 {
     //! in the inputs, at half the lanes. See the tolerance discussion on the tests.
     use std::arch::x86_64::*;
 
-    use beholdd_core::{E2M1, e8m0_scale};
+    use beholdd_core::{e8m0_scale, E2M1};
 
     /// # Safety
     /// Requires `avx512f`. `group` must be a multiple of 32. Slice lengths must match
@@ -181,7 +188,9 @@ mod tests {
         let mut s = seed;
         (0..n)
             .map(|_| {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 (s >> 33) as u8
             })
             .collect()
@@ -223,7 +232,10 @@ mod tests {
         let x = vec![1.0f32; 32];
         let mut y = [0.0f32];
         matvec_scalar(&mut y, &x, &packed, &scales, 32, 1, 32);
-        assert_eq!(y[0], 0.0, "a NaN-scaled block must vanish, not poison the row");
+        assert_eq!(
+            y[0], 0.0,
+            "a NaN-scaled block must vanish, not poison the row"
+        );
         assert!(!y[0].is_nan());
     }
 
@@ -239,7 +251,10 @@ mod tests {
         assert_eq!(y[0], 0.0);
         let mut y2 = [0.0f32];
         matvec(&mut y2, &x, &packed, &scales, 32, 1, 32);
-        assert_eq!(y2[0], 0.0, "vector path fabricated a value from zero weights");
+        assert_eq!(
+            y2[0], 0.0,
+            "vector path fabricated a value from zero weights"
+        );
     }
 
     /// Gate M0.2: the vectorised path agrees with the definition within a tolerance

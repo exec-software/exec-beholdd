@@ -150,7 +150,7 @@ pub struct StepRoute {
     pub layer: usize,
     /// Selected expert indices at this layer, in router order (highest probability first).
     pub experts: Vec<usize>,
-    /// The [`NEAR_MISS_WINDOW`] highest-ranked experts immediately below the selection
+    /// The `NEAR_MISS_WINDOW` highest-ranked experts immediately below the selection
     /// cutoff -- ranks `k..k+NEAR_MISS_WINDOW`, not selected this step. Free byproduct of
     /// the router's own full sort: a candidate signal for what the *next* step's routing
     /// might pick, since it costs nothing beyond keeping a slice of a sort already done.
@@ -428,7 +428,7 @@ impl Qwen3Moe {
     /// returned for Gate M1.3 reproducibility checks.
     ///
     /// `near_miss_prefetch` gates a speculative extra prefetch phase per layer: the
-    /// [`NEAR_MISS_WINDOW`] highest-ranked experts the router did NOT select, submitted
+    /// `NEAR_MISS_WINDOW` highest-ranked experts the router did NOT select, submitted
     /// as a bet on a future step's routing. Off by default so its I/O cost is measured,
     /// not assumed -- see `docs/research/model-streaming.md`.
     pub fn greedy_decode(

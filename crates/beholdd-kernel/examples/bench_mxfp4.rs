@@ -14,7 +14,9 @@ fn fill(n: usize, seed: u64) -> Vec<u8> {
     let mut s = seed;
     (0..n)
         .map(|_| {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (s >> 33) as u8
         })
         .collect()
@@ -49,8 +51,14 @@ fn main() {
     }
 
     println!("MXFP4 matvec [{rows} x {n_in}], group {group}, 1 thread, best of {reps}\n");
-    println!("  {:<34} {:>9} {:>10} {:>9}", "path", "ms", "GFLOP/s", "GB/s");
-    for (name, t) in [("scalar definition", best_s), ("vpermps decode + f32 acc", best_v)] {
+    println!(
+        "  {:<34} {:>9} {:>10} {:>9}",
+        "path", "ms", "GFLOP/s", "GB/s"
+    );
+    for (name, t) in [
+        ("scalar definition", best_s),
+        ("vpermps decode + f32 acc", best_v),
+    ] {
         println!(
             "  {:<34} {:>9.2} {:>10.1} {:>9.1}",
             name,
