@@ -52,6 +52,31 @@ pub mod q8_0 {
             }
         }
     }
+
+    /// Dot one packed Q8_0 row with an `f32` activation without materialising the row.
+    ///
+    /// The multiply and accumulation order is deliberately identical to calling
+    /// [`dequant`] and then walking that output from left to right. This lets a backend
+    /// fuse decode with the dot product without changing the CPU reference numerics.
+    pub fn dot(src: &[u8], x: &[f32]) -> f32 {
+        assert_eq!(x.len() % ELEMS, 0, "input must be whole blocks");
+        let nb = x.len() / ELEMS;
+        assert_eq!(
+            src.len(),
+            nb * BYTES,
+            "packed row must be {nb} blocks of {BYTES} bytes"
+        );
+
+        let mut acc = 0.0f32;
+        for (blk, values) in src.chunks_exact(BYTES).zip(x.chunks_exact(ELEMS)) {
+            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+            for (quant, value) in blk[2..].iter().zip(values) {
+                let decoded = d * (*quant as i8) as f32;
+                acc += decoded * value;
+            }
+        }
+        acc
+    }
 }
 
 /// Q6_K: six bits per weight, in 256-element super-blocks with 16 sub-block scales.
