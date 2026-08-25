@@ -316,33 +316,67 @@ prefetch useful/late/wasted counts, achieved GB/s and peak process/cgroup reside
 - `beholdd-embed` — the in-process API, built at the same time as the server and from the
   same runtime, so it cannot drift into a second engine.
 
-**Gate M3.1** — Bag of Holding talks to beholdd and gets a streamed answer.
-**Gate M3.2** — a tool call round-trips: schema in, native format out, OpenAI `tool_calls`
-back. The previous engine got this wrong in a way that produced fluent prose instead of a
-tool call, with no error anywhere.
-**Gate M3.3** — `loaded` is answered by probing. Kill a worker and the registry says so
-within a second.
-**Gate M3.4** — `beholdd-embed` runs the same prompt in-process with no port open, and
-gets the same tokens as the server.
+**Gate M3.1 — PASSED.** beholdd streams a real answer over its native SSE route, and the
+product client talks to beholdd through its own end-to-end path.
+**Gate M3.2 — PASSED.** A tool call round-trips: schema in, native format out, OpenAI
+`tool_calls` back, client execution, result replay, and a final assistant response. The
+previous engine got this wrong in a way that produced fluent prose instead of a tool call,
+with no error anywhere.
+**Gate M3.3 — PASSED.** `loaded` is answered by probing. Kill a worker and the registry
+says so within a second.
+**Gate M3.4 — PASSED.** `beholdd-embed` runs the same prompt in-process with no port
+open, and gets the same tokens as the server.
 
-> **M3 validation status (2026-08-25).**
+> **M3 validation status (2026-08-25): PASSED for the documented local integration.**
 >
-> - **M3.1: native half passed; product-client smoke pending.** A guarded release server
->   streamed a real Qwen3-Coder response with an assistant-role delta, UTF-8 content,
->   terminal finish reason, keepalives, and `[DONE]`. The final Stringboard-driven live
->   smoke remains before declaring the consumer half passed.
-> - **M3.2: translation passed; execution/replay pending.** The real checkpoint accepted
->   a `write_file` JSON schema and returned a validated OpenAI `tool_calls` envelope with
->   no native XML leak. Metadata-free tests cover replay and malformed calls; the final
->   client-driven tool execution and response replay remain.
+> - **M3.1: PASSED.** The native SSE gate separately streamed a real Qwen3-Coder response
+>   with an assistant-role delta, UTF-8 content, terminal finish reason, keepalives, and
+>   `[DONE]`. Against pushed beholdd code HEAD `c75a9a8`, a disposable Stringboard at
+>   pushed commit `a737bfd` then started Imagine at `2026-08-25T20:24:02.687Z` and
+>   completed the live tool turn and final replay using non-streaming
+>   `provider.complete()`; Stringboard exposed Imagine's own event stream over SSE. The
+>   beholdd request crossed the former 300-second Undici response-header ceiling because
+>   of the Stringboard timeout fix.
+> - **M3.2: PASSED.** The resident `qwen3-coder-30b` Q8_0 model requested exactly one
+>   `write_file` call: `path` was `smoke.txt` and `content` was
+>   `"beholdd v2 timeout fixed\n"`. Stringboard wrote 25 bytes, replayed the result,
+>   received the terminal assistant response `Done.`, and reported `smoke.txt` in
+>   `node_done` artifacts. The build finished with `built=1`, `reused=0`, `failed=0`,
+>   `blocked=0`, and `ms=1622970` (about 27m03s). Its ledger artifact has SHA-256
+>   `8426eb07296ed1606455a7c7fad9a1f3bd0e6500249641c067a705f546f0b6ea` and records
+>   `model=qwen3-coder-30b`, `agent=general`, no pins, and `stale=false`.
+>   With port 6768 confirmed down, an immediate rerun finished in 2 ms with `built=0`,
+>   `reused=1`, and `failed=0`; it made no model call and left the artifact and ledger
+>   hashes, inode, and mtime unchanged.
 > - **M3.3: PASSED.** A feature-gated test publishes a real streaming source through
->   `NativeRuntime`, terminates its actual prefetch worker without setting normal source
->   shutdown, and observes `loaded: false` through the public registry within one second.
->   The test performs zero payload reads and exposes no production fault endpoint.
+>   `NativeRuntime`. The literal feature-only death test terminates its actual prefetch
+>   worker without setting normal source shutdown and observes `loaded: false` through
+>   the public registry within one second. It performs zero weight reads and exposes no
+>   production fault endpoint.
 > - **M3.4: PASSED.** A guarded release test ran the same one-token prompt through one
 >   shared `NativeRuntime` in process and through the HTTP router. Both returned token ID
 >   `9707` (`Hello`) with identical usage and finish metadata. The run stayed below its
 >   48 GiB no-swap cgroup and thermal limits.
+>
+> The client gate used the SHA-256-documented, 32,483,934,528-byte checkpoint resident on
+> local NVMe. Across 1,800 one-second thermal samples, temperature was 55.875–67.750C:
+> zero samples reached the 75C warning threshold and no sensor read failed. Cgroup memory
+> peaked at 40,010,301,440 bytes (37.26 GiB), below `MemoryHigh=44GiB` and
+> `MemoryMax=48GiB`; swap and zswap use and the high, max, and OOM counters all
+> remained zero. The legacy service on port 6767 was untouched.
+>
+> Immediately after the successful inference/build result, the guarded service reached
+> its configured 30-minute `RuntimeMax` and exited with timeout status 143. This is not a
+> clean service-lifecycle pass. The bounded two-completion smoke barely fits 30 minutes
+> at the measured CPU speed, and a worst-case default 24-round workflow is not viable.
+> The gate covers a loopback-local server, the narrow documented schema subset, and the
+> 30B checkpoint as the only currently validated native-serving checkpoint; it does not
+> claim broader checkpoint validation or production throughput.
+>
+> Supporting verification belongs to the previously verified code commit `c75a9a8`, not
+> this documentation edit: the no-model suite passed 255 tests with 2 ignored, the
+> warning-denied Clippy, rustfmt, and rustdoc checks passed, and all 45 Python tests
+> passed.
 
 ---
 

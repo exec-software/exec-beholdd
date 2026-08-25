@@ -1,9 +1,10 @@
 # Native serving
 
 beholdd v2 now has one path from an HTTP or embedded request to its native kernels. This
-M3 slice is implemented. Real-checkpoint serving, SSE, tool translation, worker-liveness,
-and embedded/HTTP parity gates have passed; final product-client tool execution and replay
-remain under validation.
+M3 slice is implemented. Real-checkpoint serving, SSE, tool translation and execution,
+worker-liveness, embedded/HTTP parity, and product-client result replay gates have passed
+for the documented local Qwen3-Coder-30B path. This is a scoped integration result, not a
+claim of production throughput or a clean service-lifecycle test.
 
 The current native boundary is intentionally narrow:
 
@@ -37,9 +38,9 @@ beholdd serve [--config PATH] [--host HOST] [--port PORT]
 
 When `--config` is omitted, beholdd reads `$BEHOLDD_HOME/config.yaml`, or
 `$HOME/.beholdd/config.yaml` when `BEHOLDD_HOME` is unset. The default listener is
-`127.0.0.1:6768`. Port 6768 is deliberate: the legacy v1 `exec-bog` service can remain on
-6767 until the v2 gates pass. Use explicit overrides when another isolated listener is
-needed:
+`127.0.0.1:6768`. Port 6768 is deliberate: the legacy v1 `exec-bog` service remained
+untouched on 6767 during the completed v2 gate. Use explicit overrides when another
+isolated listener is needed:
 
 ```sh
 beholdd serve --config ./config.example.yaml --host 127.0.0.1 --port 6770
@@ -116,10 +117,9 @@ models:
 ```
 
 The model is labelled 30B parameters, just below the preferred 32B–120B testing band,
-but its Q8_0 checkpoint occupies 32.48 GB. It is used here because it is the only model in
-the intended local size range already proven compatible with the native `qwen3moe`
-implementation. Qwen3.6 (`qwen35moe`), Qwen3-Coder-Next (`qwen3next`), and GPT-OSS
-(`gpt-oss`) are different architectures and are rejected today.
+and its Q8_0 checkpoint occupies 32,483,934,528 bytes. It is currently the only validated
+native-serving checkpoint. Qwen3.6 (`qwen35moe`), Qwen3-Coder-Next (`qwen3next`), and
+GPT-OSS (`gpt-oss`) are different architectures and are rejected today.
 
 ## HTTP API
 
@@ -229,6 +229,25 @@ The accepted schema keywords are `type`, `description`, `enum`, `properties`, `i
 `type: object`. After executing a returned call, append the assistant message containing
 its `tool_calls` and then a `role: tool` message with the matching `tool_call_id` before
 asking for the final response.
+
+### Recorded product-client gate
+
+On 2026-08-25, pushed beholdd code HEAD `c75a9a8` served the documented resident
+`qwen3-coder-30b` checkpoint from local NVMe to disposable Stringboard `a737bfd`.
+The tool loop used non-streaming `provider.complete()`; Stringboard exposed Imagine's
+own event stream over SSE, while beholdd's native SSE route was validated separately.
+Imagine made exactly one `write_file` call: `path` was `smoke.txt` and `content` was
+`"beholdd v2 timeout fixed\n"`. The client wrote 25 bytes, replayed the result, received
+`Done.`, and completed one build in 1,622,970 ms. A rerun with port 6768 down reused
+that result in 2 ms without a model call or any artifact or ledger change. The full
+artifact identity, containment record, and M3.1/M3.2 evidence are in
+[the roadmap](../ROADMAP.md#m3--serving).
+
+This narrow two-completion smoke barely fit a 30-minute guard. The inference/build result
+completed, but the guarded service then reached `RuntimeMax` and exited with timeout
+status 143; do not treat that supervisor lifecycle as a clean pass. At this CPU speed, a
+worst-case default 24-round workflow is not viable. The gate covers the loopback-local
+server and the schema subset documented above, not a broader deployment surface.
 
 ## In-process embedding
 

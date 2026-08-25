@@ -10,7 +10,8 @@ Developed in-house, for in-house use: daily development work both local and host
 embedded in game projects, and as the substrate for our transformer research and for Liz.
 Intended to be open-sourced once it has earned it.
 
-**Status: M3 native serving is implemented; final product-client validation is in progress.**
+**Status: M3 native serving is implemented; all four scoped M3 validation gates have
+passed.**
 The storage formats and CPU arithmetic
 are implemented; one
 real Qwen3-MoE block agrees with an independent f64 oracle to 8.56e-7 relative L2, and the
@@ -28,11 +29,14 @@ byte-identical on the 30B checkpoint. The
 baseline; Kimi K3 (2.8T parameters, a 1.56 TB checkpoint) is the next stress target for the
 same substrate, not a separate implementation. The first native runtime, HTTP/SSE server,
 Qwen tool translation, CLI, and in-process embedding path are now wired through that same
-arithmetic. Real-checkpoint non-streaming, SSE, native-to-OpenAI tool translation, worker
-liveness, and embedded/HTTP parity gates have run successfully under hard memory and
-thermal containment. The final client-driven tool execution/replay smoke remains; the
-previous generation (`exec-bog`) stays on port 6767 while v2 is validated separately on
-port 6768.
+arithmetic. Real-checkpoint non-streaming, SSE, native-to-OpenAI tool translation, literal
+worker liveness, embedded/HTTP parity, and Stringboard-driven tool execution/replay gates
+have run successfully under hard memory and thermal containment. The bounded
+product-client smoke completed its tool turn and final replay in 1,622,970 ms (about
+27m03s) before the guarded service subsequently reached its configured 30-minute
+`RuntimeMax` and exited with timeout status 143. The inference/build result passed; the
+service lifecycle did not pass cleanly. The previous generation (`exec-bog`) remained
+untouched on port 6767 while v2 used the isolated port 6768.
 
 ---
 
@@ -285,18 +289,19 @@ Linux is the primary target and the one that must always work. macOS and Windows
 supported for the embedded and CLI paths. Nothing platform-specific may live above
 `beholdd-backend`.
 
-## Native serving (M3 validation)
+## Native serving
 
-The native serving slice is available for validation with a strict YAML configuration:
+The native serving slice is available with a strict YAML configuration:
 
 ```sh
 beholdd serve --config ./config.example.yaml
 ```
 
-It binds `127.0.0.1:6768` by default; `--host` and `--port` override either value. Port
-6768 deliberately avoids the legacy v1 service on 6767 during migration. Models are
-registered without opening their checkpoints and load lazily on the first completion.
-The M3 runtime serializes generation process-wide and keeps only the selected model bound;
+It binds `127.0.0.1:6768` by default; `--host` and `--port` override either value. The
+completed M3 client gate used 6768 so the legacy v1 service on 6767 remained untouched.
+Models are registered without opening their checkpoints and load lazily on the first
+completion. The native runtime serializes generation process-wide and keeps only the
+selected model bound;
 switching model IDs evicts the previously bound model before loading the next one.
 Today the native runtime accepts only GGUF checkpoints whose `general.architecture` is
 `qwen3moe`, and it refuses unsafe checkpoint storage unless the configuration explicitly
@@ -305,9 +310,12 @@ opts in.
 See [Native serving](docs/serving.md) for the complete configuration schema, resident and
 streaming modes, OpenAI-compatible curl examples, Qwen-native tool calls, SSE, and the
 in-process `beholdd-embed` entry point. The checked-in
-[`config.example.yaml`](config.example.yaml) selects the 32.48 GB Qwen3-Coder-30B Q8_0
-checkpoint used for the first real-model validation; it is an example, not a claim that
-the M3 gates have passed.
+[`config.example.yaml`](config.example.yaml) selects the 32,483,934,528-byte
+Qwen3-Coder-30B Q8_0 checkpoint used for the real-model and product-client M3 gates.
+Those gates cover a loopback-local server and the documented narrow tool-schema subset;
+this remains the only currently validated native-serving checkpoint. The measured CPU
+path is not viable for a worst-case default 24-round client workflow: even the bounded
+two-completion smoke barely fit its 30-minute guard.
 
 ---
 
