@@ -5,9 +5,14 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+vulkan = ["dep:ash"]
+
 [dependencies]
 anyhow.workspace = true
 thiserror.workspace = true
 beholdd-core = { path = "../beholdd-core" }
 beholdd-kernel = { path = "../beholdd-kernel" }
 beholdd-format = { path = "../beholdd-format" }
+ash = { version = "0.38", optional = true }

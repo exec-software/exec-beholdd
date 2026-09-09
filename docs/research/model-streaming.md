@@ -150,10 +150,11 @@ result records enough data to explain the change rather than merely quote it:
 - process RSS plus cgroup current and peak memory;
 - wall time and time per generated token.
 
-The exact checkpoint, commands and artifacts are recorded only when the gate is run. This
-document does not claim a Qwen 400B-class performance result yet. Before that run, the
-hidden-I/O timer must share the physical-read start instant so a worker deschedule cannot
-slightly overstate overlap, and the run record must capture cgroup current and peak memory.
+Gate M2.6 passed on 2026-08-18 with the 275.55 GB Qwen3-Coder-480B checkpoint. Three
+paired, cold-cache trials reduced median decode time from 175.484 to 160.393 seconds per
+generated token (8.60%) while complete logits and tokens remained byte-identical. The
+full checkpoint hash, commands, cache/I/O telemetry, cgroup bounds and thermal record are
+preserved in `ROADMAP.md`; that result supersedes this document's pre-run wording.
 
 ## Work after the generic streaming substrate
 

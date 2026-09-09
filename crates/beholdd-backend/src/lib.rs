@@ -1,7 +1,8 @@
 //! The `Device` trait and its implementations.
 //!
-//! Owns: `cpu` (the correctness reference, and a real target on unified memory),
-//! `vulkan` (the first accelerated backend), and `hag` — our own AMDGPU DRM path.
+//! Owns: `cpu` (the correctness reference, and a real target on unified memory) and the
+//! first `vulkan` acceleration slice. A later `hag` module will own the direct AMDGPU
+//! DRM path once Vulkan has proved the model/backend seam.
 //!
 //! # What this trait is for, and what it deliberately is not
 //!
@@ -27,6 +28,9 @@
 #![warn(missing_docs)]
 
 pub mod cpu;
+pub mod execution;
+#[cfg(feature = "vulkan")]
+pub mod vulkan;
 
 use beholdd_format::GgmlType;
 
@@ -78,6 +82,14 @@ pub enum DeviceError {
         bytes: usize,
         /// What the storage would have held.
         purpose: &'static str,
+    },
+    /// A backend API rejected initialization or execution.
+    #[error("{device} backend error: {message}")]
+    Backend {
+        /// Device/backend name.
+        device: &'static str,
+        /// Actionable backend diagnostic.
+        message: String,
     },
 }
 

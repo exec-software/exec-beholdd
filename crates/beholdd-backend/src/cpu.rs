@@ -22,7 +22,7 @@
 //! Still not here: a persistent worker pool (each call spawns and joins fresh
 //! `std::thread::scope` workers; see `examples/bench_matvec_threads.rs` for whether that
 //! overhead matters at real call volumes), fused packed kernels for the remaining K
-//! formats (Q8_0 is fused below), and parallelism across the routed-expert loop in
+//! formats (Q8_0 and BF16 are fused below), and parallelism across the routed-expert loop in
 //! `beholdd-model` (that axis needs a fixed-order, thread-completion-independent
 //! reduction into a shared accumulator, which row-splitting does not need).
 //!
@@ -329,6 +329,67 @@ impl Cpu {
         });
     }
 
+    /// Fused BF16 decode and dot product for a contiguous row range.
+    fn bf16_dot_row_range(
+        y: &mut [f32],
+        x: &[f32],
+        packed: &[u8],
+        row_bytes: usize,
+        scale: f32,
+        accumulate: bool,
+    ) {
+        for (out, row) in y.iter_mut().zip(packed.chunks_exact(row_bytes)) {
+            let acc = bf16::dot_bytes(x, row);
+            if accumulate {
+                *out += acc * scale;
+            } else {
+                *out = acc * scale;
+            }
+        }
+    }
+
+    /// Row-parallel fused BF16 matvec over the packed little-endian GGUF bytes.
+    fn bf16_dot_rows(
+        y: &mut [f32],
+        x: &[f32],
+        packed: &[u8],
+        row_bytes: usize,
+        scale: f32,
+        accumulate: bool,
+        threads: usize,
+    ) {
+        let rows = y.len();
+        let threads = threads.clamp(1, rows.max(1));
+        if threads <= 1 {
+            Self::bf16_dot_row_range(y, x, packed, row_bytes, scale, accumulate);
+            return;
+        }
+
+        let base = rows / threads;
+        let extra = rows % threads;
+        std::thread::scope(|scope| {
+            let (mut y_rest, mut packed_rest) = (y, packed);
+            for chunk in 0..threads - 1 {
+                let take = base + usize::from(chunk < extra);
+                let (y_chunk, y_next) = y_rest.split_at_mut(take);
+                let (packed_chunk, packed_next) = packed_rest.split_at(take * row_bytes);
+                y_rest = y_next;
+                packed_rest = packed_next;
+                scope.spawn(move || {
+                    Self::bf16_dot_row_range(
+                        y_chunk,
+                        x,
+                        packed_chunk,
+                        row_bytes,
+                        scale,
+                        accumulate,
+                    );
+                });
+            }
+            Self::bf16_dot_row_range(y_rest, x, packed_rest, row_bytes, scale, accumulate);
+        });
+    }
+
     /// The shared body of `matvec` and `matvec_add`.
     ///
     /// `scale` multiplies the result before it lands, which is what an MoE's router
@@ -375,6 +436,21 @@ impl Cpu {
         // input into a multi-gigabyte allocation.
         let weight_len = self.validate_storage(w)?;
 
+        // A rows-by-zero matrix is a valid empty reduction in the established CPU
+        // contract. Handle it before packed row chunking: `chunks_exact(0)` panics,
+        // whereas the prior dequantize-then-dot path produced scale * 0 for every row.
+        if w.cols == 0 {
+            let result = 0.0f32 * scale;
+            for out in y {
+                if accumulate {
+                    *out += result;
+                } else {
+                    *out = result;
+                }
+            }
+            return Ok(());
+        }
+
         // Q8_0 is the selected native-v2 checkpoint's format. Decode it inside each
         // row's dot product: this preserves the reference operation order while avoiding
         // an allocation and two full passes over a 4x larger f32 matrix.
@@ -384,6 +460,19 @@ impl Cpu {
                 .checked_mul(kquant::q8_0::BYTES)
                 .ok_or_else(|| DeviceError::Shape("Q8_0 row byte count overflows".into()))?;
             Self::q8_0_dot_rows(y, x, w.bytes, row_bytes, scale, accumulate, threads);
+            return Ok(());
+        }
+
+        // BF16 is already the native compute fidelity the caller asked for. Widen each
+        // value in-register as its row is consumed instead of materialising an f32 copy
+        // of the complete matrix. This removes the expanded matrix's four-byte write
+        // and four-byte read, plus four bytes of transient allocation per parameter.
+        if w.kind.0 == 30 {
+            let row_bytes = w
+                .cols
+                .checked_mul(2)
+                .ok_or_else(|| DeviceError::Shape("BF16 row byte count overflows".into()))?;
+            Self::bf16_dot_rows(y, x, w.bytes, row_bytes, scale, accumulate, threads);
             return Ok(());
         }
 
@@ -842,8 +931,8 @@ impl Cpu {
 /// Keep the direct-kernel paths referenced so they cannot rot unnoticed.
 ///
 /// `mxfp4`, `fp8` and `bf16` matvecs consume packed bytes without materialising a float
-/// matrix, and they are what the SAFETENSORS path uses. GGUF Q8_0 now has its own fused
-/// row kernel above; other K formats still take the dequantise-then-dot fallback.
+/// matrix. GGUF Q8_0 and BF16 now have fused row kernels above; other K formats still
+/// take the dequantise-then-dot fallback.
 #[allow(dead_code)]
 fn direct_kernels_are_live() {
     let _ = mxfp4::matvec;
@@ -875,6 +964,13 @@ mod tests {
         v
     }
 
+    fn bf16_matrix(values: &[f32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| ((value.to_bits() >> 16) as u16).to_le_bytes())
+            .collect()
+    }
+
     #[test]
     fn matvec_overwrites_and_matvec_add_accumulates() {
         let cpu = Cpu::new();
@@ -900,6 +996,74 @@ mod tests {
             10.0 + expect * 2.0,
             "matvec_add must accumulate and scale"
         );
+    }
+
+    #[test]
+    fn fused_bf16_matvec_matches_its_scalar_definition_and_accumulates() {
+        let cpu = Cpu::new();
+        let rows = 5;
+        let cols = 100;
+        let values: Vec<f32> = (0..rows * cols)
+            .map(|index| ((index as f32) * 0.031).sin() * 0.5)
+            .collect();
+        let bytes = bf16_matrix(&values);
+        let weight = Weight {
+            bytes: &bytes,
+            kind: GgmlType(30),
+            rows,
+            cols,
+        };
+        let x: Vec<f32> = (0..cols)
+            .map(|index| ((index as f32) * 0.019).cos() * 0.25)
+            .collect();
+        let expected: Vec<f32> = bytes
+            .chunks_exact(cols * 2)
+            .map(|row| bf16::dot_bytes_scalar(&x, row))
+            .collect();
+
+        let mut actual = vec![0.0f32; rows];
+        cpu.matvec(&mut actual, &x, &weight).unwrap();
+        for (actual, expected) in actual.iter().zip(&expected) {
+            let scale = expected.abs().max(1.0);
+            assert!((actual - expected).abs() / scale < 1e-5);
+        }
+
+        let mut parallel = vec![0.0f32; rows];
+        cpu.matvec_with_threads(&mut parallel, &x, &weight, 4)
+            .unwrap();
+        for (parallel, actual) in parallel.iter().zip(&actual) {
+            assert_eq!(parallel.to_bits(), actual.to_bits());
+        }
+
+        let before = actual.clone();
+        cpu.matvec_add(&mut actual, &x, &weight, 0.25).unwrap();
+        for ((actual, before), expected) in actual.iter().zip(&before).zip(&expected) {
+            let wanted = before + expected * 0.25;
+            let scale = wanted.abs().max(1.0);
+            assert!((actual - wanted).abs() / scale < 1e-5);
+        }
+    }
+
+    #[test]
+    fn fused_packed_matvecs_preserve_zero_width_reductions_without_panicking() {
+        let cpu = Cpu::new();
+        for kind in [GgmlType(8), GgmlType(30)] {
+            let weight = Weight {
+                bytes: &[],
+                kind,
+                rows: 3,
+                cols: 0,
+            };
+
+            let mut overwritten = vec![7.0f32; 3];
+            cpu.matvec(&mut overwritten, &[], &weight).unwrap();
+            assert_eq!(overwritten, vec![0.0; 3]);
+
+            let mut accumulated = vec![0.25f32; 3];
+            cpu.matvec_add(&mut accumulated, &[], &weight, 0.375)
+                .unwrap();
+            assert_eq!(accumulated, vec![0.25; 3]);
+        }
     }
 
     /// An unsupported format is REFUSED with a message naming the device and the format.

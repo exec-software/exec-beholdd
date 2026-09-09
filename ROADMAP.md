@@ -300,11 +300,9 @@ prefetch useful/late/wasted counts, achieved GB/s and peak process/cgroup reside
 > python3 tools/compare_logits.py /tmp/stream.bin /tmp/resident.bin
 > ```
 >
-> M2.1 still needs a model several times larger than the host's physical RAM (or an explicit
-> roadmap decision that the enforced cgroup limit is the gate's RAM boundary). Prefetch
-> and direct-I/O experiments also remain open. The generic work is scoped in
-> `docs/research/model-streaming.md`; `docs/research/kimi-k3-streaming.md` records K3 only
-> as a stress-target profile for that shared path.
+> The later 480B Gate M2.6 record above supersedes the older open note that used to be in
+> this position: M2.1 and the bounded phase-aware prefetch gate are complete. Further I/O
+> policies remain experiments, not missing M2 gates.
 
 ---
 
@@ -390,6 +388,86 @@ within the stated tolerance.
 **Gate M4.2** — it is faster than the CPU path on this box, measured, with the device
 named.
 **Gate M4.3** — no model or runtime code changed to add it. If any did, the seam moves.
+
+> **M4 bring-up status (2026-09-07): in progress, no gate claimed.** The first native
+> packed-weight prototype now retains prepared Q8_0 and BF16 matrices in Vulkan-visible
+> memory, reuses its pipeline/descriptor/command/fence resources, and matches the CPU
+> oracle within 1.20e-6 relative L2 or better on the tested Qwen3.6-shaped matrices. On
+> the local Radeon 8060S, batched-sample synchronous large BF16 matvecs were about
+> 2.2-3.1x faster than the faster of the already-fused CPU measurements bracketing the
+> GPU phase in a guarded run. It is intentionally not wired into `Device`
+> or model execution until the interface represents persistent weights, activation
+> residency and recorded batches instead of hiding a host upload per borrowed slice.
+> That interface now exists alongside `Device` as the object-safe `ExecutionDevice`, with
+> an owner-checked sequential CPU interpreter as its oracle. Vulkan now has a mandatory-
+> budget immutable weight arena (24 selected BF16 expert projections share one allocation),
+> device-resident routed-expert scratch, and a deterministic gate/up/SwiGLU/down reduction
+> recorded as three dispatches in one submission. At the Qwen3.6 routed shape
+> H=2048/F=512/K=8, the first guarded comparison measured 2.137 ms versus 7.293 ms for
+> the former 24-submit path (3.41x), with 2.01e-7 CPU-relative L2 and bit-exact repeated
+> GPU output. A game began using the same APU before that run and Tctl reached 87.375 C,
+> so the ratio is useful design evidence but the absolute time is explicitly not an idle-
+> host qualification. A subsequent idle-host qualification added host-validated paired
+> BF16 loads and direct two-dimensional dispatch. The paired path passed CPU, guarded,
+> overwrite, accumulation, fallback, and repeatability gates, then won three final-binary
+> runs by 1.08-1.21x over guarded (0.557-0.569 ms versus 0.613-0.675 ms). The median-of-
+> run medians was 0.560 ms, 1.14x faster than guarded and 4.56x faster than the old
+> 24-submit path; peak Tctl was 57.875 C. A subsequent six-way fixed-tree/subgroup
+> tournament found that 128-lane reductions cut the paired path again. The explicit
+> fixed tree beat the 64-lane control by 1.198-1.236x in three qualification runs and
+> was promoted for this exact shape on RADV GFX1151/Mesa 25.2.8; three final production
+> runs measured 0.435-0.464 ms
+> (0.440 ms median), 1.47x over guarded and 5.61x over the old path by median-of-run
+> medians. CPU relative L2 remained 2.789e-7 and output remained bit-repeatable. The
+> 64-lane implementation stays the device-limit/platform fallback. An explicit fixed-N
+> `RoutedMoeProgram` now pins private mapped activations/metadata, immutable per-item
+> descriptors and scratch, and reusable overwrite/accumulate command buffers. For
+> independent work it records N routed-MoE operator evaluations into one submission and
+> fence. On the same qualified RADV GFX1151/Mesa 25.2.8 H=2048/F=512/K=8/Tree128 path,
+> all three clean binary runs cleared the 1.10x gate for N=2/4/8/16; median paired
+> speedups were 1.335x, 1.859x, 2.154x, and 2.176x, and both a later post-qualification
+> run and the exact manifested-source release run passed the asserted gate. N=1's
+> three-run median was only 1.055x, so it remains NO-GO and is not the default. All
+> program results matched independent production calls bit for bit, all four ignored
+> live Vulkan tests passed, and qualification peaked at 61.500 C under the 75/90 C
+> guard. These are routed-MoE operator evaluations/s for parallel independent items,
+> not individual expert evaluations/s or autoregressive tokens/s.
+> Model-scoped fit accounting, direct checkpoint identity/loading,
+> complete command coverage, real-checkpoint token parity, and end-to-end throughput are
+> still required before any M4 gate can pass.
+> Design and commands: `docs/research/native-acceleration.md`; fixed-N qualification:
+> `docs/research/native-routed-moe-program-run-2026-09-07.md`.
+>
+> **Native-BF16 research update (2026-09-08): promoted to trace replay, not runtime.** A
+> standalone HIP/rocWMMA route produced native gfx1151 BF16 WMMA and beat the frozen Vulkan
+> routed-operator control by `2.224x–6.957x` for `N=2–16`; `N=1` reached `1.409x`
+> and missed its `1.50x` gate. It uses ideal eight-expert overlap and two BF16
+> activation boundaries, so it is not an end-to-end token result. Gate/up/SiLU
+> fusion and HIP Graph replay were negative. A final down-WMMA/reduction fusion
+> remained bit-identical over four adversarial route families but delivered only
+> `1.024x–1.031x` at the four median-of-three decision cells and failed every
+> aggregate threshold. The real-weight resident-layer target is now complete as a
+> research gate: layer-3 RMSNorm, device router/stable top-k, shared+routed experts,
+> residual, and state remain resident. A one-time GPU transpose preserves every
+> expert BF16 value while preparing rocWMMA's efficient Matrix-B layout; it measured
+> `2.9455x` over checkpoint layout. A deterministic parallel router added a
+> `1.236879x` median-of-three incremental gain. The combined path reached
+> `0.378158 ms` per fixed-route MoE-FFN sublayer with exact routes,
+> bit-deterministic repeats, and `1.205e-7` CPU-relative L2. Forty FFNs imply a
+> 66.11 tokens/s FFN-only ceiling, not full-model throughput. A subsequent
+> route-aware `B=16` real-weight cohort retained exact routes and caller-order
+> reduction while grouping requests by expert. It measured `1.892540x` on a
+> favorable correlated corpus and a `1.360078x` median paired speedup across
+> three decorrelated hashed corpora (99 active experts at the median), or
+> 3,431.34 independent single-layer FFN evaluations/s. All three independent
+> runs passed the prospective numerical-equivalence gate, although complete
+> outputs are not bit-exact. This promotes the mechanism only to replay of
+> captured real activations across prompts, positions, and layers; production
+> remains NO-GO until full logits/token parity, bounded cohort delay, and the
+> runtime ownership/admission seam pass. Records:
+> `docs/research/native-bf16-wmma-run-2026-09-08.md`,
+> `tools/hip/qwen35-resident-layer-results-2026-09-08.md`, and
+> `tools/hip/qwen35-route-cohort-results-2026-09-08.md`.
 
 ---
 

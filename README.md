@@ -20,8 +20,9 @@ streaming now has bounded cyclic/demand caches, checked fit planning, cgroup-awa
 budgets, measured RSS/I/O reporting, and default refusal of unsafe checkpoint storage.
 GGUF and Safetensors now feed those memory modes through the same checked, format-neutral
 weight-range contract.
-A 257 GB Qwen3-Coder-480B checkpoint decodes coherently, and 8.60% faster per generated
-token with prefetch on than off across three paired, byte-identical trials, inside a hard
+A 275.55 GB (256.62 GiB) Qwen3-Coder-480B checkpoint decodes coherently, with 8.60%
+lower median seconds per generated token when prefetch is on across three paired,
+byte-identical trials, inside a hard
 32 GiB no-swap cgroup on a 94 GiB-RAM host -- 2.73x physical RAM, closing the literal
 several-times-larger-than-physical-RAM gate. Streamed and resident execution are also
 byte-identical on the 30B checkpoint. The
@@ -37,6 +38,63 @@ product-client smoke completed its tool turn and final replay in 1,622,970 ms (a
 `RuntimeMax` and exited with timeout status 143. The inference/build result passed; the
 service lifecycle did not pass cleanly. The previous generation (`exec-bog`) remained
 untouched on port 6767 while v2 used the isolated port 6768.
+
+M4 native acceleration is now in bring-up, without claiming a full-model gate. The
+Radeon 8060S path has persistent packed weights, a mandatory-budget Vulkan arena,
+device-resident routed scratch, and a one-submit BF16 routed-MoE graph. Host-qualified
+paired BF16 loads and a balanced reduction-kernel tournament reduced the Qwen3.6-shaped
+H=2048/F=512/K=8 operator from a 0.637 ms guarded median first to 0.560 ms, then to a
+0.440 ms final production median. The deterministic 128-lane tree is selected for this
+exact shape on the qualified RADV GFX1151/Mesa 25.2.8 stack; the 64-lane tree remains
+every other shape/platform/driver's fallback. CPU-relative L2 stays below 3e-7 and
+repeats are bit exact. A new explicit fixed-N program pins private persistent mappings,
+immutable per-item descriptors and scratch, and reusable overwrite/accumulate command
+buffers so N independent routed-MoE operator evaluations use one submission and fence.
+Across three clean-binary runs, every N=2/4/8/16 paired comparison cleared the scoped
+1.10x gate; median-of-run speedups were 1.335x, 1.859x, 2.154x, and 2.176x. The hardened
+asserted gate passed in both post-qualification and exact manifested-source release
+verification runs, and all four ignored live Vulkan tests passed with exact-bit program
+parity. N=1 measured a 1.055x three-run median, remained below its 1.10x decision line,
+and is not the production default. These rates are independent routed-MoE operator
+evaluations/s, not individual expert evaluations/s or autoregressive tokens/s, and the
+qualification applies only to RADV GFX1151/Mesa 25.2.8 at H=2048/F=512/K=8/Tree128 and
+the tested N values. Golden ExAIRt/Mimic serving remains untouched. The exact latest
+qualification is in
+[the reusable-program record](docs/research/native-routed-moe-program-run-2026-09-07.md).
+
+An isolated HIP/rocWMMA branch also proved that gfx1151 executes the same
+Qwen3.6-shaped routed operator with native BF16 WMMA. Against the frozen Vulkan
+control it reached `2.224x–6.957x` at `N=2–16`; `N=1` reached `1.409x` and
+missed the `1.50x` gate. Three follow-up ideas—gate/up/SiLU fusion, HIP Graph
+replay, and down/reduction fusion—were numerically correct but failed their
+speed gates. Exact synthetic evidence is in
+[the native BF16 WMMA record](docs/research/native-bf16-wmma-run-2026-09-08.md).
+
+The real Qwen3.6 layer-3 follow-up found the batch-1 path: preserve every expert
+BF16 value but rearrange the weights once on the GPU into rocWMMA's efficient
+Matrix-B layout, then use a deterministic parallel router. Prepared layout was
+`2.9455x` faster than checkpoint layout in its paired test; the parallel router
+added a `1.236879x` median-of-three incremental speedup. The combined candidate
+reached a `0.378158 ms` median of medians, or 2,644.40 fixed-route MoE-FFN
+sublayers/s, with exact top-8 IDs, bit-deterministic repeats, and `1.205e-7`
+CPU-relative L2. Forty such FFNs imply a 66.11 tokens/s **FFN-only ceiling**,
+not an end-to-end claim. This remains a cache-favorable one-vector research
+gate; rotating real activation cohorts and complete-model logits/tokens are
+required before runtime promotion. Exact evidence is in
+[the real-weight resident-layer record](tools/hip/qwen35-resident-layer-results-2026-09-08.md).
+
+A route-aware `B=16` follow-up then grouped independent requests by selected
+expert while retaining each request's exact router result and reduction order.
+The favorable correlated corpus measured `1.892540x`; three decorrelated
+hashed corpora measured a `1.360078x` median paired speedup, with 99 of 256
+experts active across the median cohort. That is 3,431.34 independent
+single-layer MoE-FFN evaluations/s (`0.291431 ms/request` amortized), not
+single-request latency or generated tokens/s. All three runs passed the
+prospective numerical-equivalence gate, but complete outputs are not bit-exact.
+The mechanism is promoted only to captured real-activation trace replay;
+production integration remains a NO-GO and the golden runtime is unchanged.
+Exact evidence is in the
+[route-cohort record](tools/hip/qwen35-route-cohort-results-2026-09-08.md).
 
 ---
 
@@ -173,7 +231,7 @@ and each is independently testable with no model, no GPU, and no network.
          │
   beholdd-memory                residency, streaming, caches, pinning
          │
-  beholdd-backend               device abstraction — cpu, vulkan, hag
+  beholdd-backend               execution seam + CPU; arena/batched Vulkan bring-up
          │
   beholdd-kernel                the arithmetic, per ISA
          │
@@ -185,7 +243,7 @@ and each is independently testable with no model, no GPU, and no network.
 | `beholdd-core` | tensor/shape/dtype vocabulary, quant formats (MXFP4, FP8-E4M3, E8M0, bf16) | any I/O, any arithmetic |
 | `beholdd-format` | checkpoint readers — safetensors, GGUF — and tensor discovery | what the tensors mean |
 | `beholdd-kernel` | matmul, matvec, norms, rope, softmax, per ISA (AVX-512, NEON, scalar) | scheduling, threading policy |
-| `beholdd-backend` | the `Device` trait and its implementations — `cpu`, `vulkan`, `hag` | which model is running |
+| `beholdd-backend` | immediate `Device`, owned/recorded `ExecutionDevice`, CPU oracles, and isolated arena-backed Vulkan bring-up | which model is running; HAG until Vulkan proves the seam |
 | `beholdd-model` | the concrete Qwen3-MoE architecture today; common composed/declarative architecture interfaces are planned | where weights come from |
 | `beholdd-memory` | residency, bounded weight-range caches, phase-aware prefetch and the fit contract | model semantics |
 | `beholdd-runtime` | `.beholdd` layout, config, registry, request scheduling | HTTP |
@@ -201,8 +259,12 @@ hash routing — all genuinely new. Adding Qwen3-MoE next to it should be assemb
 RMSNorm, RoPE, SwiGLU, a top-k router, all of which already exist. If it is not assembly,
 the seam is in the wrong place. See [Architectures are the extension point](#architectures-are-the-extension-point).
 
-**A new backend does not touch model code.** Every backend implements the same `Device`
-trait, and a model is written once. The order they arrive in:
+**A new backend must not touch model code.** CPU is currently the only complete `Device`
+implementation. The backend crate now also has an object-safe, owned-resource
+`ExecutionDevice` seam and a sequential CPU interpreter for recorded semantic commands.
+The arena-backed Vulkan slice remains isolated until model-scoped fit budgeting and direct
+checkpoint loading can use that seam without hiding a second full checkpoint copy. A model
+remains written once; the planned backend order is:
 
 | backend | role | when |
 |---|---|---|
@@ -285,9 +347,11 @@ One place, `~/.beholdd`, organised and documented:
 
 ### Platform
 
-Linux is the primary target and the one that must always work. macOS and Windows are
-supported for the embedded and CLI paths. Nothing platform-specific may live above
-`beholdd-backend`.
+Linux is the only currently implemented and validated target. macOS and Windows support
+for the embedded and CLI paths is a goal, not a present claim: fit planning, process
+measurement and storage classification still consume Linux `/proc`, cgroup, mount and
+sysfs interfaces. New platform-specific arithmetic belongs below `beholdd-backend`, while
+OS policy needs an explicit portable seam of its own.
 
 ## Native serving
 
