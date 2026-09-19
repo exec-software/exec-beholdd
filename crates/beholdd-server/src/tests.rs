@@ -8,7 +8,10 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use axum::response::Response;
-use beholdd_runtime::{FinishReason, GenerateRequest, Generation, InferenceRuntime, ModelInfo};
+use beholdd_runtime::{
+    FinishReason, GenerateRequest, Generation, InferenceRuntime, ModelCapabilities,
+    ModelCompatibility, ModelInfo,
+};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tokio::sync::Notify;
@@ -30,6 +33,7 @@ impl FakeRuntime {
             model: ModelInfo {
                 id: "qwen-test".to_owned(),
                 loaded: true,
+                compatibility: ModelCompatibility::Compatible(ModelCapabilities::default()),
             },
             generation: Generation {
                 text: text.to_owned(),
@@ -137,6 +141,7 @@ impl InferenceRuntime for CancellationRuntime {
         Ok(vec![ModelInfo {
             id: "qwen-test".to_owned(),
             loaded: true,
+            compatibility: ModelCompatibility::Compatible(ModelCapabilities::default()),
         }])
     }
 
@@ -165,6 +170,7 @@ impl InferenceRuntime for PanicRuntime {
         Ok(vec![ModelInfo {
             id: "qwen-test".to_owned(),
             loaded: true,
+            compatibility: ModelCompatibility::Compatible(ModelCapabilities::default()),
         }])
     }
 
@@ -188,6 +194,7 @@ impl InferenceRuntime for AdmissionRuntime {
         Ok(vec![ModelInfo {
             id: "qwen-test".to_owned(),
             loaded: false,
+            compatibility: ModelCompatibility::Compatible(ModelCapabilities::default()),
         }])
     }
 
@@ -305,7 +312,40 @@ async fn health_and_models_have_stable_openai_shapes() {
     assert_eq!(models["object"], "list");
     assert_eq!(models["data"][0]["id"], "qwen-test");
     assert_eq!(models["data"][0]["loaded"], true);
+    assert_eq!(models["data"][0]["compatibility"], "compatible");
+    assert_eq!(models["data"][0]["capabilities"], json!(["completion"]));
     assert!(models["data"][0].get("path").is_none());
+}
+
+#[tokio::test]
+async fn unverified_models_do_not_claim_executable_capabilities() {
+    let mut runtime = FakeRuntime::new("unused", &["unused"]);
+    runtime.model.loaded = false;
+    runtime.model.compatibility = ModelCompatibility::Unverified;
+    let response = router(Arc::new(runtime))
+        .oneshot(request(Method::GET, "/v1/models", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let model = &body_json(response).await["data"][0];
+    assert_eq!(model["loaded"], false);
+    assert_eq!(model["compatibility"], "unverified");
+    assert_eq!(model["capabilities"], json!([]));
+}
+
+#[tokio::test]
+async fn model_names_never_infer_an_unimplemented_vision_capability() {
+    let mut runtime = FakeRuntime::new("ok", &["ok"]);
+    runtime.model.id = "qwen3.6-vision".to_owned();
+    let response = router(Arc::new(runtime))
+        .oneshot(request(Method::GET, "/v1/models", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(response).await["data"][0]["capabilities"],
+        json!(["completion"])
+    );
 }
 
 #[tokio::test]
@@ -334,6 +374,60 @@ async fn nonstream_completion_has_usage_and_renders_qwen_prompt() {
         requests[0].prompt,
         "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n"
     );
+}
+
+#[tokio::test]
+async fn text_content_parts_are_normalized_before_prompt_rendering() {
+    let runtime = Arc::new(FakeRuntime::new("ok", &["ok"]));
+    let app = router(runtime.clone());
+    let response = app
+        .oneshot(request(
+            Method::POST,
+            "/v1/chat/completions",
+            completion_request(json!({"messages":[{
+                "role":"user",
+                "content":[
+                    {"type":"text", "text":"Hello "},
+                    {"type":"text", "text":"from parts"}
+                ]
+            }]})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        runtime.requests.lock().unwrap()[0].prompt,
+        "<|im_start|>user\nHello from parts<|im_end|>\n<|im_start|>assistant\n"
+    );
+}
+
+#[tokio::test]
+async fn image_content_is_rejected_as_unsupported_before_generation() {
+    let runtime = Arc::new(FakeRuntime::new("unused", &["unused"]));
+    let response = router(runtime.clone())
+        .oneshot(request(
+            Method::POST,
+            "/v1/chat/completions",
+            completion_request(json!({"messages":[{
+                "role":"user",
+                "content":[
+                    {"type":"text", "text":"Describe this."},
+                    {"type":"image_url", "image_url":{"url":"data:image/png;base64,AA=="}}
+                ]
+            }]})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(body["error"]["param"], "messages");
+    assert_eq!(body["error"]["code"], "unsupported_content_type");
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("model \"qwen-test\" does not support image input"));
+    assert!(runtime.requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -553,7 +647,7 @@ async fn strict_request_errors_use_openai_error_envelopes() {
         ),
         (
             json!({"model":"qwen-test", "messages":[{
-                "role":"user", "content":[{"type":"text", "text":"x"}]
+                "role":"user", "content":[{"type":"text", "text":3}]
             }]}),
             StatusCode::BAD_REQUEST,
             "invalid_request",

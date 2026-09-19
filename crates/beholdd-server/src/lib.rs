@@ -27,6 +27,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use beholdd_runtime::{
     FinishReason as RuntimeFinishReason, GenerateRequest, Generation, InferenceRuntime,
+    ModelCapabilities, ModelCompatibility,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -36,8 +37,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 
 use protocol::{
-    render_prompt, translate_output, ChatRequest, ProtocolError, ToolDefinition, TranslatedOutput,
-    DEFAULT_MAX_TOKENS, MAX_TOKENS,
+    normalize_message_content, render_prompt, translate_output, ChatRequest, ProtocolError,
+    ToolDefinition, TranslatedOutput, DEFAULT_MAX_TOKENS, MAX_TOKENS,
 };
 
 static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -88,12 +89,20 @@ async fn models(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
     let data = models
         .into_iter()
         .map(|model| {
+            let (compatibility, capabilities) = match model.compatibility {
+                ModelCompatibility::Unverified => ("unverified", Vec::new()),
+                ModelCompatibility::Compatible(ModelCapabilities::CompletionOnly) => {
+                    ("compatible", vec!["completion"])
+                }
+            };
             json!({
                 "id": model.id,
                 "object": "model",
                 "created": 0,
                 "owned_by": "beholdd",
                 "loaded": model.loaded,
+                "compatibility": compatibility,
+                "capabilities": capabilities,
             })
         })
         .collect::<Vec<_>>();
@@ -104,8 +113,10 @@ async fn chat_completions(
     State(state): State<AppState>,
     payload: Result<Json<ChatRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let request = payload.map_err(ApiError::json)?.0;
+    let mut request = payload.map_err(ApiError::json)?.0;
     validate_request(&state, &request)?;
+    normalize_message_content(&mut request.messages, &request.model)
+        .map_err(ApiError::request_protocol)?;
     let tools = request.tools.unwrap_or_default();
     let prompt = render_prompt(&request.messages, &tools).map_err(ApiError::request_protocol)?;
     let max_new_tokens = request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
@@ -169,7 +180,7 @@ fn validate_request(state: &AppState, request: &ChatRequest) -> Result<(), ApiEr
         }
     }
     let models = state.runtime.models().map_err(ApiError::runtime)?;
-    if !models.iter().any(|model| model.id == request.model) {
+    if !models.into_iter().any(|model| model.id == request.model) {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             format!("model {:?} was not found", request.model),
@@ -695,7 +706,7 @@ impl ApiError {
     }
 
     fn request_protocol(error: ProtocolError) -> Self {
-        Self::invalid(error.message, error.param, "invalid_request")
+        Self::invalid(error.message, error.param, error.code)
     }
 
     fn generated_protocol(error: ProtocolError) -> Self {
@@ -704,7 +715,7 @@ impl ApiError {
             error.message,
             "server_error",
             None,
-            "tool_call_parse_error",
+            error.code,
         )
     }
 

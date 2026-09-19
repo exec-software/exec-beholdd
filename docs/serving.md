@@ -8,11 +8,11 @@ claim of production throughput or a clean service-lifecycle test.
 
 The current native boundary is intentionally narrow:
 
-- GGUF checkpoints with `general.architecture: qwen3moe` only;
+- GGUF checkpoints with exact `general.architecture` tags `qwen3` or `qwen3moe`;
 - CPU execution through beholdd's own model, memory, backend, and kernel crates;
 - exact resident or exact streamed checkpoint bytes, selected explicitly;
 - lazy model loading and process-observed `loaded` state;
-- OpenAI-compatible health, model-list, and chat-completion routes;
+- OpenAI-compatible health, capability-bearing model-list, and chat-completion routes;
 - deterministic Qwen3-Coder chat and native tool-call translation; and
 - the same `NativeRuntime` available in process through `beholdd-embed`.
 
@@ -50,8 +50,11 @@ Creating the runtime registers configured IDs but does not open or allocate a mo
 first `/v1/chat/completions` request for an ID performs storage checks, binds the GGUF and
 tokenizer, makes a fit plan, and materializes the configured weight source. With the
 resident example that first request reads the full 32.48 GB checkpoint, so startup
-latency belongs to that request. `/v1/models` reports `loaded: false` before it and probes
-the live bound model/weight source for `loaded: true` afterward.
+latency belongs to that request. Before a successful bind, `/v1/models` reports
+`loaded: false`, `compatibility: "unverified"`, and an empty `capabilities` array; a bad or
+unsupported configured path therefore makes no executable-model claim. A published model
+reports `compatibility: "compatible"` and `capabilities: ["completion"]`, while `loaded`
+continues to come from the live model/weight-source probe.
 
 M3 keeps at most one model bound in a `NativeRuntime`. Before a request loads or uses its
 selected ID, the runtime evicts every other bound model (including resident weights,
@@ -117,8 +120,12 @@ models:
 ```
 
 The model is labelled 30B parameters, just below the preferred 32B–120B testing band,
-and its Q8_0 checkpoint occupies 32,483,934,528 bytes. It is currently the only validated
-native-serving checkpoint. Qwen3.6 (`qwen35moe`), Qwen3-Coder-Next (`qwen3next`), and
+and its Q8_0 checkpoint occupies 32,483,934,528 bytes. It remains the fully gated serving
+checkpoint. Dense Qwen3 also has a strict real-checkpoint bind and stable native decode
+gate on Qwen3-0.6B-Q8_0; its independent f64 result agrees with beholdd but does not select
+the same first token as llama.cpp's activation-requantized Q8_0 CPU path, so no llama.cpp
+token-parity claim is made. See the [dense Qwen3 gate record](research/native-qwen3-dense.md).
+Qwen3.6 (`qwen35moe`), Qwen3-Coder-Next (`qwen3next`), dense Qwen3.5 (`qwen35`), and
 GPT-OSS (`gpt-oss`) are different architectures and are rejected today.
 
 ## HTTP API
@@ -128,7 +135,7 @@ The server currently exposes three routes:
 | method and path | result |
 |---|---|
 | `GET /health` | `{"status":"ok"}`; does not load a model. |
-| `GET /v1/models` | OpenAI-style model list with beholdd's observed `loaded` boolean on each entry. |
+| `GET /v1/models` | OpenAI-style model list with observed `loaded`, binding-derived `compatibility`, and explicit `capabilities` on each entry. |
 | `POST /v1/chat/completions` | Non-streaming JSON or SSE chat completion. The first request lazily loads its model. |
 
 Check health and configured residency:
@@ -152,8 +159,20 @@ curl -s http://127.0.0.1:6768/v1/chat/completions \
 ```
 
 `temperature` must be omitted or exactly `0`; sampling is not yet implemented.
-`max_tokens` defaults to 512 and must be between 1 and 8192. Message content is currently
-a string or null, not a multimodal content array.
+`max_tokens` defaults to 512 and must be between 1 and 8192. Message content may be a
+string, null where the role permits it, or an OpenAI content array made entirely of
+`{"type":"text","text":"..."}` parts. Text parts are concatenated in order before
+prompt rendering. An `image_url` part is recognized but current native models reject it
+with HTTP 400, `type: "invalid_request_error"`, `param: "messages"`, and
+`code: "unsupported_content_type"`; it is never silently discarded.
+
+Capabilities come from a successfully published executable runtime model, never from an ID,
+configured path, or GGUF architecture name that has not been bound. Consequently a lazy
+entry is `unverified` with no capabilities; the current native model becomes `compatible`
+with `capabilities: ["completion"]` only after successful binding. Vision is intentionally
+not representable yet because the runtime request contains only rendered text. The concrete
+native implementation and removal gates are tracked in the [Qwen3.6 vision replacement
+plan](research/native-qwen36-vision.md).
 
 For SSE, add `stream: true` and keep curl's output unbuffered:
 

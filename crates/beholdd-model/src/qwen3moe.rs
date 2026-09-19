@@ -1,13 +1,16 @@
-//! `qwen3moe` — the plainest architecture we run, and the first one beholdd binds.
+//! Strict shared execution core for dense `qwen3` and routed `qwen3moe` GGUF models.
 //!
-//! Chosen deliberately as the first: GQA, RMSNorm, RoPE, SwiGLU, a top-k router, and
-//! nothing else. No latent attention, no compressor, no hyper-connections, no hash
-//! routing. If binding this is difficult, the difficulty is our seam being in the wrong
-//! place rather than the architecture being hard — which is exactly the signal wanted
-//! from a first implementation.
+//! [`QwenModel`] dispatches only those two exact architecture tags. Both profiles share
+//! GQA, per-head Q/K RMSNorm, split-half RoPE, residuals, final RMSNorm, and the language
+//! model head. Dense Qwen3 uses one gated SwiGLU FFN per block; Qwen3-MoE uses full
+//! softmax, stable top-k routing over expert SwiGLU FFNs, and selected-probability
+//! renormalisation. Later families such as `qwen3next`, `qwen35`, and `qwen35moe` are
+//! different architectures and are not aliases here.
 //!
-//! It is also not a toy target: Qwen3-Coder-480B-A35B is this same architecture, so the
-//! work transfers directly from a 30B that fits in memory to a 480B that does not.
+//! Qwen3-MoE was chosen as the first concrete architecture because its conventional
+//! attention and routing made it a useful seam test. It is also not a toy target:
+//! Qwen3-Coder-480B-A35B uses the routed profile, so the work transfers directly from a
+//! 30B that fits in memory to a 480B that does not.
 //!
 //! # Two conventions that bite
 //!
@@ -16,19 +19,19 @@
 //! column count and `dims[1]` the row count. Reading them the other way round produces a
 //! transposed matrix that is often still the right *shape*, and therefore still runs.
 //!
-//! **Experts are one 3-D tensor, not N tensors.** `ffn_gate_exps.weight
+//! **Routed experts are one 3-D tensor, not N tensors.** `ffn_gate_exps.weight
 //! [2048, 768, 128]` is 128 contiguous slabs of a 768x2048 matrix. That is a gift for
 //! streaming — an expert is one contiguous run at a computable offset, with no index to
 //! consult — and it is why the loader records a stride rather than 128 names.
 //!
 //! # Semantics GGUF does not spell out
 //!
-//! This profile is deliberately narrow: every block is routed MoE, projections are
-//! bias-free, the gate activation is SiLU, and routing is full softmax followed by
-//! stable top-k and renormalisation. The target GGUF does not encode every one of those
-//! source-config switches. Therefore the binder accepts an exact tensor-name manifest
-//! and rejects extra bias, dense-FFN or shared-expert branches instead of silently
-//! ignoring semantics it cannot execute.
+//! Both profiles are deliberately narrow and bias-free. Dense blocks require exactly
+//! gate/up/down FFN weights. Routed blocks require exactly router and aggregate expert
+//! gate/up/down weights and currently reject shared-expert branches. GGUF does not encode
+//! every source-config semantic switch, so each binder accepts an architecture-specific
+//! metadata whitelist and exact tensor manifest instead of silently ignoring behavior it
+//! cannot execute.
 
 use anyhow::{bail, Context, Result};
 use beholdd_core::ggml_block_geometry;
@@ -54,8 +57,13 @@ impl WeightMemory {
         self.checkpoint_bytes
     }
 
-    /// Largest encoded byte range requested from a [`beholdd_memory::WeightSource`] at
-    /// one time by the current execution path.
+    /// Largest encoded-weight working set retained at one time by the current execution
+    /// path.
+    ///
+    /// This is one range for ordinary projections and routed-expert execution. Dense
+    /// Qwen3 retains gate, up, and down weights across the same position loop, so their
+    /// checked sum is one live cohort even though it is obtained as three requests.
+    /// The compatibility name predates that dense execution path.
     pub const fn largest_request_bytes(self) -> u64 {
         self.largest_request_bytes
     }
@@ -68,6 +76,30 @@ impl WeightMemory {
     pub const fn largest_matvec_elements(self) -> u64 {
         self.largest_matvec_elements
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FeedForwardProfile {
+    Dense,
+    Routed,
+}
+
+impl FeedForwardProfile {
+    const fn architecture(self) -> &'static str {
+        match self {
+            Self::Dense => "qwen3",
+            Self::Routed => "qwen3moe",
+        }
+    }
+}
+
+/// GGUF architectures implemented by the shared Qwen execution core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QwenArchitecture {
+    /// Dense Qwen3 with a gated SwiGLU feed-forward network in every block.
+    Qwen3,
+    /// Qwen3-MoE with a softmax top-k routed feed-forward network in every block.
+    Qwen3Moe,
 }
 
 /// Shapes and hyperparameters, read from the checkpoint rather than assumed.
@@ -86,11 +118,11 @@ pub struct Config {
     /// Per-head value width. The first implementation requires this to equal
     /// [`Config::head_dim`] because the attention output is head-shaped.
     pub(crate) value_head_dim: usize,
-    /// Routed experts per layer.
+    /// Routed experts per layer, or zero for dense Qwen3.
     pub(crate) n_experts: usize,
-    /// Experts evaluated per token.
+    /// Experts evaluated per token, or zero for dense Qwen3.
     pub(crate) n_experts_used: usize,
-    /// Inner width of one expert's FFN.
+    /// Inner width of a dense FFN or one routed expert.
     pub(crate) expert_ff: usize,
     /// Inner width of a shared expert, or zero when the architecture has none.
     pub(crate) shared_expert_ff: usize,
@@ -109,11 +141,16 @@ impl Config {
     /// guessed. The one exception is `expert_shared_feed_forward_length`: GGUF writers
     /// may omit it when the architecture has no shared expert, so absence means zero.
     pub fn from_gguf(g: &Gguf) -> Result<Config> {
+        Self::from_gguf_profile(g, FeedForwardProfile::Routed)
+    }
+
+    fn from_gguf_profile(g: &Gguf, profile: FeedForwardProfile) -> Result<Config> {
         let arch = g.arch().context("checkpoint has no general.architecture")?;
-        if arch != "qwen3moe" {
-            bail!("this loader is for qwen3moe, checkpoint says {arch}");
+        let expected_arch = profile.architecture();
+        if arch != expected_arch {
+            bail!("this loader is for {expected_arch}, checkpoint says {arch}");
         }
-        validate_arch_metadata(g, arch)?;
+        validate_arch_metadata(g, arch, profile)?;
         let need = |k: &str| -> Result<u64> {
             g.kv(k)
                 .and_then(|v| v.as_u64())
@@ -147,6 +184,15 @@ impl Config {
             .context("token_embd.weight vocabulary does not fit this host")?;
         let n_heads = need_usize("attention.head_count")?;
         let head_dim = need_usize("attention.key_length")?;
+        let (n_experts, n_experts_used, expert_ff, shared_expert_ff) = match profile {
+            FeedForwardProfile::Dense => (0, 0, need_usize("feed_forward_length")?, 0),
+            FeedForwardProfile::Routed => (
+                need_usize("expert_count")?,
+                need_usize("expert_used_count")?,
+                need_usize("expert_feed_forward_length")?,
+                optional_usize("expert_shared_feed_forward_length")?,
+            ),
+        };
         let cfg = Config {
             n_layers: need_usize("block_count")?,
             dim: need_usize("embedding_length")?,
@@ -154,10 +200,10 @@ impl Config {
             n_kv_heads: need_usize("attention.head_count_kv")?,
             head_dim,
             value_head_dim: need_usize("attention.value_length")?,
-            n_experts: need_usize("expert_count")?,
-            n_experts_used: need_usize("expert_used_count")?,
-            expert_ff: need_usize("expert_feed_forward_length")?,
-            shared_expert_ff: optional_usize("expert_shared_feed_forward_length")?,
+            n_experts,
+            n_experts_used,
+            expert_ff,
+            shared_expert_ff,
             vocab,
             eps: g
                 .kv("attention.layer_norm_rms_epsilon")
@@ -204,19 +250,21 @@ impl Config {
         }
         if cfg.value_head_dim != cfg.head_dim {
             bail!(
-                "qwen3moe value head dimension {} differs from key/query dimension {}; this attention path requires them equal",
+                "{arch} value head dimension {} differs from key/query dimension {}; this attention path requires them equal",
                 cfg.value_head_dim,
                 cfg.head_dim
             );
         }
-        if cfg.n_experts == 0 || cfg.n_experts_used == 0 || cfg.n_experts_used > cfg.n_experts {
+        if profile == FeedForwardProfile::Routed
+            && (cfg.n_experts == 0 || cfg.n_experts_used == 0 || cfg.n_experts_used > cfg.n_experts)
+        {
             bail!(
                 "invalid expert routing: top-{} of {} experts",
                 cfg.n_experts_used,
                 cfg.n_experts
             );
         }
-        if cfg.shared_expert_ff != 0 {
+        if profile == FeedForwardProfile::Routed && cfg.shared_expert_ff != 0 {
             bail!(
                 "qwen3moe checkpoint has a shared expert of width {}; shared experts are not implemented",
                 cfg.shared_expert_ff
@@ -250,16 +298,20 @@ impl Config {
     pub fn head_dim(&self) -> usize {
         self.head_dim
     }
-    /// Routed expert count.
+    /// Routed expert count, or zero for dense Qwen3.
     pub fn n_experts(&self) -> usize {
         self.n_experts
     }
-    /// Experts selected per token.
+    /// Experts selected per token, or zero for dense Qwen3.
     pub fn n_experts_used(&self) -> usize {
         self.n_experts_used
     }
-    /// One expert's inner width.
+    /// One expert's inner width, or the dense FFN width for `qwen3`.
     pub fn expert_ff(&self) -> usize {
+        self.expert_ff
+    }
+    /// Dense-FFN or per-expert inner width.
+    pub fn feed_forward_length(&self) -> usize {
         self.expert_ff
     }
     /// Vocabulary size.
@@ -285,19 +337,19 @@ impl Config {
 /// This is intentionally a whitelist. A future checkpoint that adds RoPE scaling,
 /// router scaling, activation clamps, grouped routing or another architecture switch
 /// must fail at bind time rather than be run as if that switch were absent.
-fn validate_arch_metadata(g: &Gguf, arch: &str) -> Result<()> {
+fn validate_arch_metadata(g: &Gguf, arch: &str, profile: FeedForwardProfile) -> Result<()> {
     let prefix = format!("{arch}.");
     for key in g.metadata().keys().filter(|key| key.starts_with(&prefix)) {
         let suffix = &key[prefix.len()..];
-        if !supports_arch_metadata(suffix) {
+        if !supports_arch_metadata(suffix, profile) {
             bail!("unsupported {arch} architecture metadata: {key}");
         }
     }
     Ok(())
 }
 
-fn supports_arch_metadata(suffix: &str) -> bool {
-    matches!(
+fn supports_arch_metadata(suffix: &str, profile: FeedForwardProfile) -> bool {
+    let common = matches!(
         suffix,
         "attention.head_count"
             | "attention.head_count_kv"
@@ -307,13 +359,18 @@ fn supports_arch_metadata(suffix: &str) -> bool {
             | "block_count"
             | "context_length"
             | "embedding_length"
-            | "expert_count"
-            | "expert_feed_forward_length"
-            | "expert_shared_feed_forward_length"
-            | "expert_used_count"
             | "feed_forward_length"
             | "rope.freq_base"
-    )
+    );
+    common
+        || (profile == FeedForwardProfile::Routed
+            && matches!(
+                suffix,
+                "expert_count"
+                    | "expert_feed_forward_length"
+                    | "expert_shared_feed_forward_length"
+                    | "expert_used_count"
+            ))
 }
 
 /// A bound tensor: where its bytes are and what shape they make.
@@ -325,6 +382,21 @@ struct Bound {
     rows: usize,
     /// Input columns.
     cols: usize,
+}
+
+#[derive(Debug)]
+enum FeedForward {
+    Dense {
+        gate: Bound,
+        up: Bound,
+        down: Bound,
+    },
+    Routed {
+        router: Bound,
+        gate_exps: Bound,
+        up_exps: Bound,
+        down_exps: Bound,
+    },
 }
 
 /// One block's weights, located but not loaded.
@@ -346,17 +418,14 @@ struct Layer {
     pub wo: Bound,
     /// Pre-FFN RMSNorm weight.
     pub ffn_norm: Bound,
-    /// Router: dim -> n_experts.
-    pub router: Bound,
-    /// All experts' gate matrices, one 3-D tensor.
-    pub gate_exps: Bound,
-    /// All experts' up matrices.
-    pub up_exps: Bound,
-    /// All experts' down matrices.
-    pub down_exps: Bound,
+    /// Dense or routed feed-forward weights.
+    pub ffn: FeedForward,
 }
 
-/// A located `qwen3moe` checkpoint.
+/// Located Qwen execution core.
+///
+/// [`Qwen3Moe::load`] remains a strict routed-`qwen3moe` API. [`QwenModel`] also uses
+/// this representation internally after its separate dense-`qwen3` profile bind.
 #[derive(Debug)]
 pub struct Qwen3Moe {
     checkpoint_id: CheckpointId,
@@ -374,18 +443,101 @@ pub struct Qwen3Moe {
     checkpoint_bytes: u64,
 }
 
+/// Strict dispatcher for the Qwen architectures beholdd can execute.
+///
+/// Dispatch is driven only by `general.architecture`. Each branch then validates its
+/// own metadata whitelist and exact tensor manifest; related names such as `qwen35`,
+/// `qwen35moe`, and `qwen3next` are not aliases for either implemented architecture.
+#[derive(Debug)]
+pub struct QwenModel {
+    architecture: QwenArchitecture,
+    core: Qwen3Moe,
+}
+
+impl QwenModel {
+    /// Bind the exact architecture declared by a GGUF checkpoint.
+    pub fn load(gguf: &Gguf) -> Result<Self> {
+        let architecture = match gguf
+            .arch()
+            .context("checkpoint has no general.architecture")?
+        {
+            "qwen3" => QwenArchitecture::Qwen3,
+            "qwen3moe" => QwenArchitecture::Qwen3Moe,
+            other => bail!(
+                "unsupported GGUF architecture {other:?}; implemented architectures are qwen3 and qwen3moe"
+            ),
+        };
+        let profile = match architecture {
+            QwenArchitecture::Qwen3 => FeedForwardProfile::Dense,
+            QwenArchitecture::Qwen3Moe => FeedForwardProfile::Routed,
+        };
+        Ok(Self {
+            architecture,
+            core: Qwen3Moe::load_profile(gguf, profile)?,
+        })
+    }
+
+    /// Architecture selected from the checkpoint's exact GGUF tag.
+    pub const fn architecture(&self) -> QwenArchitecture {
+        self.architecture
+    }
+
+    /// Validated, immutable model configuration.
+    pub fn config(&self) -> &Config {
+        self.core.config()
+    }
+
+    /// Encoded checkpoint size, maximum concurrent encoded-weight working set, and
+    /// maximum individual matvec geometry.
+    pub fn weight_memory(&self) -> Result<WeightMemory> {
+        self.core.weight_memory()
+    }
+
+    /// Conservative logical bytes used by greedy decode buffers.
+    pub fn greedy_decode_buffer_bytes(
+        &self,
+        prompt_tokens: usize,
+        max_new_tokens: usize,
+    ) -> Result<u64> {
+        self.core
+            .greedy_decode_buffer_bytes(prompt_tokens, max_new_tokens)
+    }
+
+    /// Conservative logical bytes used by serving-oriented greedy generation.
+    pub fn greedy_generate_buffer_bytes(
+        &self,
+        prompt_tokens: usize,
+        max_new_tokens: usize,
+    ) -> Result<u64> {
+        self.core
+            .greedy_generate_buffer_bytes(prompt_tokens, max_new_tokens)
+    }
+
+    /// Total routed-expert bytes, or an error when this is a dense model.
+    pub fn expert_bytes(&self) -> Result<u64> {
+        self.core.expert_bytes()
+    }
+
+    /// Byte offset and encoded stride of one routed gate expert.
+    pub fn gate_expert_slice(&self, layer: usize, expert: usize) -> Result<(u64, u64)> {
+        self.core.gate_expert_slice(layer, expert)
+    }
+}
+
 impl Qwen3Moe {
     /// Validated, immutable model configuration.
     pub fn config(&self) -> &Config {
         &self.cfg
     }
 
-    /// Encoded checkpoint size and maximum single-request geometry.
+    /// Encoded checkpoint size, maximum concurrent encoded-weight working set, and
+    /// maximum individual matvec geometry.
     ///
     /// This is metadata-only: it performs no payload read or allocation proportional to
     /// model size. Expert aggregates are counted in `checkpoint_bytes`, while the
-    /// largest request considers one routed-expert slab because that is what execution
-    /// materialises at once.
+    /// routed execution's largest live cohort considers one expert slab because that is
+    /// what it materialises at once. Dense execution accounts for all three FFN matrices
+    /// retained concurrently across its position loop.
     pub fn weight_memory(&self) -> Result<WeightMemory> {
         let mut largest_request_bytes = 0u64;
         let mut largest_matvec_elements = 0u64;
@@ -429,25 +581,48 @@ impl Qwen3Moe {
                 &layer.k_norm,
                 &layer.wo,
                 &layer.ffn_norm,
-                &layer.router,
             ] {
                 consider(bound.tensor.nbytes(), bound.rows, bound.cols)?;
             }
-            for bound in [&layer.gate_exps, &layer.up_exps, &layer.down_exps] {
-                let experts =
-                    u64::try_from(self.cfg.n_experts).context("expert count does not fit u64")?;
-                if bound.tensor.nbytes() % experts != 0 {
-                    bail!(
-                        "aggregate expert tensor has {} bytes, not divisible by {experts} experts",
-                        bound.tensor.nbytes()
-                    );
+            match &layer.ffn {
+                FeedForward::Dense { gate, up, down } => {
+                    for bound in [gate, up, down] {
+                        consider(bound.tensor.nbytes(), bound.rows, bound.cols)?;
+                    }
+                    let live_dense_bytes = gate
+                        .tensor
+                        .nbytes()
+                        .checked_add(up.tensor.nbytes())
+                        .and_then(|bytes| bytes.checked_add(down.tensor.nbytes()))
+                        .context("dense FFN live encoded-weight cohort overflows")?;
+                    // The cohort contributes encoded residency but no simultaneous
+                    // dequantized-matrix scratch: its three matvec calls are sequential.
+                    consider(live_dense_bytes, 0, 0)?;
                 }
-                let bytes = bound
-                    .tensor
-                    .nbytes()
-                    .checked_div(experts)
-                    .context("expert tensor has zero experts")?;
-                consider(bytes, bound.rows, bound.cols)?;
+                FeedForward::Routed {
+                    router,
+                    gate_exps,
+                    up_exps,
+                    down_exps,
+                } => {
+                    consider(router.tensor.nbytes(), router.rows, router.cols)?;
+                    for bound in [gate_exps, up_exps, down_exps] {
+                        let experts = u64::try_from(self.cfg.n_experts)
+                            .context("expert count does not fit u64")?;
+                        if bound.tensor.nbytes() % experts != 0 {
+                            bail!(
+                                "aggregate expert tensor has {} bytes, not divisible by {experts} experts",
+                                bound.tensor.nbytes()
+                            );
+                        }
+                        let bytes = bound
+                            .tensor
+                            .nbytes()
+                            .checked_div(experts)
+                            .context("expert tensor has zero experts")?;
+                        consider(bytes, bound.rows, bound.cols)?;
+                    }
+                }
             }
         }
         Ok(WeightMemory {
@@ -597,7 +772,12 @@ impl Qwen3Moe {
     /// matvec, and a tensor that is merely *absent* would otherwise read as zeros and
     /// still generate text.
     pub fn load(gguf: &Gguf) -> Result<Qwen3Moe> {
-        let cfg = Config::from_gguf(gguf)?;
+        Self::load_profile(gguf, FeedForwardProfile::Routed)
+    }
+
+    fn load_profile(gguf: &Gguf, profile: FeedForwardProfile) -> Result<Qwen3Moe> {
+        let cfg = Config::from_gguf_profile(gguf, profile)?;
+        let arch = profile.architecture();
         let checkpoint_bytes = gguf.names().try_fold(0u64, |total, name| {
             total
                 .checked_add(
@@ -608,18 +788,21 @@ impl Qwen3Moe {
                 .context("total encoded checkpoint bytes overflow")
         })?;
         for name in gguf.names() {
-            if !supports_tensor_name(name, cfg.n_layers) {
-                bail!("unsupported qwen3moe tensor: {name}");
+            if !supports_tensor_name(name, cfg.n_layers, profile) {
+                bail!("unsupported {arch} tensor: {name}");
             }
         }
         let required_tensors = cfg
             .n_layers
-            .checked_mul(12)
+            .checked_mul(match profile {
+                FeedForwardProfile::Dense => 11,
+                FeedForwardProfile::Routed => 12,
+            })
             .and_then(|count| count.checked_add(2))
-            .context("qwen3moe tensor count overflows")?;
+            .with_context(|| format!("{arch} tensor count overflows"))?;
         let untied_tensors = required_tensors
             .checked_add(1)
-            .context("qwen3moe tensor count overflows")?;
+            .with_context(|| format!("{arch} tensor count overflows"))?;
         let has_output = gguf.get("output.weight").is_some();
         let expected_tensors = if has_output {
             untied_tensors
@@ -628,7 +811,7 @@ impl Qwen3Moe {
         };
         if gguf.len() != expected_tensors {
             bail!(
-                "qwen3moe with {} blocks needs exactly {required_tensors} tensors when output is tied to token embeddings, or {} with output.weight; checkpoint has {}",
+                "{arch} with {} blocks needs exactly {required_tensors} tensors when output is tied to token embeddings, or {} with output.weight; checkpoint has {}",
                 cfg.n_layers,
                 untied_tensors,
                 gguf.len()
@@ -712,12 +895,25 @@ impl Qwen3Moe {
         let mut layers = Vec::new();
         layers.try_reserve_exact(cfg.n_layers).map_err(|error| {
             anyhow::anyhow!(
-                "cannot allocate qwen3moe layer index for {} blocks: {error}",
+                "cannot allocate {arch} layer index for {} blocks: {error}",
                 cfg.n_layers
             )
         })?;
         for l in 0..cfg.n_layers {
             let p = |s: &str| format!("blk.{l}.{s}");
+            let ffn = match profile {
+                FeedForwardProfile::Dense => FeedForward::Dense {
+                    gate: bind(&p("ffn_gate.weight"), cfg.expert_ff, d)?,
+                    up: bind(&p("ffn_up.weight"), cfg.expert_ff, d)?,
+                    down: bind(&p("ffn_down.weight"), d, cfg.expert_ff)?,
+                },
+                FeedForwardProfile::Routed => FeedForward::Routed {
+                    router: bind(&p("ffn_gate_inp.weight"), cfg.n_experts, d)?,
+                    gate_exps: bind_exps(&p("ffn_gate_exps.weight"), cfg.expert_ff, d)?,
+                    up_exps: bind_exps(&p("ffn_up_exps.weight"), cfg.expert_ff, d)?,
+                    down_exps: bind_exps(&p("ffn_down_exps.weight"), d, cfg.expert_ff)?,
+                },
+            };
             layers.push(Layer {
                 attn_norm: bind(&p("attn_norm.weight"), 1, d)?,
                 wq: bind(&p("attn_q.weight"), q_out, d)?,
@@ -727,10 +923,7 @@ impl Qwen3Moe {
                 k_norm: bind(&p("attn_k_norm.weight"), 1, cfg.head_dim)?,
                 wo: bind(&p("attn_output.weight"), d, q_out)?,
                 ffn_norm: bind(&p("ffn_norm.weight"), 1, d)?,
-                router: bind(&p("ffn_gate_inp.weight"), cfg.n_experts, d)?,
-                gate_exps: bind_exps(&p("ffn_gate_exps.weight"), cfg.expert_ff, d)?,
-                up_exps: bind_exps(&p("ffn_up_exps.weight"), cfg.expert_ff, d)?,
-                down_exps: bind_exps(&p("ffn_down_exps.weight"), d, cfg.expert_ff)?,
+                ffn,
             });
         }
 
@@ -815,7 +1008,10 @@ impl Qwen3Moe {
             .layers
             .get(layer)
             .with_context(|| format!("layer {layer} is outside {} layers", self.layers.len()))?;
-        self.expert_slice(&layer.gate_exps, expert)
+        match &layer.ffn {
+            FeedForward::Routed { gate_exps, .. } => self.expert_slice(gate_exps, expert),
+            FeedForward::Dense { .. } => bail!("dense qwen3 has no routed expert slices"),
+        }
     }
 
     /// Total bytes of routed-expert weight in the checkpoint.
@@ -825,11 +1021,16 @@ impl Qwen3Moe {
     pub fn expert_bytes(&self) -> Result<u64> {
         let mut total = 0u64;
         for layer in &self.layers {
-            for tensor in [
-                &layer.gate_exps.tensor,
-                &layer.up_exps.tensor,
-                &layer.down_exps.tensor,
-            ] {
+            let FeedForward::Routed {
+                gate_exps,
+                up_exps,
+                down_exps,
+                ..
+            } = &layer.ffn
+            else {
+                bail!("dense qwen3 has no routed-expert byte total");
+            };
+            for tensor in [&gate_exps.tensor, &up_exps.tensor, &down_exps.tensor] {
                 total = total
                     .checked_add(tensor.nbytes())
                     .context("total routed-expert bytes overflow")?;
@@ -846,8 +1047,8 @@ fn validate_element_count(name: &str, rows: usize, cols: usize, copies: usize) -
     Ok(())
 }
 
-/// Whether a tensor belongs to the exact bias-free, all-routed profile implemented here.
-fn supports_tensor_name(name: &str, n_layers: usize) -> bool {
+/// Whether a tensor belongs to the selected exact bias-free dense or routed profile.
+fn supports_tensor_name(name: &str, n_layers: usize, profile: FeedForwardProfile) -> bool {
     if matches!(
         name,
         "token_embd.weight" | "output_norm.weight" | "output.weight"
@@ -866,7 +1067,7 @@ fn supports_tensor_name(name: &str, n_layers: usize) -> bool {
     if layer != layer_index.to_string() || layer_index >= n_layers {
         return false;
     }
-    matches!(
+    let common = matches!(
         suffix,
         "attn_norm.weight"
             | "attn_q.weight"
@@ -876,11 +1077,23 @@ fn supports_tensor_name(name: &str, n_layers: usize) -> bool {
             | "attn_k_norm.weight"
             | "attn_output.weight"
             | "ffn_norm.weight"
-            | "ffn_gate_inp.weight"
-            | "ffn_gate_exps.weight"
-            | "ffn_up_exps.weight"
-            | "ffn_down_exps.weight"
-    )
+    );
+    common
+        || match profile {
+            FeedForwardProfile::Dense => {
+                matches!(
+                    suffix,
+                    "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight"
+                )
+            }
+            FeedForwardProfile::Routed => matches!(
+                suffix,
+                "ffn_gate_inp.weight"
+                    | "ffn_gate_exps.weight"
+                    | "ffn_up_exps.weight"
+                    | "ffn_down_exps.weight"
+            ),
+        }
 }
 
 #[cfg(test)]
@@ -922,7 +1135,7 @@ mod tests {
             "attention.sliding_window",
         ] {
             assert!(
-                !supports_arch_metadata(unsupported),
+                !supports_arch_metadata(unsupported, FeedForwardProfile::Routed),
                 "{unsupported} must remain an explicit refusal until implemented"
             );
         }
@@ -937,7 +1150,10 @@ mod tests {
             "blk.0.attn_q.weight",
             "blk.47.ffn_down_exps.weight",
         ] {
-            assert!(supports_tensor_name(supported, 48), "{supported}");
+            assert!(
+                supports_tensor_name(supported, 48, FeedForwardProfile::Routed),
+                "{supported}"
+            );
         }
         for unsupported in [
             "blk.0.attn_q.bias",
@@ -951,9 +1167,38 @@ mod tests {
             "blk.00.attn_q.weight",
         ] {
             assert!(
-                !supports_tensor_name(unsupported, 48),
+                !supports_tensor_name(unsupported, 48, FeedForwardProfile::Routed),
                 "{unsupported} must be refused until its semantics are implemented"
             );
         }
+    }
+
+    #[test]
+    fn dense_and_routed_manifests_are_disjoint() {
+        for dense in [
+            "blk.0.ffn_gate.weight",
+            "blk.0.ffn_up.weight",
+            "blk.0.ffn_down.weight",
+        ] {
+            assert!(supports_tensor_name(dense, 1, FeedForwardProfile::Dense));
+            assert!(!supports_tensor_name(dense, 1, FeedForwardProfile::Routed));
+        }
+        for routed in [
+            "blk.0.ffn_gate_inp.weight",
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+        ] {
+            assert!(supports_tensor_name(routed, 1, FeedForwardProfile::Routed));
+            assert!(!supports_tensor_name(routed, 1, FeedForwardProfile::Dense));
+        }
+        assert!(!supports_arch_metadata(
+            "expert_count",
+            FeedForwardProfile::Dense
+        ));
+        assert!(supports_arch_metadata(
+            "expert_count",
+            FeedForwardProfile::Routed
+        ));
     }
 }

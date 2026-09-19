@@ -315,9 +315,10 @@ speedup, amortized request cost, and temperature.
 4. The current `route_trace` emits IDs only. Golden `llama-server` has no hidden
    activation endpoint, and adding one would require a custom binary/restart
    that violates capture isolation.
-5. Beholdd's current loader supports `qwen3moe`, rejects shared experts, and
-   lacks `qwen3_5_moe` plus its 30 Gated DeltaNet layers. Only the contained
-   layer-3 pack can be replayed; a full Qwen3.6 forward cannot.
+5. Beholdd's current dispatcher supports exact `qwen3` and `qwen3moe` checkpoints;
+   its routed binder rejects shared experts, and it lacks `qwen3_5_moe` plus its 30
+   Gated DeltaNet layers. Only the contained layer-3 pack can be replayed; a full
+   Qwen3.6 forward cannot.
 6. The HIP cohort harness currently accepts only synthetic sinusoidal/hashed
    inputs and is fixed to layer 3. It still needs a strict trace reader,
    expected-trace digest, and cohort selector.

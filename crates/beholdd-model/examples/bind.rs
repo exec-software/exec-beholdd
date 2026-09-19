@@ -1,4 +1,4 @@
-//! Bind a real qwen3moe checkpoint and report what was located.
+//! Bind a real dense Qwen3 or Qwen3-MoE checkpoint and report what was located.
 //!
 //! Every tensor is checked against the shape the metadata implies. A tensor that is
 //! present but wrongly shaped is caught here rather than at the first matvec; a tensor
@@ -7,7 +7,7 @@
 //! usage: cargo run -p beholdd-model --release --example bind -- <file.gguf>
 use anyhow::Result;
 use beholdd_format::Gguf;
-use beholdd_model::Qwen3Moe;
+use beholdd_model::{QwenArchitecture, QwenModel};
 
 fn main() -> Result<()> {
     let path = std::env::args().nth(1).unwrap_or_else(|| {
@@ -16,7 +16,7 @@ fn main() -> Result<()> {
     });
     let t0 = std::time::Instant::now();
     let g = Gguf::open(&path)?;
-    let m = Qwen3Moe::load(&g)?;
+    let m = QwenModel::load(&g)?;
     let c = m.config();
 
     println!("{path}");
@@ -37,12 +37,17 @@ fn main() -> Result<()> {
         c.group(),
         c.head_dim()
     );
-    println!(
-        "  moe: {} experts, top-{}, expert ff {}",
-        c.n_experts(),
-        c.n_experts_used(),
-        c.expert_ff()
-    );
+    match m.architecture() {
+        QwenArchitecture::Qwen3 => {
+            println!("  dense SwiGLU FFN: {}", c.feed_forward_length());
+        }
+        QwenArchitecture::Qwen3Moe => println!(
+            "  moe: {} experts, top-{}, expert ff {}",
+            c.n_experts(),
+            c.n_experts_used(),
+            c.expert_ff()
+        ),
+    }
     println!(
         "  rope base {:.0}, rms eps {:e}, context {}",
         c.rope_base(),
@@ -51,34 +56,26 @@ fn main() -> Result<()> {
     );
 
     let total: u64 = g.names().map(|n| g.get(n).unwrap().nbytes()).sum();
-    let exp = m.expert_bytes()?;
-    println!(
-        "\n  weights {:.2} GB, of which experts {:.2} GB ({:.1}%)",
-        total as f64 / 1e9,
-        exp as f64 / 1e9,
-        100.0 * exp as f64 / total as f64
-    );
+    println!("\n  weights {:.2} GB", total as f64 / 1e9);
+    if m.architecture() == QwenArchitecture::Qwen3Moe {
+        let exp = m.expert_bytes()?;
+        println!(
+            "  routed experts {:.2} GB ({:.1}%)",
+            exp as f64 / 1e9,
+            100.0 * exp as f64 / total as f64
+        );
+        let per_token = (exp as f64 / c.n_experts() as f64) * c.n_experts_used() as f64;
+        println!(
+            "  routed-expert bytes per token: {:.2} GB (top-{} of {})",
+            per_token / 1e9,
+            c.n_experts_used(),
+            c.n_experts()
+        );
 
-    // Per token: top-k experts across every layer, three matrices each.
-    let per_tok = (exp as f64 / c.n_experts() as f64) * c.n_experts_used() as f64;
-    println!(
-        "  routed-expert bytes per token: {:.2} GB (top-{} of {})",
-        per_tok / 1e9,
-        c.n_experts_used(),
-        c.n_experts()
-    );
-
-    // Experts are contiguous slabs, so one expert is one positional read.
-    let (off_a, stride) = m.gate_expert_slice(0, 0)?;
-    let (off_b, _) = m.gate_expert_slice(0, 1)?;
-    println!(
-        "\n  expert stride {} bytes; expert 0 @ {}, expert 1 @ {} (gap {})",
-        stride,
-        off_a,
-        off_b,
-        off_b - off_a
-    );
-    assert_eq!(off_b - off_a, stride, "experts must be contiguous slabs");
-    println!("  experts are contiguous: one expert is ONE positional read");
+        let (offset_a, stride) = m.gate_expert_slice(0, 0)?;
+        let (offset_b, _) = m.gate_expert_slice(0, 1)?;
+        assert_eq!(offset_b - offset_a, stride, "experts must be contiguous");
+        println!("  expert stride {stride} bytes; experts are contiguous");
+    }
     Ok(())
 }

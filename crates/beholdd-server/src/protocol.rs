@@ -106,6 +106,7 @@ pub(crate) struct TranslatedOutput {
 pub(crate) struct ProtocolError {
     pub(crate) message: String,
     pub(crate) param: Option<&'static str>,
+    pub(crate) code: &'static str,
 }
 
 impl ProtocolError {
@@ -113,6 +114,15 @@ impl ProtocolError {
         Self {
             message: message.into(),
             param: Some("messages"),
+            code: "invalid_request",
+        }
+    }
+
+    fn unsupported_message_content(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            param: Some("messages"),
+            code: "unsupported_content_type",
         }
     }
 
@@ -120,6 +130,7 @@ impl ProtocolError {
         Self {
             message: message.into(),
             param: Some("tools"),
+            code: "invalid_request",
         }
     }
 
@@ -127,8 +138,61 @@ impl ProtocolError {
         Self {
             message: message.into(),
             param: None,
+            code: "tool_call_parse_error",
         }
     }
+}
+
+/// Normalize OpenAI text content parts before the text-only prompt renderer runs.
+///
+/// Image parts are recognized so current completion-only models return a specific
+/// capability error rather than the old generic "content must be a string" failure.
+pub(crate) fn normalize_message_content(
+    messages: &mut [ChatMessage],
+    model: &str,
+) -> Result<(), ProtocolError> {
+    for (message_index, message) in messages.iter_mut().enumerate() {
+        let Some(Value::Array(parts)) = message.content.as_ref() else {
+            continue;
+        };
+        let mut text = String::new();
+        for (part_index, part) in parts.iter().enumerate() {
+            let path = format!("messages[{message_index}].content[{part_index}]");
+            let object = part
+                .as_object()
+                .ok_or_else(|| ProtocolError::messages(format!("{path} must be an object")))?;
+            let kind = object
+                .get("type")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ProtocolError::messages(format!("{path}.type must be a string")))?;
+            match kind {
+                "text" => {
+                    if object.len() != 2 || !object.contains_key("text") {
+                        return Err(ProtocolError::messages(format!(
+                            "{path} text parts must contain exactly type and text"
+                        )));
+                    }
+                    let part_text =
+                        object.get("text").and_then(Value::as_str).ok_or_else(|| {
+                            ProtocolError::messages(format!("{path}.text must be a string"))
+                        })?;
+                    text.push_str(part_text);
+                }
+                "image_url" => {
+                    return Err(ProtocolError::unsupported_message_content(format!(
+                        "{path}: model {model:?} does not support image input"
+                    )));
+                }
+                other => {
+                    return Err(ProtocolError::unsupported_message_content(format!(
+                        "{path}: content part type {other:?} is unsupported"
+                    )));
+                }
+            }
+        }
+        message.content = Some(Value::String(text));
+    }
+    Ok(())
 }
 
 pub(crate) fn render_prompt(

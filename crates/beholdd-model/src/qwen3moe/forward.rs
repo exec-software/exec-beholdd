@@ -1,4 +1,4 @@
-//! Correctness-first execution of one Qwen3-MoE block.
+//! Correctness-first execution shared by dense Qwen3 and routed Qwen3-MoE blocks.
 //!
 //! This is the M1 path: a [`WeightSource`] supplies exact encoded tensor slices and every
 //! arithmetic operation goes through [`Device`]. Full forwards remain the correctness
@@ -13,7 +13,7 @@ use beholdd_core::ggml_block_geometry;
 use beholdd_format::GgmlType;
 use beholdd_memory::{ResidentWeight, WeightAccess, WeightRequest, WeightSource};
 
-use super::{Bound, Layer, Qwen3Moe};
+use super::{Bound, FeedForward, Layer, Qwen3Moe, QwenModel};
 
 /// Observable results from one transformer block.
 ///
@@ -336,28 +336,43 @@ impl Qwen3Moe {
                 &layer.k_norm,
                 &layer.wo,
                 &layer.ffn_norm,
-                &layer.router,
             ] {
                 check(bound)?;
             }
-            for bound in [&layer.gate_exps, &layer.up_exps, &layer.down_exps] {
-                check_support(bound)?;
-                let per_expert = encoded_matrix_bytes(bound.tensor.kind(), bound.rows, bound.cols)?;
-                let expected = per_expert
-                    .checked_mul(
-                        u64::try_from(self.cfg.n_experts)
-                            .context("expert count does not fit u64")?,
-                    )
-                    .context("aggregate expert encoded byte count overflows")?;
-                if expected != bound.tensor.nbytes() {
-                    bail!(
-                        "aggregate {}x{}x{} {} expert weight needs exactly {expected} encoded bytes, tensor has {}",
-                        bound.rows,
-                        bound.cols,
-                        self.cfg.n_experts,
-                        bound.tensor.kind().name(),
-                        bound.tensor.nbytes()
-                    );
+            match &layer.ffn {
+                FeedForward::Dense { gate, up, down } => {
+                    for bound in [gate, up, down] {
+                        check(bound)?;
+                    }
+                }
+                FeedForward::Routed {
+                    router,
+                    gate_exps,
+                    up_exps,
+                    down_exps,
+                } => {
+                    check(router)?;
+                    for bound in [gate_exps, up_exps, down_exps] {
+                        check_support(bound)?;
+                        let per_expert =
+                            encoded_matrix_bytes(bound.tensor.kind(), bound.rows, bound.cols)?;
+                        let expected = per_expert
+                            .checked_mul(
+                                u64::try_from(self.cfg.n_experts)
+                                    .context("expert count does not fit u64")?,
+                            )
+                            .context("aggregate expert encoded byte count overflows")?;
+                        if expected != bound.tensor.nbytes() {
+                            bail!(
+                                "aggregate {}x{}x{} {} expert weight needs exactly {expected} encoded bytes, tensor has {}",
+                                bound.rows,
+                                bound.cols,
+                                self.cfg.n_experts,
+                                bound.tensor.kind().name(),
+                                bound.tensor.nbytes()
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -908,7 +923,7 @@ impl Qwen3Moe {
     ) -> Result<()> {
         if weights.checkpoint_id() != self.checkpoint_id {
             bail!(
-                "qwen3moe model was bound to checkpoint {:?}, but weight source is checkpoint {:?}",
+                "Qwen model was bound to checkpoint {:?}, but weight source is checkpoint {:?}",
                 self.checkpoint_id,
                 weights.checkpoint_id()
             );
@@ -1251,106 +1266,145 @@ impl Qwen3Moe {
         }
         drop(ffn_norm);
 
-        // Router convention: softmax over all experts, stable top-k, then renormalise
-        // only the selected probabilities.
-        let route_len = checked_product(n_positions, self.cfg.n_experts, "router output")?;
-        let selected_len = checked_product(
-            n_positions,
-            self.cfg.n_experts_used,
-            "selected expert routes",
-        )?;
-        let near_miss_per_position =
-            NEAR_MISS_WINDOW.min(self.cfg.n_experts.saturating_sub(self.cfg.n_experts_used));
-        let near_miss_len = checked_product(
-            n_positions,
-            near_miss_per_position,
-            "near-miss expert routes",
-        )?;
-        let mut probabilities = zeroed_f32(route_len, "router probabilities")?;
-        let mut experts = reserved_vec(selected_len, "selected expert indices")?;
-        let mut expert_weights = reserved_vec(selected_len, "selected expert weights")?;
-        let mut near_miss_experts = reserved_vec(near_miss_len, "near-miss expert indices")?;
-        {
-            let router = self.load_bound(weights, &layer.router, "expert router")?;
-            for position in 0..n_positions {
-                let probs = &mut probabilities
-                    [position * self.cfg.n_experts..(position + 1) * self.cfg.n_experts];
-                device
-                    .matvec(
-                        probs,
-                        &ffn_input[position * dim..(position + 1) * dim],
-                        &router.weight(),
-                    )
-                    .context("computing expert-router logits")?;
-                device
-                    .softmax(probs)
-                    .context("normalising expert-router logits")?;
-                let (selected, weights, near_miss) = stable_top_k(probs, self.cfg.n_experts_used)?;
-                experts.extend(selected);
-                expert_weights.extend(weights);
-                near_miss_experts.extend(near_miss);
-            }
-        }
-        drop(probabilities);
-        self.prefetch_selected_experts(weights, layer, &experts)?;
-        // Probe: restrict to the last NEAR_MISS_LAST_LAYERS layers rather than shrinking
-        // NEAR_MISS_WINDOW. A shared, bounded prefetch queue accumulates near-miss
-        // pressure across every layer that contributes to it; a smaller per-layer window
-        // barely changed admission counts (measured), because the bottleneck is
-        // cumulative outstanding requests over 48 layers, not any one layer's volume.
-        // Restricting which layers contribute at all should cut that accumulation
-        // directly, and the last layers' near-miss requests also sit in the queue for
-        // the least time before the next token's real demand could consume them.
-        let is_near_miss_layer =
-            layer_index + NEAR_MISS_LAST_LAYERS >= self.layers.len().max(NEAR_MISS_LAST_LAYERS);
-        if near_miss_prefetch && is_near_miss_layer {
-            self.prefetch_near_miss_experts(weights, layer, &near_miss_experts)?;
-        }
-
-        let mut moe = zeroed_f32(hidden_len, "MoE output")?;
-        let mut gate = zeroed_f32(self.cfg.expert_ff, "expert gate scratch")?;
-        let mut up = zeroed_f32(self.cfg.expert_ff, "expert up scratch")?;
-        for position in 0..n_positions {
-            let input = &ffn_input[position * dim..(position + 1) * dim];
-            let output = &mut moe[position * dim..(position + 1) * dim];
-            for route in 0..self.cfg.n_experts_used {
-                let route_index = position * self.cfg.n_experts_used + route;
-                let expert = experts[route_index];
-
-                {
-                    let gate_weight =
-                        self.load_expert(weights, &layer.gate_exps, expert, "expert gate")?;
+        let (ffn_output, experts, expert_weights, near_miss_experts) = match &layer.ffn {
+            FeedForward::Dense { gate, up, down } => {
+                let mut output = zeroed_f32(hidden_len, "dense FFN output")?;
+                let mut gate_values = zeroed_f32(self.cfg.expert_ff, "dense gate scratch")?;
+                let mut up_values = zeroed_f32(self.cfg.expert_ff, "dense up scratch")?;
+                // Keep each full matrix resident across the position loop. A streaming
+                // source may satisfy `load_range` with real I/O, so loading here rather
+                // than per position is part of the execution contract for prefill.
+                let gate_weight = self.load_bound(weights, gate, "dense FFN gate")?;
+                let up_weight = self.load_bound(weights, up, "dense FFN up")?;
+                let down_weight = self.load_bound(weights, down, "dense FFN down")?;
+                for position in 0..n_positions {
+                    let input = &ffn_input[position * dim..(position + 1) * dim];
                     device
-                        .matvec(&mut gate, input, &gate_weight.weight())
-                        .with_context(|| format!("running expert {expert} gate"))?;
-                }
-                {
-                    let up_weight =
-                        self.load_expert(weights, &layer.up_exps, expert, "expert up")?;
+                        .matvec(&mut gate_values, input, &gate_weight.weight())
+                        .context("running dense FFN gate")?;
                     device
-                        .matvec(&mut up, input, &up_weight.weight())
-                        .with_context(|| format!("running expert {expert} up projection"))?;
-                }
-                device.swiglu(&mut gate, &up, 0.0)?;
-
-                {
-                    let down_weight =
-                        self.load_expert(weights, &layer.down_exps, expert, "expert down")?;
+                        .matvec(&mut up_values, input, &up_weight.weight())
+                        .context("running dense FFN up projection")?;
+                    device.swiglu(&mut gate_values, &up_values, 0.0)?;
                     device
-                        .matvec_add(
-                            output,
-                            &gate,
+                        .matvec(
+                            &mut output[position * dim..(position + 1) * dim],
+                            &gate_values,
                             &down_weight.weight(),
-                            expert_weights[route_index],
                         )
-                        .with_context(|| format!("running expert {expert} down projection"))?;
+                        .context("running dense FFN down projection")?;
                 }
+                (output, Vec::new(), Vec::new(), Vec::new())
             }
-        }
+            FeedForward::Routed {
+                router,
+                gate_exps,
+                up_exps,
+                down_exps,
+            } => {
+                // Router convention: softmax over all experts, stable top-k, then
+                // renormalise only the selected probabilities.
+                let route_len = checked_product(n_positions, self.cfg.n_experts, "router output")?;
+                let selected_len = checked_product(
+                    n_positions,
+                    self.cfg.n_experts_used,
+                    "selected expert routes",
+                )?;
+                let near_miss_per_position = NEAR_MISS_WINDOW
+                    .min(self.cfg.n_experts.saturating_sub(self.cfg.n_experts_used));
+                let near_miss_len = checked_product(
+                    n_positions,
+                    near_miss_per_position,
+                    "near-miss expert routes",
+                )?;
+                let mut probabilities = zeroed_f32(route_len, "router probabilities")?;
+                let mut experts = reserved_vec(selected_len, "selected expert indices")?;
+                let mut expert_weights = reserved_vec(selected_len, "selected expert weights")?;
+                let mut near_miss_experts =
+                    reserved_vec(near_miss_len, "near-miss expert indices")?;
+                {
+                    let router_weight = self.load_bound(weights, router, "expert router")?;
+                    for position in 0..n_positions {
+                        let probs = &mut probabilities
+                            [position * self.cfg.n_experts..(position + 1) * self.cfg.n_experts];
+                        device
+                            .matvec(
+                                probs,
+                                &ffn_input[position * dim..(position + 1) * dim],
+                                &router_weight.weight(),
+                            )
+                            .context("computing expert-router logits")?;
+                        device
+                            .softmax(probs)
+                            .context("normalising expert-router logits")?;
+                        let (selected, selected_weights, near_miss) =
+                            stable_top_k(probs, self.cfg.n_experts_used)?;
+                        experts.extend(selected);
+                        expert_weights.extend(selected_weights);
+                        near_miss_experts.extend(near_miss);
+                    }
+                }
+                self.prefetch_selected_experts(weights, gate_exps, up_exps, down_exps, &experts)?;
+                let is_near_miss_layer = layer_index + NEAR_MISS_LAST_LAYERS
+                    >= self.layers.len().max(NEAR_MISS_LAST_LAYERS);
+                if near_miss_prefetch && is_near_miss_layer {
+                    self.prefetch_near_miss_experts(
+                        weights,
+                        gate_exps,
+                        up_exps,
+                        down_exps,
+                        &near_miss_experts,
+                    )?;
+                }
+
+                let mut output = zeroed_f32(hidden_len, "MoE output")?;
+                let mut gate = zeroed_f32(self.cfg.expert_ff, "expert gate scratch")?;
+                let mut up = zeroed_f32(self.cfg.expert_ff, "expert up scratch")?;
+                for position in 0..n_positions {
+                    let input = &ffn_input[position * dim..(position + 1) * dim];
+                    let output_row = &mut output[position * dim..(position + 1) * dim];
+                    for route in 0..self.cfg.n_experts_used {
+                        let route_index = position * self.cfg.n_experts_used + route;
+                        let expert = experts[route_index];
+                        {
+                            let weight =
+                                self.load_expert(weights, gate_exps, expert, "expert gate")?;
+                            device
+                                .matvec(&mut gate, input, &weight.weight())
+                                .with_context(|| format!("running expert {expert} gate"))?;
+                        }
+                        {
+                            let weight = self.load_expert(weights, up_exps, expert, "expert up")?;
+                            device
+                                .matvec(&mut up, input, &weight.weight())
+                                .with_context(|| {
+                                    format!("running expert {expert} up projection")
+                                })?;
+                        }
+                        device.swiglu(&mut gate, &up, 0.0)?;
+                        {
+                            let weight =
+                                self.load_expert(weights, down_exps, expert, "expert down")?;
+                            device
+                                .matvec_add(
+                                    output_row,
+                                    &gate,
+                                    &weight.weight(),
+                                    expert_weights[route_index],
+                                )
+                                .with_context(|| {
+                                    format!("running expert {expert} down projection")
+                                })?;
+                        }
+                    }
+                }
+                (output, experts, expert_weights, near_miss_experts)
+            }
+        };
 
         device
-            .add_in_place(hidden, &moe)
-            .context("adding MoE residual")?;
+            .add_in_place(hidden, &ffn_output)
+            .context("adding feed-forward residual")?;
 
         Ok(LayerOutput {
             experts,
@@ -1412,7 +1466,7 @@ impl Qwen3Moe {
     }
 
     fn prefetch_layer_weights(&self, source: &dyn WeightSource, layer: &Layer) -> Result<()> {
-        let ordered = [
+        let common = [
             (&layer.attn_norm, "attention norm"),
             (&layer.q_norm, "query norm"),
             (&layer.k_norm, "key norm"),
@@ -1421,8 +1475,23 @@ impl Qwen3Moe {
             (&layer.wv, "value projection"),
             (&layer.wo, "attention output projection"),
             (&layer.ffn_norm, "FFN norm"),
-            (&layer.router, "expert router"),
         ];
+        let extra = match &layer.ffn {
+            FeedForward::Dense { .. } => 3,
+            FeedForward::Routed { .. } => 1,
+        };
+        let mut ordered = reserved_vec(common.len() + extra, "ordered layer weights")?;
+        ordered.extend(common);
+        match &layer.ffn {
+            FeedForward::Dense { gate, up, down } => {
+                ordered.extend([
+                    (gate, "dense FFN gate"),
+                    (up, "dense FFN up"),
+                    (down, "dense FFN down"),
+                ]);
+            }
+            FeedForward::Routed { router, .. } => ordered.push((router, "expert router")),
+        }
         let mut requests = reserved_vec(ordered.len(), "layer-weight prefetch requests")?;
         for (bound, label) in ordered {
             requests.push(self.bound_request(bound, label)?);
@@ -1435,15 +1504,17 @@ impl Qwen3Moe {
     fn prefetch_selected_experts(
         &self,
         source: &dyn WeightSource,
-        layer: &Layer,
+        gate_exps: &Bound,
+        up_exps: &Bound,
+        down_exps: &Bound,
         experts: &[usize],
     ) -> Result<()> {
         let capacity = checked_product(experts.len(), 3, "selected-expert prefetch requests")?;
         let mut requests = reserved_vec(capacity, "selected-expert prefetch requests")?;
         for &expert in experts {
-            requests.push(self.expert_request(&layer.gate_exps, expert, "expert gate")?);
-            requests.push(self.expert_request(&layer.up_exps, expert, "expert up")?);
-            requests.push(self.expert_request(&layer.down_exps, expert, "expert down")?);
+            requests.push(self.expert_request(gate_exps, expert, "expert gate")?);
+            requests.push(self.expert_request(up_exps, expert, "expert up")?);
+            requests.push(self.expert_request(down_exps, expert, "expert down")?);
         }
         source
             .prefetch_phase(&requests)
@@ -1463,23 +1534,17 @@ impl Qwen3Moe {
     fn prefetch_near_miss_experts(
         &self,
         source: &dyn WeightSource,
-        layer: &Layer,
+        gate_exps: &Bound,
+        up_exps: &Bound,
+        down_exps: &Bound,
         near_miss_experts: &[usize],
     ) -> Result<()> {
         let capacity = checked_product(near_miss_experts.len(), 3, "near-miss prefetch requests")?;
         let mut requests = reserved_vec(capacity, "near-miss prefetch requests")?;
         for &expert in near_miss_experts {
-            requests.push(self.expert_request(
-                &layer.gate_exps,
-                expert,
-                "near-miss expert gate",
-            )?);
-            requests.push(self.expert_request(&layer.up_exps, expert, "near-miss expert up")?);
-            requests.push(self.expert_request(
-                &layer.down_exps,
-                expert,
-                "near-miss expert down",
-            )?);
+            requests.push(self.expert_request(gate_exps, expert, "near-miss expert gate")?);
+            requests.push(self.expert_request(up_exps, expert, "near-miss expert up")?);
+            requests.push(self.expert_request(down_exps, expert, "near-miss expert down")?);
         }
         source
             .prefetch_phase(&requests)
@@ -1622,6 +1687,91 @@ impl Qwen3Moe {
             .range(start..end)
             .with_context(|| format!("locating {label} {expert}"))?;
         Ok(WeightRequest::new(range, WeightAccess::Demand))
+    }
+}
+
+impl QwenModel {
+    /// Check every bound tensor against a device before executing arithmetic.
+    pub fn validate_device(&self, device: &dyn Device) -> Result<()> {
+        self.core.validate_device(device)
+    }
+
+    /// Run one complete transformer block.
+    pub fn forward_block(
+        &self,
+        device: &dyn Device,
+        weights: &dyn WeightSource,
+        layer_index: usize,
+        tokens: &[u32],
+    ) -> Result<BlockOutput> {
+        self.core
+            .forward_block(device, weights, layer_index, tokens)
+    }
+
+    /// Run embeddings, every transformer block, final norm, and the language-model head.
+    pub fn forward(
+        &self,
+        device: &dyn Device,
+        weights: &dyn WeightSource,
+        tokens: &[u32],
+    ) -> Result<ForwardOutput> {
+        self.core.forward(device, weights, tokens)
+    }
+
+    /// Greedily append exactly `max_new_tokens` token IDs.
+    pub fn greedy_decode(
+        &self,
+        device: &dyn Device,
+        weights: &dyn WeightSource,
+        prompt: &[u32],
+        max_new_tokens: usize,
+        near_miss_prefetch: bool,
+    ) -> Result<DecodeOutput> {
+        self.core
+            .greedy_decode(device, weights, prompt, max_new_tokens, near_miss_prefetch)
+    }
+
+    /// Greedy decode plus one wall-clock duration per decode step.
+    pub fn greedy_decode_with_step_timings(
+        &self,
+        device: &dyn Device,
+        weights: &dyn WeightSource,
+        prompt: &[u32],
+        max_new_tokens: usize,
+        near_miss_prefetch: bool,
+    ) -> Result<(DecodeOutput, Vec<Duration>)> {
+        self.core.greedy_decode_with_step_timings(
+            device,
+            weights,
+            prompt,
+            max_new_tokens,
+            near_miss_prefetch,
+        )
+    }
+
+    /// Incrementally generate token IDs while polling a serving-control callback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_greedy_controlled(
+        &self,
+        device: &dyn Device,
+        weights: &dyn WeightSource,
+        prompt: &[u32],
+        max_new_tokens: usize,
+        stop_tokens: &[u32],
+        near_miss_prefetch: bool,
+        control: impl FnMut() -> Result<()>,
+        emit_token: impl FnMut(u32) -> Result<()>,
+    ) -> Result<GenerateOutput> {
+        self.core.generate_greedy_controlled(
+            device,
+            weights,
+            prompt,
+            max_new_tokens,
+            stop_tokens,
+            near_miss_prefetch,
+            control,
+            emit_token,
+        )
     }
 }
 
@@ -2205,6 +2355,209 @@ mod tests {
     }
 
     #[test]
+    fn dense_qwen3_dispatches_binds_and_executes_forward_and_decode() {
+        let dir = tempdir("dense-forward-decode");
+        let path = dir.join("tiny-qwen3.gguf");
+        write_tiny_dense_checkpoint(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let model = QwenModel::load(&checkpoint).unwrap();
+        let source = RecordingSource::new(&checkpoint, None);
+        let device = Cpu::new();
+
+        assert_eq!(model.architecture(), super::super::QwenArchitecture::Qwen3);
+        assert_eq!(model.config().feed_forward_length(), 6);
+        model.validate_device(&device).unwrap();
+
+        let forward = model.forward(&device, &source, &[0, 1]).unwrap();
+        assert_eq!(forward.hidden.len(), 2 * model.config().dim());
+        assert_eq!(forward.logits.len(), model.config().vocab());
+        assert!(forward.hidden.iter().all(|value| value.is_finite()));
+        let prefill_loads = source.loads.lock().unwrap().clone();
+        for (layer_index, layer) in model.core.layers.iter().enumerate() {
+            let FeedForward::Dense { gate, up, down } = &layer.ffn else {
+                panic!("qwen3 fixture layer {layer_index} must bind dense weights")
+            };
+            for (bound, label) in [
+                (gate, "dense FFN gate"),
+                (up, "dense FFN up"),
+                (down, "dense FFN down"),
+            ] {
+                let request = model.core.bound_request(bound, label).unwrap();
+                assert_eq!(
+                    prefill_loads
+                        .iter()
+                        .filter(|loaded| **loaded == request)
+                        .count(),
+                    1,
+                    "layer {layer_index} {label} must be loaded once for a multi-token prefill"
+                );
+            }
+        }
+
+        let first = model
+            .greedy_decode(&device, &source, &[0], 3, false)
+            .unwrap();
+        let second = model
+            .greedy_decode(&device, &source, &[0], 3, false)
+            .unwrap();
+        assert_eq!(first, second, "dense cached decode must be deterministic");
+        assert_eq!(first.generated.len(), 3);
+
+        let expected_total: u64 = checkpoint
+            .names()
+            .map(|name| checkpoint.get(name).unwrap().nbytes())
+            .sum();
+        let memory = model.weight_memory().unwrap();
+        assert_eq!(memory.checkpoint_bytes(), expected_total);
+        assert_eq!(
+            memory.largest_request_bytes(),
+            288,
+            "the three concurrently retained 96-byte dense matrices dominate every individual fixture weight"
+        );
+        assert_eq!(memory.largest_matvec_elements(), 24);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn dense_qwen3_is_not_accepted_by_the_qwen3moe_binder() {
+        let dir = tempdir("dense-strict-dispatch");
+        let path = dir.join("tiny-qwen3.gguf");
+        write_tiny_dense_checkpoint(&path, false, 1);
+        let checkpoint = Gguf::open(&path).unwrap();
+
+        let error = Qwen3Moe::load(&checkpoint).unwrap_err().to_string();
+        assert!(error.contains("loader is for qwen3moe"), "got: {error}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn routed_qwen3moe_dispatch_matches_the_existing_strict_binder() {
+        let dir = tempdir("routed-dispatch");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint_layers(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let routed = Qwen3Moe::load(&checkpoint).unwrap();
+        let dispatched = QwenModel::load(&checkpoint).unwrap();
+        let source = ResidentSource::new(&checkpoint);
+        let device = Cpu::new();
+
+        assert_eq!(
+            dispatched.architecture(),
+            super::super::QwenArchitecture::Qwen3Moe
+        );
+        assert_eq!(
+            dispatched.weight_memory().unwrap(),
+            routed.weight_memory().unwrap()
+        );
+        assert_eq!(
+            dispatched.forward(&device, &source, &[0, 1]).unwrap(),
+            routed.forward(&device, &source, &[0, 1]).unwrap()
+        );
+        assert_eq!(
+            dispatched
+                .greedy_decode(&device, &source, &[0, 1], 3, false)
+                .unwrap(),
+            routed
+                .greedy_decode(&device, &source, &[0, 1], 3, false)
+                .unwrap()
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn dense_qwen3_streamed_decode_matches_resident_and_respects_cache_limits() {
+        let dir = tempdir("dense-streamed-decode");
+        let path = dir.join("tiny-qwen3.gguf");
+        write_tiny_dense_checkpoint(&path, true, 2);
+        let checkpoint = Arc::new(Gguf::open(&path).unwrap());
+        let model = QwenModel::load(&checkpoint).unwrap();
+        let resident = FullyResidentSource::load(checkpoint.as_ref()).unwrap();
+        let config = CacheConfig::new(128, 256).unwrap();
+        let streamed = StreamingSource::new(checkpoint, config).unwrap();
+        let device = Cpu::new();
+
+        let expected = model
+            .greedy_decode(&device, &resident, &[0, 1], 3, false)
+            .unwrap();
+        let actual = model
+            .greedy_decode(&device, &streamed, &[0, 1], 3, false)
+            .unwrap();
+
+        assert_eq!(actual, expected);
+        let stats = streamed.stats().unwrap();
+        assert!(stats.read_bytes() > 0);
+        assert!(stats.pinned_bytes() <= config.pinned_bytes());
+        assert!(stats.demand_bytes() <= config.demand_bytes());
+        assert!(stats.cached_bytes() <= config.total_bytes());
+        assert_eq!(stats.hits() + stats.misses(), stats.requests());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn dispatcher_does_not_alias_later_qwen_families() {
+        let dir = tempdir("strict-family-dispatch");
+        for architecture in ["qwen3next", "qwen35", "qwen35moe"] {
+            let path = dir.join(format!("{architecture}.gguf"));
+            write_architecture_only_checkpoint(&path, architecture);
+            let checkpoint = Gguf::open(&path).unwrap();
+            let error = QwenModel::load(&checkpoint).unwrap_err().to_string();
+            assert!(
+                error.contains("unsupported GGUF architecture"),
+                "{architecture}: {error}"
+            );
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    #[ignore = "requires the local 0.6B dense Qwen3 Q8_0 checkpoint"]
+    fn real_dense_qwen3_binds_and_has_a_stable_coherent_decode() -> Result<()> {
+        const MODEL: &str = "/home/execute/exec/ext/exairt/local/huggingface/hub/models--unsloth--Qwen3-0.6B-GGUF/snapshots/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q8_0.gguf";
+        let checkpoint = Gguf::open(MODEL)?;
+        let tokenizer = crate::Qwen2Tokenizer::from_gguf(&checkpoint)?;
+        let model = QwenModel::load(&checkpoint)?;
+        let device = Cpu::new();
+        model.validate_device(&device)?;
+        assert_eq!(model.architecture(), super::super::QwenArchitecture::Qwen3);
+        assert_eq!(model.config().n_layers(), 28);
+        assert_eq!(model.config().dim(), 1024);
+        assert_eq!(model.config().feed_forward_length(), 3072);
+        assert_eq!(checkpoint.len(), 310);
+
+        let prompt = tokenizer.encode("Hello", false)?;
+        assert_eq!(prompt, [9707]);
+        let weights = FullyResidentSource::load(&checkpoint)?;
+        let first = model.greedy_decode(&device, &weights, &prompt, 8, false)?;
+        let second = model.greedy_decode(&device, &weights, &prompt, 8, false)?;
+        assert_eq!(first, second, "real dense decode must be stable");
+        assert_eq!(
+            first.generated,
+            [21806, 11, 358, 2776, 14589, 369, 279, 3681]
+        );
+        assert_eq!(
+            tokenizer.decode(&first.generated, false)?,
+            " Answer, I'm sorry for the previous"
+        );
+
+        // Independent f64 GGUF evaluation gives 8.0050891847 and 7.7874742604
+        // for the top two IDs. The direct Q8_0-weight x f32 CPU path agrees closely;
+        // llama.cpp's activation-requantized Q8_0 kernel is intentionally recorded in
+        // docs as a numerically different reference, not mislabeled as exact parity.
+        let logits = first
+            .logits_for_step(0)
+            .context("missing first-step logits")?;
+        assert!((logits[21806] - 8.005_089).abs() < 3e-5);
+        assert!((logits[14582] - 7.787_474).abs() < 3e-5);
+        assert!((logits[15846] - 7.640_885).abs() < 3e-5);
+        assert!(logits[21806] > logits[14582]);
+        assert!(((logits[21806] - logits[14582]) - 0.217_609_88).abs() < 3e-5);
+        assert_eq!(tokenizer.decode(&[21806], false)?, " Answer");
+        assert_eq!(tokenizer.decode(&[14582], false)?, "Question");
+        assert_eq!(tokenizer.decode(&[15846], false)?, " Question");
+        Ok(())
+    }
+
+    #[test]
     fn qwen_prefetch_phases_match_foreground_order_and_only_selected_experts() {
         let dir = tempdir("prefetch-phases");
         let path = dir.join("tiny-qwen3moe.gguf");
@@ -2225,15 +2578,24 @@ mod tests {
         assert_eq!(scheduled, loaded);
 
         let layer = &model.layers[0];
+        let FeedForward::Routed {
+            gate_exps,
+            up_exps,
+            down_exps,
+            ..
+        } = &layer.ffn
+        else {
+            panic!("qwen3moe fixture must bind routed weights")
+        };
         for request in [
             model
-                .expert_request(&layer.gate_exps, 1, "unselected expert gate")
+                .expert_request(gate_exps, 1, "unselected expert gate")
                 .unwrap(),
             model
-                .expert_request(&layer.up_exps, 1, "unselected expert up")
+                .expert_request(up_exps, 1, "unselected expert up")
                 .unwrap(),
             model
-                .expert_request(&layer.down_exps, 1, "unselected expert down")
+                .expert_request(down_exps, 1, "unselected expert down")
                 .unwrap(),
         ] {
             assert!(
@@ -2412,8 +2774,11 @@ mod tests {
         write_tiny_checkpoint(&path, true);
         let checkpoint = Gguf::open(&path).unwrap();
         let model = Qwen3Moe::load(&checkpoint).unwrap();
+        let FeedForward::Routed { down_exps, .. } = &model.layers[0].ffn else {
+            panic!("qwen3moe fixture must bind routed weights")
+        };
         let refused = model
-            .expert_request(&model.layers[0].down_exps, 0, "selected expert down")
+            .expert_request(down_exps, 0, "selected expert down")
             .unwrap()
             .range();
         let source = RecordingSource::new(&checkpoint, Some(refused));
@@ -3075,8 +3440,11 @@ mod tests {
         assert_eq!(memory.checkpoint_bytes(), expected_total);
         assert_eq!(memory.largest_request_bytes(), 64);
         assert_eq!(memory.largest_matvec_elements(), 16);
+        let FeedForward::Routed { gate_exps, .. } = &model.layers[0].ffn else {
+            panic!("qwen3moe fixture must bind routed weights")
+        };
         assert!(
-            model.layers[0].gate_exps.tensor.nbytes() > memory.largest_request_bytes(),
+            gate_exps.tensor.nbytes() > memory.largest_request_bytes(),
             "the aggregate expert tensor must not be treated as one live request"
         );
         std::fs::remove_dir_all(dir).ok();
@@ -3170,6 +3538,14 @@ mod tests {
     }
 
     fn write_tiny_checkpoint_layers(path: &Path, include_output: bool, n_layers: usize) {
+        write_tiny_qwen_checkpoint(path, include_output, n_layers, false);
+    }
+
+    fn write_tiny_dense_checkpoint(path: &Path, include_output: bool, n_layers: usize) {
+        write_tiny_qwen_checkpoint(path, include_output, n_layers, true);
+    }
+
+    fn write_tiny_qwen_checkpoint(path: &Path, include_output: bool, n_layers: usize, dense: bool) {
         let mut tensors: Vec<(String, Vec<u64>, Vec<u8>)> = vec![
             (
                 "token_embd.weight".into(),
@@ -3229,66 +3605,97 @@ mod tests {
                     vec![4],
                     f32_bytes(&[1.0; 4]),
                 ),
-                (
+            ]);
+
+            if dense {
+                tensors.extend([
+                    (
+                        format!("{prefix}.ffn_gate.weight"),
+                        vec![4, 6],
+                        f32_bytes(&[0.25; 24]),
+                    ),
+                    (
+                        format!("{prefix}.ffn_up.weight"),
+                        vec![4, 6],
+                        f32_bytes(&[0.5; 24]),
+                    ),
+                    (
+                        format!("{prefix}.ffn_down.weight"),
+                        vec![6, 4],
+                        f32_bytes(&[0.125; 24]),
+                    ),
+                ]);
+            } else {
+                tensors.push((
                     format!("{prefix}.ffn_gate_inp.weight"),
                     vec![4, 2],
                     f32_bytes(&[1.0, 0.5, -0.25, 0.1, -1.0, -0.5, 0.25, -0.1]),
-                ),
-            ]);
-
-            let mut expert_gate = identity(1.0);
-            expert_gate.extend(identity(-1.0));
-            let mut expert_up = identity(1.0);
-            expert_up.extend(identity(0.75));
-            let mut expert_down = identity(0.25);
-            expert_down.extend(identity(-0.5));
-            tensors.extend([
-                (
-                    format!("{prefix}.ffn_gate_exps.weight"),
-                    vec![4, 4, 2],
-                    f32_bytes(&expert_gate),
-                ),
-                (
-                    format!("{prefix}.ffn_up_exps.weight"),
-                    vec![4, 4, 2],
-                    f32_bytes(&expert_up),
-                ),
-                (
-                    format!("{prefix}.ffn_down_exps.weight"),
-                    vec![4, 4, 2],
-                    f32_bytes(&expert_down),
-                ),
-            ]);
+                ));
+                let mut expert_gate = identity(1.0);
+                expert_gate.extend(identity(-1.0));
+                let mut expert_up = identity(1.0);
+                expert_up.extend(identity(0.75));
+                let mut expert_down = identity(0.25);
+                expert_down.extend(identity(-0.5));
+                tensors.extend([
+                    (
+                        format!("{prefix}.ffn_gate_exps.weight"),
+                        vec![4, 4, 2],
+                        f32_bytes(&expert_gate),
+                    ),
+                    (
+                        format!("{prefix}.ffn_up_exps.weight"),
+                        vec![4, 4, 2],
+                        f32_bytes(&expert_up),
+                    ),
+                    (
+                        format!("{prefix}.ffn_down_exps.weight"),
+                        vec![4, 4, 2],
+                        f32_bytes(&expert_down),
+                    ),
+                ]);
+            }
         }
 
-        let metadata = [
-            ("qwen3moe.block_count", n_layers as u32),
-            ("qwen3moe.embedding_length", 4),
-            ("qwen3moe.attention.head_count", 1),
-            ("qwen3moe.attention.head_count_kv", 1),
-            ("qwen3moe.attention.key_length", 4),
-            ("qwen3moe.attention.value_length", 4),
-            ("qwen3moe.expert_count", 2),
-            ("qwen3moe.expert_used_count", 1),
-            ("qwen3moe.expert_feed_forward_length", 4),
-            ("qwen3moe.feed_forward_length", 4),
-            ("qwen3moe.context_length", 16),
+        let arch = if dense { "qwen3" } else { "qwen3moe" };
+        let mut metadata = vec![
+            (format!("{arch}.block_count"), n_layers as u32),
+            (format!("{arch}.embedding_length"), 4),
+            (format!("{arch}.attention.head_count"), 1),
+            (format!("{arch}.attention.head_count_kv"), 1),
+            (format!("{arch}.attention.key_length"), 4),
+            (format!("{arch}.attention.value_length"), 4),
+            (
+                format!("{arch}.feed_forward_length"),
+                if dense { 6 } else { 4 },
+            ),
+            (format!("{arch}.context_length"), 16),
         ];
+        if !dense {
+            metadata.extend([
+                (format!("{arch}.expert_count"), 2),
+                (format!("{arch}.expert_used_count"), 1),
+                (format!("{arch}.expert_feed_forward_length"), 4),
+            ]);
+        }
         let mut header = Vec::new();
         header.extend(b"GGUF");
         header.extend(3u32.to_le_bytes());
         header.extend((tensors.len() as u64).to_le_bytes());
-        header.extend(14u64.to_le_bytes());
-        push_kv_string(&mut header, "general.architecture", "qwen3moe");
+        header.extend(((metadata.len() + 3) as u64).to_le_bytes());
+        push_kv_string(&mut header, "general.architecture", arch);
         for (key, value) in metadata {
-            push_string(&mut header, key);
+            push_string(&mut header, &key);
             header.extend(4u32.to_le_bytes()); // u32
             header.extend(value.to_le_bytes());
         }
-        push_string(&mut header, "qwen3moe.attention.layer_norm_rms_epsilon");
+        push_string(
+            &mut header,
+            &format!("{arch}.attention.layer_norm_rms_epsilon"),
+        );
         header.extend(6u32.to_le_bytes()); // f32
         header.extend(1e-6f32.to_le_bytes());
-        push_string(&mut header, "qwen3moe.rope.freq_base");
+        push_string(&mut header, &format!("{arch}.rope.freq_base"));
         header.extend(6u32.to_le_bytes()); // f32
         header.extend(10_000.0f32.to_le_bytes());
 
@@ -3314,6 +3721,19 @@ mod tests {
             header.push(0);
         }
         header.extend(payload);
+        File::create(path).unwrap().write_all(&header).unwrap();
+    }
+
+    fn write_architecture_only_checkpoint(path: &Path, architecture: &str) {
+        let mut header = Vec::new();
+        header.extend(b"GGUF");
+        header.extend(3u32.to_le_bytes());
+        header.extend(0u64.to_le_bytes());
+        header.extend(1u64.to_le_bytes());
+        push_kv_string(&mut header, "general.architecture", architecture);
+        while !header.len().is_multiple_of(32) {
+            header.push(0);
+        }
         File::create(path).unwrap().write_all(&header).unwrap();
     }
 

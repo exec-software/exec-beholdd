@@ -11,14 +11,15 @@ use beholdd_memory::{
     StreamingSource, WeightSource,
 };
 use beholdd_model::execution::{plan_execution, ExecutionPlan};
-use beholdd_model::{GenerationFinishReason, Qwen2Tokenizer, Qwen3Moe};
+use beholdd_model::{GenerationFinishReason, Qwen2Tokenizer, QwenModel};
 
 use crate::{
-    FinishReason, GenerateRequest, Generation, InferenceRuntime, ModelConfig, ModelInfo,
-    RuntimeConfig,
+    FinishReason, GenerateRequest, Generation, InferenceRuntime, ModelCapabilities,
+    ModelCompatibility, ModelConfig, ModelInfo, RuntimeConfig,
 };
 
-/// Lazy native runtime backed by Qwen3-MoE, the Qwen2 tokenizer, and the CPU device.
+/// Lazy native runtime backed by strict Qwen architecture dispatch, the Qwen2
+/// tokenizer, and the CPU device.
 pub struct NativeRuntime {
     config: RuntimeConfig,
     registry: BTreeMap<String, RegistryEntry>,
@@ -33,7 +34,7 @@ struct RegistryEntry {
 struct LoadedModel {
     checkpoint: Arc<Gguf>,
     tokenizer: Qwen2Tokenizer,
-    model: Qwen3Moe,
+    model: QwenModel,
     device: Cpu,
     probe: RwLock<LoadedWeights>,
     execution: Mutex<LoadedExecution>,
@@ -138,17 +139,10 @@ impl NativeRuntime {
                 config.id
             )
         })?;
-        if checkpoint.arch() != Some("qwen3moe") {
-            bail!(
-                "model {:?} uses unsupported GGUF architecture {:?}; native v2 currently supports qwen3moe",
-                config.id,
-                checkpoint.arch()
-            );
-        }
         let tokenizer = Qwen2Tokenizer::from_gguf(&checkpoint)
             .with_context(|| format!("binding tokenizer for model {:?}", config.id))?;
-        let model = Qwen3Moe::load(&checkpoint)
-            .with_context(|| format!("binding qwen3moe model {:?}", config.id))?;
+        let model = QwenModel::load(&checkpoint)
+            .with_context(|| format!("binding native model {:?}", config.id))?;
         let device = Cpu::new();
         model
             .validate_device(&device)
@@ -225,7 +219,8 @@ impl InferenceRuntime for NativeRuntime {
         self.registry
             .iter()
             .map(|(id, entry)| {
-                let loaded = observe_published_model(&entry.loaded, |model| {
+                let published = published_model(&entry.loaded);
+                let loaded = published.as_deref().is_some_and(|model| {
                     observe_liveness(&model.execution, &model.probe, |probe| {
                         model
                             .model
@@ -234,9 +229,15 @@ impl InferenceRuntime for NativeRuntime {
                             .unwrap_or(false)
                     })
                 });
+                let compatibility = if published.is_some() {
+                    ModelCompatibility::Compatible(ModelCapabilities::CompletionOnly)
+                } else {
+                    ModelCompatibility::Unverified
+                };
                 Ok(ModelInfo {
                     id: id.clone(),
                     loaded,
+                    compatibility,
                 })
             })
             .collect()
@@ -380,16 +381,12 @@ fn take_other_loaded<'a, T: 'a>(
     Ok(evicted)
 }
 
-fn observe_published_model<T>(
-    state: &Mutex<Option<Arc<T>>>,
-    inspect: impl FnOnce(&T) -> bool,
-) -> bool {
-    let model = match state.try_lock() {
+fn published_model<T>(state: &Mutex<Option<Arc<T>>>) -> Option<Arc<T>> {
+    match state.try_lock() {
         Ok(state) => state.as_ref().cloned(),
         // Loading has not published an executable model yet.
-        Err(TryLockError::WouldBlock) | Err(TryLockError::Poisoned(_)) => return false,
-    };
-    model.as_deref().map(inspect).unwrap_or(false)
+        Err(TryLockError::WouldBlock) | Err(TryLockError::Poisoned(_)) => None,
+    }
 }
 
 fn observe_liveness<E, P>(
@@ -410,7 +407,7 @@ fn observe_liveness<E, P>(
 }
 
 fn plan_for_request(
-    model: &Qwen3Moe,
+    model: &QwenModel,
     config: &ModelConfig,
     default_runtime_headroom_bytes: u64,
     prompt_tokens: usize,
@@ -577,11 +574,13 @@ mod tests {
             vec![
                 ModelInfo {
                     id: "alpha".into(),
-                    loaded: false
+                    loaded: false,
+                    compatibility: ModelCompatibility::Unverified,
                 },
                 ModelInfo {
                     id: "zeta".into(),
-                    loaded: false
+                    loaded: false,
+                    compatibility: ModelCompatibility::Unverified,
                 }
             ]
         );
@@ -601,6 +600,77 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.to_string().contains("unknown model \"missing\""));
+    }
+
+    #[test]
+    fn failed_first_bind_keeps_the_configured_model_unverified() {
+        let runtime = NativeRuntime::new(RuntimeConfig {
+            models: vec![ModelConfig::new(
+                "broken",
+                "/does/not/exist-failed-bind.gguf",
+            )],
+            ..RuntimeConfig::default()
+        })
+        .unwrap();
+        assert!(runtime
+            .generate(
+                GenerateRequest {
+                    model: "broken".into(),
+                    prompt: "hello".into(),
+                    max_new_tokens: 1,
+                },
+                &mut |_| Ok(()),
+            )
+            .is_err());
+        assert_eq!(
+            runtime.models().unwrap(),
+            vec![ModelInfo {
+                id: "broken".into(),
+                loaded: false,
+                compatibility: ModelCompatibility::Unverified,
+            }]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the local 0.6B dense Qwen3 Q8_0 checkpoint"]
+    fn real_dense_qwen3_routes_through_the_native_runtime() -> Result<()> {
+        const MODEL: &str = "/home/execute/exec/ext/exairt/local/huggingface/hub/models--unsloth--Qwen3-0.6B-GGUF/snapshots/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q8_0.gguf";
+        let mut model = ModelConfig::new("qwen3-0.6b", MODEL);
+        model.weight_mode = beholdd_model::execution::WeightMode::Resident;
+        model.memory_budget_bytes = Some(2_000_000_000);
+        model.runtime_headroom_bytes = Some(0);
+        model.allow_unsafe_storage = true;
+        let runtime = NativeRuntime::new(RuntimeConfig {
+            models: vec![model],
+            memory_budget_bytes: None,
+            runtime_headroom_bytes: 0,
+        })?;
+
+        let mut chunks = Vec::new();
+        let generation = runtime.generate(
+            GenerateRequest {
+                model: "qwen3-0.6b".into(),
+                prompt: "Hello".into(),
+                max_new_tokens: 1,
+            },
+            &mut |text| {
+                chunks.push(text.to_owned());
+                Ok(())
+            },
+        )?;
+        assert_eq!(generation.token_ids, [21806]);
+        assert_eq!(generation.text, " Answer");
+        assert_eq!(chunks.concat(), generation.text);
+        assert_eq!(
+            runtime.models()?,
+            vec![ModelInfo {
+                id: "qwen3-0.6b".into(),
+                loaded: true,
+                compatibility: ModelCompatibility::Compatible(ModelCapabilities::CompletionOnly),
+            }]
+        );
+        Ok(())
     }
 
     #[test]
@@ -736,14 +806,20 @@ mod tests {
         let published = Mutex::new(Some(Arc::clone(&model)));
         let _busy = model.execution.lock().unwrap();
 
-        assert!(!observe_published_model(&published, |model| {
-            observe_liveness(&model.execution, &model.probe, |live| *live)
-        }));
+        let observed = published_model(&published).unwrap();
+        assert!(!observe_liveness(
+            &observed.execution,
+            &observed.probe,
+            |live| *live
+        ));
 
         *model.probe.write().unwrap() = true;
-        assert!(observe_published_model(&published, |model| {
-            observe_liveness(&model.execution, &model.probe, |live| *live)
-        }));
+        let observed = published_model(&published).unwrap();
+        assert!(observe_liveness(
+            &observed.execution,
+            &observed.probe,
+            |live| *live
+        ));
     }
 
     #[test]
@@ -829,6 +905,7 @@ mod tests {
             vec![ModelInfo {
                 id: "worker-fixture".into(),
                 loaded: false,
+                compatibility: ModelCompatibility::Unverified,
             }]
         );
 

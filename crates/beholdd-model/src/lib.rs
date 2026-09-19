@@ -9,8 +9,8 @@
 //!   2. composed    -- Rust assembling published operators
 //!   3. novel op    -- a new kernel, which then becomes available to levels 1 and 2
 //!
-//! `qwen3moe` is a level-2 architecture and the first one, chosen because it is the
-//! plainest thing we run.
+//! Dense `qwen3` and routed `qwen3moe` are level-2 architectures sharing one strict
+//! attention/tokenizer core and distinct feed-forward binders.
 //!
 //! Does NOT own: where weights come from.
 
@@ -24,6 +24,6 @@ pub mod tokenizer;
 
 pub use qwen3moe::{
     BlockOutput, Config, DecodeOutput, ForwardOutput, GenerateOutput, GenerationFinishReason,
-    Qwen3Moe, StepRoute, WeightMemory,
+    Qwen3Moe, QwenArchitecture, QwenModel, StepRoute, WeightMemory,
 };
 pub use tokenizer::Qwen2Tokenizer;

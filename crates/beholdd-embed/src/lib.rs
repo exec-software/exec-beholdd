@@ -13,8 +13,8 @@ use std::sync::Arc;
 use anyhow::Result;
 
 pub use beholdd_runtime::{
-    FinishReason, GenerateRequest, Generation, InferenceRuntime, ModelInfo, NativeRuntime,
-    RuntimeConfig,
+    FinishReason, GenerateRequest, Generation, InferenceRuntime, ModelCapabilities,
+    ModelCompatibility, ModelInfo, NativeRuntime, RuntimeConfig,
 };
 
 /// The usual embedded handle backed by beholdd's native runtime.
@@ -103,6 +103,7 @@ mod tests {
             Ok(vec![ModelInfo {
                 id: "fake".into(),
                 loaded: true,
+                compatibility: ModelCompatibility::Compatible(ModelCapabilities::default()),
             }])
         }
 
@@ -140,7 +141,8 @@ mod tests {
             embedded.models().unwrap(),
             vec![ModelInfo {
                 id: "fake".into(),
-                loaded: true
+                loaded: true,
+                compatibility: ModelCompatibility::Compatible(ModelCapabilities::default()),
             }]
         );
 

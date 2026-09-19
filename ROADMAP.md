@@ -96,6 +96,17 @@ cargo run -p beholdd-model --release --example decode -- \
 python3 tools/compare_logits.py /tmp/run-a.bin /tmp/run-b.bin
 ```
 
+**Dense Qwen3 extension — PASSED for native execution, not llama.cpp token parity.** The
+explicit `QwenModel` dispatcher now keeps `qwen3` and `qwen3moe` binders separate. A
+synthetic dense model executes forward and cached decode, while the local real
+Qwen3-0.6B-Q8_0 checkpoint binds all 310 tensors and produces a stable coherent
+eight-token decode. An independent f64 transcription agrees with beholdd's first-step
+top three logits/order. llama.cpp's activation-requantized Q8_0 CPU path selects a
+different first token; this is recorded as numerically different quantized execution,
+not an architecture failure, and this extension makes no llama-identical token claim.
+`qwen3next`, `qwen35`, and `qwen35moe` remain rejected. See
+[`docs/research/native-qwen3-dense.md`](docs/research/native-qwen3-dense.md).
+
 ---
 
 ## M2 — Streaming: models larger than memory
@@ -375,6 +386,24 @@ open, and gets the same tokens as the server.
 > this documentation edit: the no-model suite passed 255 tests with 2 ignored, the
 > warning-denied Clippy, rustfmt, and rustdoc checks passed, and all 45 Python tests
 > passed.
+
+### Native multimodal follow-up — OPEN
+
+The model-list contract now reports explicit, binding-derived per-model compatibility and
+capabilities. A lazy configured path is `unverified` with no capabilities; only a model
+successfully bound and published by the runtime reports `"completion"`. The current
+capability type is deliberately completion-only. OpenAI text content parts are normalized
+before prompt rendering; `image_url` is recognized and rejected with a stable unsupported-
+content error. This is protocol groundwork, not native vision support.
+
+Removing Antimatter's working llama.cpp vision path requires native `qwen35moe` text
+parity, its hybrid Gated DeltaNet/full-attention execution, the separate 27-layer vision
+encoder and Qwen3-VL merger, matching preprocessing and multimodal RoPE/injection,
+structured media requests, two-file fit accounting, bounded HTTP image inputs, and
+end-to-end parity/product gates. The exact prerequisites and decision line are in the
+[native Qwen3.6 vision replacement plan](docs/research/native-qwen36-vision.md). Until
+those gates pass, beholdd must not advertise `"vision"` and the compatibility path must
+remain available.
 
 ---
 

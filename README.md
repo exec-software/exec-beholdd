@@ -15,7 +15,10 @@ passed.**
 The storage formats and CPU arithmetic
 are implemented; one
 real Qwen3-MoE block agrees with an independent f64 oracle to 8.56e-7 relative L2, and the
-full 48-layer model greedily decodes coherent text with incremental KV caches. Exact-byte
+full 48-layer model greedily decodes coherent text with incremental KV caches. The same
+strict native runtime now also binds and executes dense `qwen3` checkpoints; its first-step
+top-three logits on a real Qwen3-0.6B Q8_0 model agree with an independent f64 transcription.
+Exact-byte
 streaming now has bounded cyclic/demand caches, checked fit planning, cgroup-aware memory
 budgets, measured RSS/I/O reporting, and default refusal of unsafe checkpoint storage.
 GGUF and Safetensors now feed those memory modes through the same checked, format-neutral
@@ -244,7 +247,7 @@ and each is independently testable with no model, no GPU, and no network.
 | `beholdd-format` | checkpoint readers — safetensors, GGUF — and tensor discovery | what the tensors mean |
 | `beholdd-kernel` | matmul, matvec, norms, rope, softmax, per ISA (AVX-512, NEON, scalar) | scheduling, threading policy |
 | `beholdd-backend` | immediate `Device`, owned/recorded `ExecutionDevice`, CPU oracles, and isolated arena-backed Vulkan bring-up | which model is running; HAG until Vulkan proves the seam |
-| `beholdd-model` | the concrete Qwen3-MoE architecture today; common composed/declarative architecture interfaces are planned | where weights come from |
+| `beholdd-model` | strict dense Qwen3 and routed Qwen3-MoE execution today; common composed/declarative architecture interfaces are planned | where weights come from |
 | `beholdd-memory` | residency, bounded weight-range caches, phase-aware prefetch and the fit contract | model semantics |
 | `beholdd-runtime` | `.beholdd` layout, config, registry, request scheduling | HTTP |
 | `beholdd-server` | OpenAI-compatible HTTP, SSE, tool-call translation | inference |
@@ -368,8 +371,8 @@ completion. The native runtime serializes generation process-wide and keeps only
 selected model bound;
 switching model IDs evicts the previously bound model before loading the next one.
 Today the native runtime accepts only GGUF checkpoints whose `general.architecture` is
-`qwen3moe`, and it refuses unsafe checkpoint storage unless the configuration explicitly
-opts in.
+exactly `qwen3` or `qwen3moe`, and it refuses unsafe checkpoint storage unless the
+configuration explicitly opts in.
 
 See [Native serving](docs/serving.md) for the complete configuration schema, resident and
 streaming modes, OpenAI-compatible curl examples, Qwen-native tool calls, SSE, and the

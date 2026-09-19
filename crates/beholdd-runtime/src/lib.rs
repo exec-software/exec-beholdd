@@ -14,6 +14,44 @@ pub use native::NativeRuntime;
 
 use anyhow::Result;
 
+/// Capabilities implemented by one runtime model.
+///
+/// Every model currently marked [`ModelCompatibility::Compatible`] is a text-completion
+/// model. Vision is deliberately not representable until the runtime request boundary can
+/// carry structured media, so no runtime can advertise a capability that the server drops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelCapabilities {
+    /// Text completion through an already-rendered prompt, with no media input.
+    CompletionOnly,
+}
+
+impl ModelCapabilities {
+    /// The capabilities of the current native text-only runtime.
+    pub const fn completion_only() -> Self {
+        Self::CompletionOnly
+    }
+}
+
+impl Default for ModelCapabilities {
+    fn default() -> Self {
+        Self::completion_only()
+    }
+}
+
+/// Whether a configured model has been checked against the native runtime.
+///
+/// Registration is intentionally metadata-free, so a configured path starts unverified.
+/// Compatibility becomes [`Self::Compatible`] only after the runtime has successfully
+/// bound and published an executable model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ModelCompatibility {
+    /// The checkpoint has not been successfully bound in this process.
+    #[default]
+    Unverified,
+    /// The checkpoint was bound and these capabilities are executable by the runtime.
+    Compatible(ModelCapabilities),
+}
+
 /// Observable state for one configured model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelInfo {
@@ -21,6 +59,8 @@ pub struct ModelInfo {
     pub id: String,
     /// Whether this process currently holds a bound model and executable weight source.
     pub loaded: bool,
+    /// Binding-derived compatibility and capabilities for this exact model.
+    pub compatibility: ModelCompatibility,
 }
 
 /// One already-rendered completion prompt.
@@ -83,5 +123,22 @@ pub trait InferenceRuntime: Send + Sync {
     ) -> Result<Generation> {
         control()?;
         self.generate(request, on_text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ModelCapabilities, ModelCompatibility};
+
+    #[test]
+    fn model_capabilities_are_explicitly_completion_only() {
+        assert_eq!(
+            ModelCapabilities::default(),
+            ModelCapabilities::CompletionOnly
+        );
+        assert_eq!(
+            ModelCompatibility::default(),
+            ModelCompatibility::Unverified
+        );
     }
 }

@@ -23,7 +23,7 @@ use beholdd_model::execution::{
     parse_byte_count, parse_checkpoint_sha256, parse_prefetch_workers, parse_queue_depth,
     plan_execution, set_flag_once, set_once, ExecutionPlan, WeightMode,
 };
-use beholdd_model::{Qwen2Tokenizer, Qwen3Moe};
+use beholdd_model::{Qwen2Tokenizer, QwenModel};
 
 const DEFAULT_RUNTIME_HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const USAGE: &str = "usage: decode <model.gguf> <new_tokens> <prompt text> [--weight-mode <streaming|resident>] [--logits-out <path>] [--fit-policy <exact|degrade|refuse>] [--memory-budget-bytes <bytes>] [--runtime-headroom-bytes <bytes>] [--pinned-cache-bytes <bytes>] [--demand-cache-bytes <bytes>] [--prefetch-bytes <bytes>] [--prefetch-queue-depth <requests>] [--prefetch-workers <count>] [--step-timing-out <path>] [--checkpoint-sha256 <hex>] [--near-miss-prefetch] [--allow-unsafe-storage] [--plan-only]";
@@ -193,7 +193,7 @@ fn main() -> Result<()> {
     if prompt.is_empty() {
         anyhow::bail!("prompt tokenized to an empty sequence");
     }
-    let model = Qwen3Moe::load(&checkpoint)?;
+    let model = QwenModel::load(&checkpoint)?;
     let device = Cpu::new();
     model.validate_device(&device)?;
     let weight_memory = model.weight_memory()?;
