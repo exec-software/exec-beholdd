@@ -373,6 +373,9 @@ switching model IDs evicts the previously bound model before loading the next on
 Today the native runtime accepts only GGUF checkpoints whose `general.architecture` is
 exactly `qwen3` or `qwen3moe`, and it refuses unsafe checkpoint storage unless the
 configuration explicitly opts in.
+`nemotron_h_moe` is the next native architecture target, not a currently accepted tag.
+Its exact Nemotron 3 Super Q4_K_M fixture and staged SSM/attention/latent-MoE gates are in
+the [native Nemotron plan](docs/research/native-nemotron-h-moe.md).
 
 See [Native serving](docs/serving.md) for the complete configuration schema, resident and
 streaming modes, OpenAI-compatible curl examples, Qwen-native tool calls, SSE, and the

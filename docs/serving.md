@@ -126,7 +126,12 @@ gate on Qwen3-0.6B-Q8_0; its independent f64 result agrees with beholdd but does
 the same first token as llama.cpp's activation-requantized Q8_0 CPU path, so no llama.cpp
 token-parity claim is made. See the [dense Qwen3 gate record](research/native-qwen3-dense.md).
 Qwen3.6 (`qwen35moe`), Qwen3-Coder-Next (`qwen3next`), dense Qwen3.5 (`qwen35`), and
-GPT-OSS (`gpt-oss`) are different architectures and are rejected today.
+GPT-OSS (`gpt-oss`) are different architectures and are rejected today. Nemotron 3
+Super (`nemotron_h_moe`) is also rejected today and is the next explicit native
+architecture target. Its hybrid SSM/attention state and latent/shared MoE require a
+separate binder and execution path; recognizing its GGUF header must not publish a model
+or capability. The frozen Q4_K_M fixture, staged gates, and Q4/Q8/BF16 provenance are in
+the [native Nemotron plan](research/native-nemotron-h-moe.md).
 
 ## HTTP API
 

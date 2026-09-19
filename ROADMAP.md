@@ -107,6 +107,31 @@ not an architecture failure, and this extension makes no llama-identical token c
 `qwen3next`, `qwen35`, and `qwen35moe` remain rejected. See
 [`docs/research/native-qwen3-dense.md`](docs/research/native-qwen3-dense.md).
 
+### Next native architecture — `nemotron_h_moe` — OPEN
+
+NVIDIA Nemotron 3 Super 120B A12B is the next native architecture target. It is not a
+Qwen alias and is not supported today: its 88-block GGUF interleaves 40 recurrent SSM
+blocks, 8 full-attention blocks, and 40 latent-MoE blocks with 512 experts, top-22 routing,
+and a separate shared expert. The strict dispatcher must continue to reject
+`nemotron_h_moe` until the staged gates pass.
+
+The parity fixture is the three-shard Q4_K_M conversion from
+`lmstudio-community/NVIDIA-Nemotron-3-Super-120B-A12B-GGUF`, pinned at revision
+`16410500b9bdc62081c34cc2dff52471e001f970` and totaling `86,051,079,584` bytes. Its
+current copy is on a read-only CIFS weights share; that is a source to stage and hash, not
+a reason to bypass beholdd's unsafe-storage refusal. The implementation order is:
+
+1. verify all three pinned shard hashes after staging to local solid-state storage;
+2. add a strict, separate metadata/tensor binder with adversarial refusal tests;
+3. gate SSM, sparse full-attention, and latent/shared MoE sublayers independently;
+4. compose mixed-block prefill/decode with explicit SSM and KV-state ownership;
+5. compare captured states, complete logits, and greedy tokens against a pinned oracle;
+6. qualify resident/streaming execution and the existing embedded/HTTP/SSE surface.
+
+No implemented-architecture list or model capability changes before those gates pass.
+Exact Q4_K_M, historical Q8_0, upstream BF16, architecture, and license provenance is in
+[`docs/research/native-nemotron-h-moe.md`](docs/research/native-nemotron-h-moe.md).
+
 ---
 
 ## M2 — Streaming: models larger than memory
