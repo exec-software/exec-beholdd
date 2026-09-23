@@ -28,6 +28,13 @@ pub trait Header {
     fn kv(&self, suffix: &str) -> Option<&Value>;
     /// Dimensions of `token_embd.weight`, fastest-varying first.
     fn embedding_dims(&self) -> Option<&[u64]>;
+    /// Whether the checkpoint carries a tensor by this exact name.
+    ///
+    /// Still header-only: the tensor table is read with the metadata, and nothing about a
+    /// block's payload is touched. It is here because two of MiMo's per-block facts are not
+    /// in the metadata at all — whether a block routes and whether it has a sink are things
+    /// the checkpoint states only by which tensors it carries.
+    fn has_tensor(&self, name: &str) -> bool;
 }
 
 impl Header for Gguf {
@@ -40,6 +47,9 @@ impl Header for Gguf {
     fn embedding_dims(&self) -> Option<&[u64]> {
         self.get("token_embd.weight").map(|t| t.dims())
     }
+    fn has_tensor(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
 }
 
 /// How a block attends: over everything, or over a fixed window with a sink bias.
@@ -51,14 +61,44 @@ pub enum Attention {
     SlidingWindow,
 }
 
-/// One block's attention shape. MiMo varies these per layer, which is the first reason
-/// this cannot be a Qwen `Config` with extra fields.
+/// How a block's feed-forward is built.
+///
+/// MiMo-V2.6-Flash is not uniformly routed: block 0 is a dense feed-forward of
+/// `feed_forward` width and the other 47 are routed over `n_experts`. A loader that assumed
+/// every block routes would look for experts block 0 does not have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ffn {
+    /// One feed-forward of `Config::feed_forward` width, evaluated for every token.
+    Dense,
+    /// `n_experts_used` of `n_experts`, chosen per token.
+    Routed {
+        /// Whether a per-expert bias is added to the scores *before* the top-k choice.
+        ///
+        /// The bias steers which experts are picked without changing the weight a picked
+        /// expert gets, so ignoring it routes to different experts while every shape still
+        /// agrees — a wrong answer with nothing to catch it.
+        selection_bias: bool,
+    },
+}
+
+/// One block's shape. MiMo varies these per layer, which is the first reason this cannot be
+/// a Qwen `Config` with extra fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Block {
     /// Which attention this block uses.
     pub attention: Attention,
     /// Key/value heads in this block. Query heads are constant across blocks.
     pub n_kv_heads: usize,
+    /// How this block's feed-forward is built.
+    pub ffn: Ffn,
+    /// Whether this block carries a per-head attention sink.
+    ///
+    /// A learned logit appended to the row before the softmax and dropped after it, so a
+    /// position can decline to attend and the remaining weights no longer sum to one. In the
+    /// checkpoint we have, the 39 sliding-window blocks carry one and the 9 full blocks do
+    /// not, but the operator does not depend on the attention type, so this is read rather
+    /// than inferred from it.
+    pub sink: bool,
 }
 
 /// Shapes and hyperparameters, read from the checkpoint rather than assumed.
@@ -150,20 +190,23 @@ impl Config {
         let blocks = kv_heads
             .iter()
             .zip(pattern.iter())
-            .map(|(&n_kv_heads, &windowed)| {
+            .enumerate()
+            .map(|(index, (&n_kv_heads, &windowed))| {
                 if n_kv_heads == 0 {
-                    bail!("{arch} declares a block with no key/value heads");
+                    bail!("{arch} block {index} declares no key/value heads");
                 }
                 if n_heads % n_kv_heads != 0 {
                     bail!(
-                        "{arch} block has {n_heads} query heads over {n_kv_heads} key/value heads, \
-                         which do not group evenly"
+                        "{arch} block {index} has {n_heads} query heads over {n_kv_heads} \
+                         key/value heads, which do not group evenly"
                     );
                 }
                 Ok(Block {
                     // The pattern marks sliding-window blocks with 1 and full blocks with 0.
                     attention: if windowed == 1 { Attention::SlidingWindow } else { Attention::Full },
                     n_kv_heads,
+                    ffn: ffn_of(g, index)?,
+                    sink: g.has_tensor(&format!("blk.{index}.attn_sinks.weight")),
                 })
             })
             .collect::<Result<Vec<Block>>>()?;
@@ -180,6 +223,18 @@ impl Config {
         let gating = need("expert_gating_func")?;
         if gating != GATING_SIGMOID {
             bail!("{arch}.expert_gating_func={gating} is not the sigmoid routing this binds");
+        }
+
+        // Group (node-limited) routing restricts the top-k to experts within chosen groups.
+        // The checkpoint we have declares 1 group of which 1 is used, which is no restriction
+        // at all; anything else changes which experts a token reaches and is not implemented.
+        for key in ["expert_group_count", "expert_group_used_count"] {
+            match g.kv(key).and_then(|v| v.as_u64()) {
+                Some(groups) if groups != 1 => bail!(
+                    "{arch}.{key}={groups} is group routing, which this loader does not implement"
+                ),
+                _ => {}
+            }
         }
 
         Ok(Config {
@@ -280,11 +335,15 @@ fn per_layer(g: &impl Header, key: &str, n_layers: usize) -> Result<Vec<usize>> 
 /// something this module would not, and silently binding it is how a model "works" while
 /// answering differently. Each entry leaves with its own implementation.
 fn refuse_unimplemented(g: &impl Header) -> Result<()> {
-    const UNIMPLEMENTED: [&str; 6] = [
+    const UNIMPLEMENTED: [&str; 7] = [
         "rope.scaling.type",
         "rope.scaling.factor",
         "expert_shared_feed_forward_length",
+        // Both change the weight a chosen expert contributes. The checkpoint we have declares
+        // neither, so the routed weights are the sigmoid scores as they come; a checkpoint
+        // that declares one computes something this module does not.
         "expert_weights_norm",
+        "expert_weights_scale",
         "attention.q_lora_rank",
         "attention.kv_lora_rank",
     ];
@@ -296,16 +355,41 @@ fn refuse_unimplemented(g: &impl Header) -> Result<()> {
     Ok(())
 }
 
+/// How block `index` feeds forward, read from the tensors it carries.
+///
+/// Not from metadata, because the metadata does not say: `feed_forward_length` and
+/// `expert_count` are both declared for this checkpoint and only one of them applies to any
+/// given block. The tensor table is where the checkpoint states which.
+fn ffn_of(g: &impl Header, index: usize) -> Result<Ffn> {
+    let routed = g.has_tensor(&format!("blk.{index}.ffn_gate_inp.weight"));
+    let dense = g.has_tensor(&format!("blk.{index}.ffn_gate.weight"));
+    match (routed, dense) {
+        (true, false) => Ok(Ffn::Routed {
+            selection_bias: g.has_tensor(&format!("blk.{index}.exp_probs_b.bias")),
+        }),
+        (false, true) => Ok(Ffn::Dense),
+        (true, true) => bail!(
+            "mimo2 block {index} carries both a router and a dense feed-forward; \
+             which one runs is not something this loader should guess"
+        ),
+        (false, false) => bail!(
+            "mimo2 block {index} carries neither ffn_gate_inp.weight nor ffn_gate.weight, \
+             so it has no feed-forward this loader can find"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     /// A transcribed header. Everything the binder reads, and nothing it does not.
     struct Fixture {
         arch: String,
         meta: BTreeMap<String, Value>,
         embedding: Vec<u64>,
+        tensors: BTreeSet<String>,
     }
 
     impl Header for Fixture {
@@ -318,13 +402,18 @@ mod tests {
         fn embedding_dims(&self) -> Option<&[u64]> {
             Some(&self.embedding)
         }
+        fn has_tensor(&self, name: &str) -> bool {
+            self.tensors.contains(name)
+        }
     }
 
     /// The real checkpoint's header, transcribed. Every number here was read out of
     /// MiMo-V2.6-Flash-RL-MXFP4-00001-of-00002.gguf, so a change that would stop the model
     /// we actually have from binding fails here rather than after a 156 GiB load.
     fn mimo(n_layers: usize) -> Fixture {
-        let windowed = |i: usize| u64::from(i % 5 != 0);
+        // The real pattern, not a tidy approximation of it: block 0 is full, then every
+        // sixth block from block 5. Nine full blocks, thirty-nine windowed.
+        let windowed = |i: usize| u64::from(!(i == 0 || (i >= 5 && (i - 5) % 6 == 0)));
         let meta = [
             ("block_count", Value::U(n_layers as u64)),
             ("embedding_length", Value::U(4096)),
@@ -355,7 +444,33 @@ mod tests {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
         .collect();
-        Fixture { arch: ARCHITECTURE.into(), meta, embedding: vec![4096, 152_576] }
+        // The tensor table, transcribed from the same file: block 0 is dense and full, the
+        // other 47 route with a selection bias, and the 39 windowed blocks carry a sink.
+        let mut tensors = BTreeSet::new();
+        for i in 0..n_layers {
+            for suffix in ["attn_norm.weight", "attn_qkv.weight", "attn_output.weight", "ffn_norm.weight"] {
+                tensors.insert(format!("blk.{i}.{suffix}"));
+            }
+            if i == 0 {
+                for suffix in ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"] {
+                    tensors.insert(format!("blk.{i}.{suffix}"));
+                }
+            } else {
+                for suffix in [
+                    "ffn_gate_inp.weight",
+                    "ffn_gate_exps.weight",
+                    "ffn_up_exps.weight",
+                    "ffn_down_exps.weight",
+                    "exp_probs_b.bias",
+                ] {
+                    tensors.insert(format!("blk.{i}.{suffix}"));
+                }
+            }
+            if windowed(i) == 1 {
+                tensors.insert(format!("blk.{i}.attn_sinks.weight"));
+            }
+        }
+        Fixture { arch: ARCHITECTURE.into(), meta, embedding: vec![4096, 152_576], tensors }
     }
 
     fn with(n_layers: usize, key: &str, value: Value) -> Fixture {
@@ -379,9 +494,31 @@ mod tests {
         assert!((cfg.value_scale - 0.707).abs() < 1e-6);
         assert_eq!(cfg.window, 128);
 
-        // Block 0 is full attention with 4 kv heads; block 1 is windowed with 8.
-        assert_eq!(cfg.blocks[0], Block { attention: Attention::Full, n_kv_heads: 4 });
-        assert_eq!(cfg.blocks[1], Block { attention: Attention::SlidingWindow, n_kv_heads: 8 });
+        // Block 0 is full attention with 4 kv heads and a DENSE feed-forward; block 1 is
+        // windowed with 8, routes, and carries a sink. Reading block 0 as routed is the
+        // mistake this asserts against: it is the only dense block in the model.
+        assert_eq!(
+            cfg.blocks[0],
+            Block { attention: Attention::Full, n_kv_heads: 4, ffn: Ffn::Dense, sink: false }
+        );
+        assert_eq!(
+            cfg.blocks[1],
+            Block {
+                attention: Attention::SlidingWindow,
+                n_kv_heads: 8,
+                ffn: Ffn::Routed { selection_bias: true },
+                sink: true,
+            }
+        );
+        assert_eq!(
+            cfg.blocks.iter().filter(|b| b.sink).count(),
+            39,
+            "the 39 windowed blocks carry a sink and the 9 full blocks do not"
+        );
+        assert_eq!(
+            cfg.blocks.iter().filter(|b| matches!(b.ffn, Ffn::Routed { .. })).count(),
+            47
+        );
         assert_eq!(cfg.group(0).unwrap(), 16);
         assert_eq!(cfg.group(1).unwrap(), 8);
 
@@ -431,7 +568,13 @@ mod tests {
 
     #[test]
     fn unimplemented_semantics_are_refused_by_name() {
-        for key in ["rope.scaling.type", "expert_shared_feed_forward_length", "attention.kv_lora_rank"] {
+        for key in [
+            "rope.scaling.type",
+            "expert_shared_feed_forward_length",
+            "expert_weights_norm",
+            "expert_weights_scale",
+            "attention.kv_lora_rank",
+        ] {
             let f = with(4, key, Value::U(1));
             let error = Config::from_header(&f)
                 .unwrap_err_or_else_panic(key);
@@ -445,6 +588,46 @@ mod tests {
         f.meta.remove("attention.value_scale");
         let error = Config::from_header(&f).expect_err("a missing value scale must not default to 1.0");
         assert!(format!("{error:#}").contains("value_scale"), "{error:#}");
+    }
+
+    #[test]
+    fn group_routing_is_refused_but_one_group_is_not_group_routing() {
+        // 1x1 is what the checkpoint we have declares, and it restricts nothing.
+        let mut f = mimo(4);
+        f.meta.insert("expert_group_count".into(), Value::U(1));
+        f.meta.insert("expert_group_used_count".into(), Value::U(1));
+        Config::from_header(&f).expect("one group of which one is used is no restriction");
+
+        let f = with(4, "expert_group_count", Value::U(8));
+        let error = Config::from_header(&f).expect_err("8 routing groups must not bind as none");
+        assert!(format!("{error:#}").contains("expert_group_count=8"), "{error:#}");
+    }
+
+    #[test]
+    fn a_block_with_no_feed_forward_is_refused() {
+        let mut f = mimo(4);
+        f.tensors.remove("blk.2.ffn_gate_inp.weight");
+        let error = Config::from_header(&f).expect_err("a block with no feed-forward must not bind");
+        assert!(format!("{error:#}").contains("block 2"), "{error:#}");
+    }
+
+    #[test]
+    fn a_block_that_is_both_dense_and_routed_is_refused() {
+        let mut f = mimo(4);
+        f.tensors.insert("blk.2.ffn_gate.weight".into());
+        let error = Config::from_header(&f).expect_err("a block cannot be both and be executed");
+        assert!(format!("{error:#}").contains("both a router and a dense"), "{error:#}");
+    }
+
+    #[test]
+    fn the_selection_bias_is_read_rather_than_assumed() {
+        // Every routed block in the checkpoint we have carries one. A checkpoint without it
+        // routes on the bare sigmoid scores, and the difference is which experts run.
+        let mut f = mimo(4);
+        f.tensors.remove("blk.3.exp_probs_b.bias");
+        let cfg = Config::from_header(&f).expect("a router without a bias is still a router");
+        assert_eq!(cfg.blocks[2].ffn, Ffn::Routed { selection_bias: true });
+        assert_eq!(cfg.blocks[3].ffn, Ffn::Routed { selection_bias: false });
     }
 
     /// `expect_err` with a message naming the metadata key, so a regression says which

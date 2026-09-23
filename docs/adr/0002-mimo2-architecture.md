@@ -18,16 +18,33 @@ Read from `MiMo-V2.6-Flash-RL-MXFP4-00001-of-00002.gguf`, not from a model card:
 
 | | |
 |---|---|
-| blocks | 48 |
+| blocks | 48 — **block 0 dense** (FFN width 16384), the other 47 routed |
 | embedding / expert FFN | 4096 / 2048 |
 | heads | 64 query, **per-layer** KV counts `[4, 8, 8, 8, 8, 4, …]` |
 | head widths | key **192**, value **128** |
 | experts | 256 routed, 8 used, gating function 2, group routing 1×1 |
-| attention | sliding window 128 on most layers, full on the rest, by `sliding_window_pattern` |
-| | sink bias on the sliding-window layers |
-| RoPE | 64 of 192 dimensions, base 10⁷ on full layers and 10⁴ on sliding-window layers |
-| other | fused QKV projection, attention value scale 0.707 |
+| | per-expert `exp_probs_b.bias` added to the scores **before** the top-k choice |
+| attention | full on blocks 0, 5, 11, 17, …, 47; sliding window 128 on the other 39 |
+| | per-head sink bias on exactly those 39 windowed blocks |
+| RoPE | the leading 64 of each 192-wide head, split-half (NEOX); base 10⁷ full, 10⁴ windowed |
+| other | fused QKV projection — 12288 query + 768 key + 512 value = 13568 wide on block 0 |
+| | values scaled by 0.707 **after** projection; logits scaled by `key_head_dim^-0.5` |
 | context | 1,048,576 |
+
+Two of these are not in the metadata at all. Whether a block routes, and whether it has a
+sink, the checkpoint states only by which tensors it carries — so the binder reads the tensor
+table for them rather than assuming the model is uniform. The first version of this ADR did
+assume it, and was wrong about block 0.
+
+Absent from the checkpoint, and therefore refused if a later one declares them:
+`expert_weights_scale` (the routed scaling factor) and `expert_weights_norm` (top-k
+renormalisation). Both change the weight a chosen expert contributes, so binding a checkpoint
+that has one while ignoring it would answer differently while every shape still agreed.
+
+The arithmetic above is read from `modeling_mimo_v2.py` in the published repository, not
+inferred: `rotate_half` over `query_states.split([rope_dim, head_dim - rope_dim])`, sinks
+concatenated as an extra logit column before the softmax and dropped after it, and
+`value_states * v_scale`.
 
 ## Why it cannot extend the Qwen core
 
@@ -70,6 +87,8 @@ small sibling (MiMo-V2.5-ASR, 29.89 GiB) is `qwen2`. So:
 
 - **G1 — bind.** Config reads every hyperparameter above out of the real checkpoint header,
   and refuses, by name, anything it cannot honour. Costs a header read, not a load.
+  *Passed, then corrected:* the first pass bound the metadata and assumed the tensor layout,
+  which read block 0 as routed and knew nothing of the selection bias.
 - **G2 — one block against an f64 oracle.** On a synthetic `mimo2` fixture small enough to
   transcribe independently (2 blocks, 4 experts, 128 wide), covering both attention types,
   the sink bias, the split RoPE schedule and sigmoid routing.

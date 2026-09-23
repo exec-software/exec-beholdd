@@ -8,7 +8,7 @@
 //! usage: cargo run -p beholdd-model --release --example bind_mimo2 -- <file.gguf>
 use anyhow::Result;
 use beholdd_format::Gguf;
-use beholdd_model::mimo2::{Attention, Config};
+use beholdd_model::mimo2::{Attention, Config, Ffn};
 
 fn main() -> Result<()> {
     let path = std::env::args().nth(1).unwrap_or_else(|| {
@@ -51,20 +51,39 @@ fn main() -> Result<()> {
     );
     println!("  context: {}", c.context);
 
+    // Two facts the metadata does not carry, and that a loader would otherwise assume:
+    // which blocks route, and which carry a sink.
+    let routed = c.blocks.iter().filter(|b| matches!(b.ffn, Ffn::Routed { .. })).count();
+    println!(
+        "  feed-forward: {} routed, {} dense (width {})",
+        routed,
+        c.n_layers() - routed,
+        c.feed_forward
+    );
+    println!("  sinks: {} blocks carry one", c.blocks.iter().filter(|b| b.sink).count());
+
     // The per-layer shapes are the reason this is not a Qwen config with extra fields, so
     // print the first blocks rather than only the summary: a pattern read the wrong way
     // round would otherwise look identical in every aggregate above.
     println!("\n  first blocks:");
     for (index, block) in c.blocks.iter().take(6).enumerate() {
         println!(
-            "    {index:>2}: {:<14} {} kv heads, group {}, rope base {:e}",
+            "    {index:>2}: {:<14} {} kv heads, group {:>2}, rope base {:e}, {}{}",
             match block.attention {
                 Attention::Full => "full",
                 Attention::SlidingWindow => "sliding-window",
             },
             block.n_kv_heads,
             c.group(index)?,
-            c.rope_base_for(index)?
+            c.rope_base_for(index)?,
+            match block.ffn {
+                Ffn::Dense => "dense ffn".to_string(),
+                Ffn::Routed { selection_bias } => format!(
+                    "routed{}",
+                    if selection_bias { " (biased selection)" } else { "" }
+                ),
+            },
+            if block.sink { ", sink" } else { "" }
         );
     }
     Ok(())
