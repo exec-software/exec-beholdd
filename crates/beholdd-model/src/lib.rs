@@ -19,6 +19,9 @@
 
 pub mod artifact;
 pub mod execution;
+/// MiMo-V2 family (`mimo2`): hybrid sliding-window/full attention with sinks, asymmetric
+/// key/value head widths, a split RoPE schedule and sigmoid expert routing. See ADR-0002.
+pub mod mimo2;
 pub mod qwen3moe;
 pub mod tokenizer;
 
