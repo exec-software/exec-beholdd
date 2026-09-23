@@ -15,9 +15,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{bail, Context, Result};
 
 pub mod gguf;
+pub mod mxfp4;
 pub mod safetensors;
 
 pub use gguf::{GgmlType, Gguf, GgufTensor};
+pub use mxfp4::Rows as Mxfp4Rows;
 pub use safetensors::{SafeTensors, TensorInfo};
 
 static NEXT_CHECKPOINT_ID: AtomicU64 = AtomicU64::new(1);

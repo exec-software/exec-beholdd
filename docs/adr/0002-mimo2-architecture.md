@@ -99,9 +99,12 @@ small sibling (MiMo-V2.5-ASR, 29.89 GiB) is `qwen2`. So:
   magnitude. `docs/research/native-mimo2-block.md`.
 - **G3 — one real block.** The same comparison against one block read out of the 156 GiB
   checkpoint, so the fixture cannot be quietly wrong about the real tensor layout.
-  *Passed on block 0*, the dense one: 1.16 GB dequantised, `13568 = 12288 + 512 + 768`
-  confirmed against the file, relative disagreement 2.4e-6. The sink and the routed path
-  have still only run on invented weights.
+  *Passed on block 0* (dense, full attention: 1.16 GB dequantised, `13568 = 12288 + 768 + 512`
+  confirmed against the file, relative disagreement 2.4e-6) *and on block 1* (windowed,
+  sinked, routed over MXFP4 experts: `14848 = 12288 + 1536 + 1024`, eight experts read
+  selectively, relative disagreement 1.2e-6). Running a routed block first required a reader
+  for ggml's MXFP4 layout, which did not exist — `mxfp4::matvec` had one caller in the
+  repository and it was a line keeping the symbol alive.
 - **G4 — decode.** Coherent greedy decode of the real checkpoint through the streaming path,
   byte-identical between resident and streamed execution.
 - **G5 — MTP.** Draft acceptance measured against the same prompt decoded without drafting;

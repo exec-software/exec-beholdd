@@ -108,10 +108,57 @@ weights. `attn_qkv` is one tensor in the file, and 64 query heads of 192, 4 key 
 and 4 value heads of 128 adding to exactly its width is the checkpoint agreeing with the
 binder about the head counts, the two head widths and the fused projection.
 
-**Still not checked by this:** block 0 has no sink and does not route, so the sink path and
-the routed path have only ever run on weights this repository invented. And the *order*
-inside the fused QKV — query, then key, then value — remains the same reading on both sides
-of the comparison, because both were written from the same reference. Only a decode compared
-against another implementation settles that, which is G4.
+### The routed, windowed, sinked case
+
+Block 0 is the model's exception. The other 47 are where the architecture lives, and they
+could not be run at all until v2 could read an MXFP4 tensor — which it could not:
+`mxfp4::matvec` had exactly one caller in the whole repository, a line in `cpu.rs` that
+exists to keep the symbol alive. The kernel could multiply by experts nobody could load.
+
+```
+  block 1: SlidingWindow, 8 kv heads, routed (biased), sink
+  qkv 14848 = 12288 query + 1536 key + 1024 value, over 4096 in
+  router chose [137, 91, 84, 231, 156, 252, 104, 87]
+  without the bias it would have chosen [104, 137, 84, 1, 231, 118, 171, 123] — 4 of 8 differ
+  8 experts (0.81 GB of MXFP4 expanded) in 1.1s
+  worst disagreement 4.151e-5 against a residual reaching 3.526e1
+  relative 1.177e-6
+```
+
+**Half the experts change.** That line is what the selection bias is worth: ignoring
+`exp_probs_b.bias`, as the first binder did, sends this token to four different experts out
+of eight, and every shape still agrees, and the model still writes fluent English. It is the
+most expensive thing found in this whole exercise and it cost a tensor census to see.
+
+A routed block cannot be materialised whole — 256 experts of 4096×2048 over three tensors is
+25.8 GB of `f32` — so only the eight the router selects are read, which is what the shipping
+path will do anyway. The selection is made by the example, from the real router over all 256
+experts with the real bias, before any expert is read; `forward` then re-derives the same
+weights from the same scores. Its own top-k is what G2 covers.
+
+## The MXFP4 layout, which is two layouts
+
+ggml stores 32 values in 17 bytes: one E8M0 scale byte, then 16 packed bytes whose **low
+nibbles are elements 0–15 and high nibbles are elements 16–31**. Split in half, exactly as
+`Q4_0` is. beholdd's kernel wants something else — codes interleaved, low nibble the even
+element, with the scales lifted into an array of their own so a row is contiguous.
+
+`beholdd_core::mxfp4_unpack` decodes the second of those. Pointed at file bytes it does not
+fail: it permutes the weights within every block, and a permuted block has the same values,
+the same distribution and the same norm as the right one. Its own doc comment already said
+this is "the first thing to suspect if a model is fluent and wrong". So the new reader
+de-interleaves, and a test asserts the naive reading is a permutation rather than an error,
+because that is the only way to state in code why the module exists.
+
+The scales needed no adjustment, which is worth writing down because it looks like it should:
+ggml folds a factor of two into its code table and takes it back out with a halved scale,
+while beholdd holds the true E2M1 values against the true `2^(b-127)`. A test multiplies both
+out at five different exponents and requires them equal.
+
+**Still not checked:** the *order* inside the fused QKV — query, then key, then value —
+remains the same reading on both sides of the comparison, and so does the expert-major
+stacking, although the file's own dims (`[4096, 2048, 256]` for the gate, `[2048, 4096, 256]`
+for the down) now say the stacking out loud. Only a decode compared against another
+implementation settles the first, which is G4.
 
 Remaining: G4 (coherent decode, resident and streamed identical), G5 (MTP drafting).

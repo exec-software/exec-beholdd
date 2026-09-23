@@ -416,7 +416,7 @@ mod tests {
     fn mimo(n_layers: usize) -> Fixture {
         // The real pattern, not a tidy approximation of it: block 0 is full, then every
         // sixth block from block 5. Nine full blocks, thirty-nine windowed.
-        let windowed = |i: usize| u64::from(!(i == 0 || (i >= 5 && (i - 5) % 6 == 0)));
+        let windowed = |i: usize| u64::from(!(i == 0 || (i >= 5 && (i - 5).is_multiple_of(6))));
         let meta = [
             ("block_count", Value::U(n_layers as u64)),
             ("embedding_length", Value::U(4096)),
