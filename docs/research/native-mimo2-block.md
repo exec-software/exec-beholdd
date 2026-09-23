@@ -77,9 +77,10 @@ not MXFP4 experts, and nothing has been quantised, streamed or cached across a r
 
 The two facts most likely to be wrong are the two the oracle cannot check, because both
 sides were written from the same reading of the reference: the **fused QKV order** (query,
-then key, then value — the widths, 12288 + 768 + 512 = 13568, do confirm it for block 0) and
-the **expert-major layout** of the stacked expert tensors. G3 reads one real block and is
-where those stop being assumptions.
+then key, then value) and the **expert-major layout** of the stacked expert tensors. Reading
+a real block, as G3 does below, checks the *widths* against the file but not the order within
+them — an oracle handed the same slices agrees about them whichever way round they are. Only
+a decode compared against another implementation settles that.
 
 ## G3 — the same block, read out of the real checkpoint
 
