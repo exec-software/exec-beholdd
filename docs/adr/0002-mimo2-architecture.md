@@ -46,6 +46,12 @@ inferred: `rotate_half` over `query_states.split([rope_dim, head_dim - rope_dim]
 concatenated as an extra logit column before the softmax and dropped after it, and
 `value_states * v_scale`.
 
+The one thing the reference could not settle — whether the fused projection really runs
+query, key, value in that order, since taking its word for it and checking against an oracle
+that took the same word proves nothing — the checkpoint settles itself. The row-norm profile
+of `attn_qkv` steps at `q + k` in 25 of 48 blocks and at `q + v` in none;
+`docs/research/native-mimo2-block.md` has the method.
+
 ## Why it cannot extend the Qwen core
 
 `qwen3moe::Config` is not merely missing fields; four of its invariants are false here.
