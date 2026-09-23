@@ -15,6 +15,9 @@
 use anyhow::{bail, Context, Result};
 use beholdd_format::gguf::{Gguf, Value};
 
+pub mod block;
+pub mod oracle;
+
 /// What binding needs from a checkpoint: its architecture tag, its architecture-scoped
 /// metadata, and the shape of the embedding.
 ///

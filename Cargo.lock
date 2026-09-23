@@ -164,6 +164,7 @@ dependencies = [
  "beholdd-backend",
  "beholdd-core",
  "beholdd-format",
+ "beholdd-kernel",
  "beholdd-memory",
  "serde_json",
  "thiserror",

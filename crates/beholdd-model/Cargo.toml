@@ -12,5 +12,6 @@ thiserror.workspace = true
 beholdd-core = { path = "../beholdd-core" }
 beholdd-format = { path = "../beholdd-format" }
 beholdd-backend = { path = "../beholdd-backend" }
+beholdd-kernel = { path = "../beholdd-kernel" }
 beholdd-memory = { path = "../beholdd-memory" }
 unicode-properties = { path = "vendor/unicode-properties", default-features = false, features = ["general-category"] }

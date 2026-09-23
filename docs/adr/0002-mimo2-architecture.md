@@ -92,6 +92,11 @@ small sibling (MiMo-V2.5-ASR, 29.89 GiB) is `qwen2`. So:
 - **G2 — one block against an f64 oracle.** On a synthetic `mimo2` fixture small enough to
   transcribe independently (2 blocks, 4 experts, 128 wide), covering both attention types,
   the sink bias, the split RoPE schedule and sigmoid routing.
+  *Passed:* worst disagreement 3.4e-7 against a 1e-5 gate, and nine deliberate mistakes —
+  wrong RoPE base, trailing dimensions rotated, interleaved pairs, value scale dropped,
+  attention scale from the value width, heads grouped by remainder, window off by one, sink
+  summed rather than dropped, bias folded into the weight — each miss it by orders of
+  magnitude. `docs/research/native-mimo2-block.md`.
 - **G3 — one real block.** The same comparison against one block read out of the 156 GiB
   checkpoint, so the fixture cannot be quietly wrong about the real tensor layout.
 - **G4 — decode.** Coherent greedy decode of the real checkpoint through the streaming path,
