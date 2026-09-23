@@ -141,6 +141,16 @@ pub struct Config {
     pub eps: f32,
     /// Maximum positions the checkpoint claims.
     pub context: usize,
+    /// Whether the chosen experts' weights are renormalised to sum to one.
+    ///
+    /// **True unless the checkpoint says otherwise, which is a default and is justified.**
+    /// `config.json` for every published V2 checkpoint says `"norm_topk_prob": true`, and
+    /// llama.cpp's converter does not emit `expert_weights_norm` for this architecture, so
+    /// absence carries no information. Reading absence as "off" is what G4 caught: eight
+    /// sigmoid scores sum to roughly four rather than one, the feed-forward speaks four times
+    /// too loudly, and forty-seven layers of that leaves a model that writes fluent English
+    /// and has forgotten that the capital of France is Paris.
+    pub norm_topk: bool,
 }
 
 /// The architecture tag this module binds.
@@ -223,6 +233,16 @@ impl Config {
         let vocab = usize::try_from(dims[1])
             .context("token_embd.weight vocabulary does not fit this host")?;
 
+        // Honoured when stated, assumed when not, and refused when it disagrees with the
+        // only behaviour implemented. See `Config::norm_topk`.
+        let norm_topk = match g.kv("expert_weights_norm").and_then(|v| v.as_u64()) {
+            Some(0) => bail!(
+                "{arch}.expert_weights_norm=0 asks for unnormalised routing weights, which \
+                 this loader does not implement"
+            ),
+            _ => true,
+        };
+
         let gating = need("expert_gating_func")?;
         if gating != GATING_SIGMOID {
             bail!("{arch}.expert_gating_func={gating} is not the sigmoid routing this binds");
@@ -258,6 +278,7 @@ impl Config {
             vocab,
             eps: need_f64("attention.layer_norm_rms_epsilon")? as f32,
             context: need_usize("context_length")?,
+            norm_topk,
         })
     }
 
@@ -338,14 +359,16 @@ fn per_layer(g: &impl Header, key: &str, n_layers: usize) -> Result<Vec<usize>> 
 /// something this module would not, and silently binding it is how a model "works" while
 /// answering differently. Each entry leaves with its own implementation.
 fn refuse_unimplemented(g: &impl Header) -> Result<()> {
-    const UNIMPLEMENTED: [&str; 7] = [
+    const UNIMPLEMENTED: [&str; 6] = [
         "rope.scaling.type",
         "rope.scaling.factor",
         "expert_shared_feed_forward_length",
-        // Both change the weight a chosen expert contributes. The checkpoint we have declares
-        // neither, so the routed weights are the sigmoid scores as they come; a checkpoint
+        // `expert_weights_scale` changes what a chosen expert contributes. The checkpoint
+        // declares none and `config.json` says `routed_scaling_factor: null`, so a checkpoint
         // that declares one computes something this module does not.
-        "expert_weights_norm",
+        //
+        // Its sibling `expert_weights_norm` is NOT here: it is honoured rather than refused,
+        // because this architecture normalises and the key's absence says nothing either way.
         "expert_weights_scale",
         "attention.q_lora_rank",
         "attention.kv_lora_rank",
@@ -574,7 +597,6 @@ mod tests {
         for key in [
             "rope.scaling.type",
             "expert_shared_feed_forward_length",
-            "expert_weights_norm",
             "expert_weights_scale",
             "attention.kv_lora_rank",
         ] {
@@ -583,6 +605,19 @@ mod tests {
                 .unwrap_err_or_else_panic(key);
             assert!(format!("{error:#}").contains(key), "{error:#}");
         }
+    }
+
+    /// The one default this binder allows, and the reason it is allowed.
+    #[test]
+    fn routing_weights_are_normalised_unless_the_checkpoint_objects() {
+        // Absent, as it is in every MiMo GGUF: normalised, because the architecture is.
+        assert!(Config::from_header(&mimo(4)).unwrap().norm_topk);
+        // Stated: honoured.
+        assert!(Config::from_header(&with(4, "expert_weights_norm", Value::U(1))).unwrap().norm_topk);
+        // Stated false: refused, because unnormalised routing is not what this computes.
+        let error = Config::from_header(&with(4, "expert_weights_norm", Value::U(0)))
+            .expect_err("unnormalised routing must not bind as normalised");
+        assert!(format!("{error:#}").contains("expert_weights_norm=0"), "{error:#}");
     }
 
     #[test]

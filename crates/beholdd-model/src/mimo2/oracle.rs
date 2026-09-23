@@ -13,7 +13,9 @@
 //! - `v` is multiplied by `v_scale` at projection;
 //! - logits are scaled by `key_head_dim^-0.5`, then the per-head sink is **appended as one
 //!   more column**, then softmax, then the sink column is dropped;
-//! - routing is `sigmoid`, top-k over `scores + bias`, weighted by the score without bias.
+//! - routing is `sigmoid`, top-k over `scores + bias`, weighted by the score without bias,
+//!   and those weights are divided by their sum (`norm_topk_prob`, true for every published
+//!   V2 checkpoint and absent from the GGUF, which is how it came to be missed).
 //!
 //! Weights arrive as the same `f32` the block gets and are promoted here. Handing the oracle
 //! wider weights would make the comparison a test of the cast rather than of the arithmetic.
@@ -133,6 +135,11 @@ pub fn forward(
                 .map(|(e, &s)| (e, s + bias.map_or(0.0, |b| b[e] as f64)))
                 .collect();
             ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            let denominator = if cfg.norm_topk && cfg.n_experts_used > 1 {
+                ranked.iter().take(cfg.n_experts_used).map(|(e, _)| scores[*e]).sum::<f64>() + 1e-20
+            } else {
+                1.0
+            };
             for &(e, _) in ranked.iter().take(cfg.n_experts_used) {
                 let gate_at = e * cfg.dim * cfg.expert_ff;
                 let down_at = e * cfg.expert_ff * cfg.dim;
@@ -145,7 +152,7 @@ pub fn forward(
                     cfg.expert_ff,
                 );
                 for (o, value) in y.into_iter().enumerate() {
-                    out[o] += scores[e] * value;
+                    out[o] += (scores[e] / denominator) * value;
                 }
             }
         }

@@ -204,7 +204,7 @@ pub fn forward(
             for score in scores.iter_mut() {
                 *score = sigmoid(*score);
             }
-            for (expert, weight) in choose(&scores, bias, cfg.n_experts_used) {
+            for (expert, weight) in choose(&scores, bias, cfg.n_experts_used, cfg.norm_topk) {
                 let gate_at = expert * cfg.dim * cfg.expert_ff;
                 let down_at = expert * cfg.expert_ff * cfg.dim;
                 feed_forward(
@@ -258,7 +258,11 @@ fn feed_forward(out: &mut [f32], h: &[f32], mlp: Mlp<'_>, dim: usize, inner: usi
 /// Selection reads `scores + bias`; the weight is the score **without** the bias. The bias
 /// exists to move which experts are chosen without moving what a chosen one is worth, and
 /// folding it into the weight would quietly change the second.
-fn choose(scores: &[f32], bias: Option<&[f32]>, k: usize) -> Vec<(usize, f32)> {
+///
+/// With `norm`, the chosen weights are then divided by their sum, so the feed-forward's
+/// contribution does not grow with how confident the router happened to be. Without it eight
+/// sigmoid scores sum to roughly four and every routed block shouts; see `Config::norm_topk`.
+fn choose(scores: &[f32], bias: Option<&[f32]>, k: usize, norm: bool) -> Vec<(usize, f32)> {
     let mut ranked: Vec<(usize, f32)> = scores
         .iter()
         .enumerate()
@@ -268,7 +272,18 @@ fn choose(scores: &[f32], bias: Option<&[f32]>, k: usize) -> Vec<(usize, f32)> {
     // this reproducible rather than dependent on the sort's stability.
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     ranked.truncate(k);
-    ranked.into_iter().map(|(expert, _)| (expert, scores[expert])).collect()
+    let mut chosen: Vec<(usize, f32)> =
+        ranked.into_iter().map(|(expert, _)| (expert, scores[expert])).collect();
+    if norm && chosen.len() > 1 {
+        // The reference adds 1e-20 before dividing. Keep it: the denominator is a sum of
+        // sigmoids and cannot be zero in practice, but a guard that costs nothing is cheaper
+        // than a NaN that reaches the residual stream.
+        let total: f32 = chosen.iter().map(|(_, weight)| *weight).sum::<f32>() + 1e-20;
+        for (_, weight) in chosen.iter_mut() {
+            *weight /= total;
+        }
+    }
+    chosen
 }
 
 /// `y = W x`, with `w` row-major over output rows of `n_in` each.
@@ -399,6 +414,7 @@ mod tests {
             vocab: 32,
             eps: 1e-6,
             context: 64,
+            norm_topk: true,
         }
     }
 
@@ -583,18 +599,34 @@ mod tests {
     #[test]
     fn the_selection_bias_changes_which_experts_run() {
         let scores = [0.51f32, 0.49, 0.30, 0.10];
-        let plain = choose(&scores, None, 2);
+        let plain = choose(&scores, None, 2, false);
         assert_eq!(plain.iter().map(|(e, _)| *e).collect::<Vec<_>>(), vec![0, 1]);
 
         // Enough bias on expert 3 to overtake expert 1, which must not change what either
         // contributes once chosen.
         let bias = [0.0f32, 0.0, 0.0, 0.5];
-        let biased = choose(&scores, Some(&bias), 2);
+        let biased = choose(&scores, Some(&bias), 2, false);
         assert_eq!(biased.iter().map(|(e, _)| *e).collect::<Vec<_>>(), vec![3, 0]);
         assert!(
             biased.iter().any(|(e, weight)| *e == 3 && (*weight - 0.10).abs() < 1e-6),
             "the weight must be the score without the bias, got {biased:?}"
         );
+    }
+
+    /// The weights the experts are summed with add to one, whatever the router's confidence.
+    #[test]
+    fn normalised_routing_weights_sum_to_one() {
+        for scores in [[0.9f32, 0.8, 0.7, 0.6], [0.05, 0.04, 0.03, 0.02]] {
+            let chosen = choose(&scores, None, 2, true);
+            let total: f32 = chosen.iter().map(|(_, weight)| *weight).sum();
+            assert!((total - 1.0).abs() < 1e-6, "weights summed to {total} for {scores:?}");
+            // Which experts run is not affected by normalising what they are worth.
+            assert_eq!(chosen.iter().map(|(e, _)| *e).collect::<Vec<_>>(), vec![0, 1]);
+        }
+        // Unnormalised, the same two weights add to 1.7 — the bug G4 caught, stated as a
+        // number: a routed block speaking 1.7 times too loudly, every layer, compounding.
+        let loose: f32 = choose(&[0.9, 0.8, 0.7, 0.6], None, 2, false).iter().map(|(_, w)| *w).sum();
+        assert!((loose - 1.7).abs() < 1e-6, "{loose}");
     }
 
     /// Weights that disagree with what the binder read are refused before any of them is used.

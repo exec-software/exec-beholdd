@@ -113,6 +113,12 @@ small sibling (MiMo-V2.5-ASR, 29.89 GiB) is `qwen2`. So:
   repository and it was a line keeping the symbol alive.
 - **G4 — decode.** Coherent greedy decode of the real checkpoint through the streaming path,
   byte-identical between resident and streamed execution.
+  *Passed on coherence, and stronger than written:* the top eight tokens and their order match
+  llama.cpp's on the same file, worst log-probability difference 0.042 nats. It failed first,
+  and found a bug no arithmetic gate could — `norm_topk_prob`, which the GGUF does not carry
+  and this loader read as off. The identity half is **not** claimed: 155.87 GiB against 31 GiB
+  of RAM means there is no resident path here to compare the streamed one against.
+  `docs/research/native-mimo2-decode.md`.
 - **G5 — MTP.** Draft acceptance measured against the same prompt decoded without drafting;
   identical tokens, fewer forward passes.
 
