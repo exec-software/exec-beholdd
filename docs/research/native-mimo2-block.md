@@ -81,5 +81,36 @@ then key, then value — the widths, 12288 + 768 + 512 = 13568, do confirm it fo
 the **expert-major layout** of the stacked expert tensors. G3 reads one real block and is
 where those stop being assumptions.
 
-Remaining: G3 (one real block), G4 (coherent decode, resident and streamed identical), G5
-(MTP drafting).
+## G3 — the same block, read out of the real checkpoint
+
+```
+cargo run -p beholdd-model --release --example real_mimo2_block -- \
+  /home/nathan/.beholdd/models-local/mimo-v26-flash/MiMo-V2.6-Flash-RL-MXFP4-00001-of-00002.gguf
+
+  block 0: Full, 4 kv heads
+  read and dequantised 1.16 GB in 0.3s
+  qkv 13568 = 12288 query + 768 key + 512 value, over 4096 in
+  block 0.121s, oracle 0.157s
+  worst disagreement 9.508e-7 against a residual reaching 3.949e-1
+  relative 2.407e-6
+```
+
+Block 0 is the one to read first because it is the model's only dense block: every tensor it
+needs is `Q8_0` or `F32`, so a wrong answer is the block or the dequantiser and never the
+expert format, which has its own gate. The gate is relative rather than absolute — this
+residual is not order one — and set at `3e-5`, twelve times the measurement rather than four,
+because a bound that close to its own measurement trips on a machine that sums in a different
+order and teaches everyone to ignore it.
+
+The `13568 = 12288 + 768 + 512` line is the part that could not be checked against invented
+weights. `attn_qkv` is one tensor in the file, and 64 query heads of 192, 4 key heads of 192
+and 4 value heads of 128 adding to exactly its width is the checkpoint agreeing with the
+binder about the head counts, the two head widths and the fused projection.
+
+**Still not checked by this:** block 0 has no sink and does not route, so the sink path and
+the routed path have only ever run on weights this repository invented. And the *order*
+inside the fused QKV — query, then key, then value — remains the same reading on both sides
+of the comparison, because both were written from the same reference. Only a decode compared
+against another implementation settles that, which is G4.
+
+Remaining: G4 (coherent decode, resident and streamed identical), G5 (MTP drafting).

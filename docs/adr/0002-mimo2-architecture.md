@@ -99,6 +99,9 @@ small sibling (MiMo-V2.5-ASR, 29.89 GiB) is `qwen2`. So:
   magnitude. `docs/research/native-mimo2-block.md`.
 - **G3 — one real block.** The same comparison against one block read out of the 156 GiB
   checkpoint, so the fixture cannot be quietly wrong about the real tensor layout.
+  *Passed on block 0*, the dense one: 1.16 GB dequantised, `13568 = 12288 + 512 + 768`
+  confirmed against the file, relative disagreement 2.4e-6. The sink and the routed path
+  have still only run on invented weights.
 - **G4 — decode.** Coherent greedy decode of the real checkpoint through the streaming path,
   byte-identical between resident and streamed execution.
 - **G5 — MTP.** Draft acceptance measured against the same prompt decoded without drafting;
