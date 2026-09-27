@@ -1,8 +1,10 @@
 //! The `Device` trait and its implementations.
 //!
-//! Owns: `cpu` (the correctness reference, and a real target on unified memory) and the
-//! first `vulkan` acceleration slice. A later `hag` module will own the direct AMDGPU
-//! DRM path once Vulkan has proved the model/backend seam.
+//! Owns: `cpu` (the correctness reference, and a real target on unified memory), the
+//! `vulkan` acceleration prototype, and optional `hag` native-hardware preflight.
+//! HAG's standalone hardware library owns Linux DRM resources. The separate
+//! `hag-native` arithmetic prototype is not hardware-qualified and must not be
+//! advertised as a serving backend.
 //!
 //! # What this trait is for, and what it deliberately is not
 //!
@@ -20,7 +22,7 @@
 //! This one currently has exactly one, so it is currently a guess. It is written from
 //! what the first real model needs (`qwen3moe`: GQA, RMSNorm, RoPE, SwiGLU, a top-k
 //! router, and quantised matvecs) rather than from what a GPU offers, and it should be
-//! expected to move when Vulkan lands. That is the point of doing Vulkan before HAG.
+//! expected to move as native HAG and the Vulkan prototype prove the execution seam.
 //!
 //! Nothing here is stable until two backends implement it.
 
@@ -29,6 +31,8 @@
 
 pub mod cpu;
 pub mod execution;
+#[cfg(feature = "hag")]
+pub mod hag;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 

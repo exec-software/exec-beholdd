@@ -135,20 +135,67 @@ the [native Nemotron plan](research/native-nemotron-h-moe.md).
 
 ## HTTP API
 
-The server currently exposes three routes:
+The server exposes these routes:
 
 | method and path | result |
 |---|---|
 | `GET /health` | `{"status":"ok"}`; does not load a model. |
+| `GET /v1/beholdd/info` | Versioned serving-runtime identity and implemented operations; does not inspect or load checkpoints. |
 | `GET /v1/models` | OpenAI-style model list with observed `loaded`, binding-derived `compatibility`, and explicit `capabilities` on each entry. |
+| `POST /v1/models/{id}/unload` | Release an idle registered model; return `{"id":"...","loaded":false}`. |
 | `POST /v1/chat/completions` | Non-streaming JSON or SSE chat completion. The first request lazily loads its model. |
 
 Check health and configured residency:
 
 ```sh
 curl -s http://127.0.0.1:6768/health
+curl -s http://127.0.0.1:6768/v1/beholdd/info
 curl -s http://127.0.0.1:6768/v1/models
 ```
+
+The native runtime's identity response is deliberately narrower than the research code:
+
+```json
+{
+  "schema_version": 1,
+  "service": "beholdd",
+  "generation": 2,
+  "runtime": "native",
+  "execution_backends": ["cpu"],
+  "architectures": ["qwen3", "qwen3moe"],
+  "model_formats": ["gguf"],
+  "operations": {"unload": true}
+}
+```
+
+These are implementation facts, not a guarantee that any configured file is compatible.
+Per-model binding and residency remain the responsibility of `/v1/models`. GPU operator
+experiments, MiMo's correctness harness, and planned Nemotron support are not serving
+capabilities. Alternate runtimes default to `runtime: "unknown"`, empty backend,
+architecture, and format lists, and `operations: {"unload": false}`; the HTTP wrapper
+never labels an arbitrary runtime as native. `generation: 2` identifies the Beholdd
+implementation generation, independently of rolling repository release numbers.
+
+Unload an idle model without deleting its registration, configuration, or checkpoint:
+
+```sh
+curl -s -X POST http://127.0.0.1:6768/v1/models/qwen3-coder-30b/unload
+```
+
+Encode the complete ID as one URL path segment (`owner/model` becomes `owner%2Fmodel`).
+The server decodes it exactly once. An already-unloaded registered model succeeds
+idempotently; its next completion loads it again. An unknown ID returns HTTP 404 with
+`code: "model_not_found"`; an alternate runtime without this operation returns HTTP 501
+with `code: "unsupported_operation"`. Active generation, loading, or cleanup returns
+HTTP 409 with `code: "runtime_busy"` instead of queueing an unload to happen later.
+Errors use the same OpenAI-style `error` envelope as completions.
+
+Native unload removes the published model under runtime-wide admission, releases the
+registry lock, then drops resident weights or streaming caches/workers before releasing
+admission. Cleanup runs on a blocking worker, so health, identity, and model-list reads
+stay responsive; disconnecting the unload request does not prematurely release admission.
+Concurrent completion requests wait until accepted cleanup is finished. These management
+routes inherit the server's loopback-local trust model; they do not add authentication.
 
 Make a deterministic non-streaming completion:
 

@@ -6,6 +6,7 @@
 # the seam is in the wrong place -- see README.md.
 [workspace]
 resolver = "2"
+exclude = ["vendor/exec-hag"]
 members = [
     "crates/beholdd-core",      # tensors, dtypes, quant formats. no I/O, no arithmetic
     "crates/beholdd-format",    # safetensors / GGUF readers, tensor discovery

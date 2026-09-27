@@ -112,6 +112,12 @@ them. An audit in August 2026 confirmed it and found something worse underneath 
 > model in the config said `backend: auto | kimi | glm`. Not one said `hag`. The library
 > compiled; its tests did not, because nothing ran them.
 
+That was the historical prototype in `exec-bog`. The current standalone
+`exec-hag` repository now owns the native hardware foundation; we do not import
+the prototype's model stack or implicit Vulkan path. See
+[HAG backend status](docs/hag-backend.md) for what is implemented and what still
+blocks native serving.
+
 That is the failure this project is designed against. Not "we never wrote an engine" —
 we did — but **the product path routed around it to something that already worked, and
 the unused thing rotted in place.** Any architecture that permits that will suffer it
@@ -234,7 +240,7 @@ and each is independently testable with no model, no GPU, and no network.
          │
   beholdd-memory                residency, streaming, caches, pinning
          │
-  beholdd-backend               execution seam + CPU; arena/batched Vulkan bring-up
+  beholdd-backend               CPU oracle; Vulkan prototype; bounded native HAG
          │
   beholdd-kernel                the arithmetic, per ISA
          │
@@ -246,7 +252,7 @@ and each is independently testable with no model, no GPU, and no network.
 | `beholdd-core` | tensor/shape/dtype vocabulary, quant formats (MXFP4, FP8-E4M3, E8M0, bf16) | any I/O, any arithmetic |
 | `beholdd-format` | checkpoint readers — safetensors, GGUF — and tensor discovery | what the tensors mean |
 | `beholdd-kernel` | matmul, matvec, norms, rope, softmax, per ISA (AVX-512, NEON, scalar) | scheduling, threading policy |
-| `beholdd-backend` | immediate `Device`, owned/recorded `ExecutionDevice`, CPU oracles, and isolated arena-backed Vulkan bring-up | which model is running; HAG until Vulkan proves the seam |
+| `beholdd-backend` | immediate `Device`, owned/recorded `ExecutionDevice`, CPU oracles, isolated Vulkan and native HAG bring-up | which model is running; a second inference runtime |
 | `beholdd-model` | strict dense Qwen3 and routed Qwen3-MoE execution today; common composed/declarative architecture interfaces are planned | where weights come from |
 | `beholdd-memory` | residency, bounded weight-range caches, phase-aware prefetch and the fit contract | model semantics |
 | `beholdd-runtime` | `.beholdd` layout, config, registry, request scheduling | HTTP |
@@ -267,20 +273,21 @@ implementation. The backend crate now also has an object-safe, owned-resource
 `ExecutionDevice` seam and a sequential CPU interpreter for recorded semantic commands.
 The arena-backed Vulkan slice remains isolated until model-scoped fit budgeting and direct
 checkpoint loading can use that seam without hiding a second full checkpoint copy. A model
-remains written once; the planned backend order is:
+remains written once; current backend roles are:
 
 | backend | role | when |
 |---|---|---|
 | **cpu** | the correctness reference, and a real target on unified-memory parts | first, and permanent |
-| **vulkan** | the first accelerated backend | first backend built |
-| **hag** | our own AMDGPU DRM + compute path — GEM allocate, mmap, dmabuf, raw ioctls | fundamental; developed alongside, lands after Vulkan |
+| **vulkan** | existing acceleration prototype and compatibility path | isolated bring-up, not native serving |
+| **hag** | standalone native hardware library, intended to replace Vulkan | preflight; opt-in packed kernels and bounded resident execution, not serving |
 
 `hag` is not a fallback or an experiment. It is a fundamental part of this project and the
 reason the `Device` trait exists at all: going under the graphics API is where the control
 we actually want lives — explicit residency, our own allocator, no driver-side heuristics
-deciding what is on the device. Vulkan comes first because it is the shorter path to a
-working accelerated backend, and because having two real implementations of `Device` is
-what proves the seam is in the right place. A trait with one implementation is a guess.
+deciding what is on the device. HAG is now the native backend focus. Vulkan remains
+available while HAG earns the replacement through real submission, packed kernels,
+CPU parity and end-to-end serving tests. A memory-capable GPU is not an executable
+backend, and `--features hag` does not change serving defaults or claim otherwise.
 
 The CPU path is never deleted. It is the oracle every other backend is checked against —
 the discipline that made the DeepSeek-V4 engine trustworthy was an f64 reference to diff
@@ -370,6 +377,11 @@ Models are registered without opening their checkpoints and load lazily on the f
 completion. The native runtime serializes generation process-wide and keeps only the
 selected model bound;
 switching model IDs evicts the previously bound model before loading the next one.
+`GET /v1/beholdd/info` identifies the native CPU runtime and its implemented operations
+without opening checkpoints. `POST /v1/models/{id}/unload` releases an idle model without
+deleting its registration or files; busy runtimes refuse immediately rather than queueing
+an unload behind active work. This serving slice does not advertise the experimental GPU
+operators or MiMo correctness harness as production capabilities.
 Today the native runtime accepts only GGUF checkpoints whose `general.architecture` is
 exactly `qwen3` or `qwen3moe`, and it refuses unsafe checkpoint storage unless the
 configuration explicitly opts in.
@@ -401,10 +413,15 @@ two-completion smoke barely fit its 30-minute guard.
 
 These are undecided, and should be decided by measurement rather than by argument.
 
-1. **How much of `exec-hag` is carried versus rewritten?** HAG is fundamental and is being
-   developed alongside this, so the question is not whether but how: its 3,588 lines of
-   AMDGPU DRM work are ours and real, and its tests do not currently compile. Reconnect
-   and verify is cheaper than rewriting — *if* it verifies.
+1. **How should native HAG submission be qualified?** The standalone library now owns
+   repaired Linux memory primitives, checked resource accounting and an opt-in fixed
+   shader probe. The old prototype has no direct compute submission to reconnect.
+   The fixed probe and bounded BF16/Q8_0 suite have passed on the local GPU. Reusable
+   queues and a bounded resident `ExecutionDevice` are implemented; one composed
+   BF16-to-Q8_0 chain has also passed three changed-input rounds without host tensor
+   staging. Broader numerical/failure coverage and model operators follow, not reuse
+   of the prototype's Vulkan/model-serving stack.
+   See [HAG backend status](docs/hag-backend.md).
 2. **How much does a hand-rolled weight-range cache beat the page cache?** The kernel's
    LRU over `mmap` is the incumbent and it is not stupid. Routed experts are the first
    demand-driven workload, not a special cache type. Ours must be measured on a model

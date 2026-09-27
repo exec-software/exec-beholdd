@@ -460,6 +460,8 @@ impl Command {
 /// commands in the same list. Overlapping views are permitted; every command behaves as
 /// though all of its input operands were snapshotted before its destination is written.
 /// A list may contain resources from only one execution-device owner.
+/// A backend may refuse unsupported operations or aliasing at [`ExecutionDevice::record`];
+/// building a valid list alone does not establish backend capability.
 #[derive(Debug, Clone, Default)]
 pub struct CommandList {
     owner: Option<ExecutionOwner>,
@@ -709,6 +711,11 @@ pub trait ExecutionDevice: sealed::Sealed + Send + Sync {
     fn read_f32(&self, source: &F32TensorView, values: &mut [f32]) -> Result<(), ExecutionError>;
 
     /// Record an immutable, reusable snapshot of a semantic command list.
+    ///
+    /// Backends may reject unsupported operators, shapes or aliasing patterns here
+    /// without executing commands or changing tensors. Accepted commands must preserve
+    /// their declared semantics; for example, a backend without operand snapshots must
+    /// reject overlapping linear input/output views, not silently execute them in place.
     fn record(&self, commands: &CommandList) -> Result<RecordedBatch, ExecutionError>;
 
     /// Submit a recorded batch for execution.

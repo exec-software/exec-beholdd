@@ -10,7 +10,7 @@ use axum::http::{header, Method, Request, StatusCode};
 use axum::response::Response;
 use beholdd_runtime::{
     FinishReason, GenerateRequest, Generation, InferenceRuntime, ModelCapabilities,
-    ModelCompatibility, ModelInfo,
+    ModelCompatibility, ModelConfig, ModelInfo, NativeRuntime, RuntimeConfig, UnloadError,
 };
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -187,9 +187,15 @@ struct AdmissionRuntime {
     entered: Arc<Notify>,
     gate: Arc<(Mutex<bool>, Condvar)>,
     calls: AtomicUsize,
+    unload_calls: AtomicUsize,
 }
 
 impl InferenceRuntime for AdmissionRuntime {
+    fn unload(&self, _model: &str) -> Result<(), UnloadError> {
+        self.unload_calls.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
     fn models(&self) -> anyhow::Result<Vec<ModelInfo>> {
         Ok(vec![ModelInfo {
             id: "qwen-test".to_owned(),
@@ -229,6 +235,7 @@ fn admission_runtime() -> (Arc<AdmissionRuntime>, Arc<(Mutex<bool>, Condvar)>) {
             entered: Arc::new(Notify::new()),
             gate: Arc::clone(&gate),
             calls: AtomicUsize::new(0),
+            unload_calls: AtomicUsize::new(0),
         }),
         gate,
     )
@@ -238,6 +245,14 @@ fn open_gate(gate: &Arc<(Mutex<bool>, Condvar)>) {
     let (lock, ready) = &**gate;
     *lock.lock().unwrap() = true;
     ready.notify_all();
+}
+
+struct OpenGateOnDrop(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for OpenGateOnDrop {
+    fn drop(&mut self) {
+        open_gate(&self.0);
+    }
 }
 
 fn request(method: Method, uri: &str, body: Value) -> Request<Body> {
@@ -315,6 +330,318 @@ async fn health_and_models_have_stable_openai_shapes() {
     assert_eq!(models["data"][0]["compatibility"], "compatible");
     assert_eq!(models["data"][0]["capabilities"], json!(["completion"]));
     assert!(models["data"][0].get("path").is_none());
+}
+
+#[tokio::test]
+async fn native_info_is_metadata_free_and_does_not_claim_checkpoint_compatibility() {
+    let runtime = Arc::new(
+        NativeRuntime::new(RuntimeConfig {
+            models: vec![ModelConfig::new("owner/model", "/does/not/exist-info.gguf")],
+            ..RuntimeConfig::default()
+        })
+        .unwrap(),
+    );
+    let response = router(runtime.clone())
+        .oneshot(request(Method::GET, "/v1/beholdd/info", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(response).await,
+        json!({
+            "schema_version": 1,
+            "service": "beholdd",
+            "generation": 2,
+            "runtime": "native",
+            "execution_backends": ["cpu"],
+            "architectures": ["qwen3", "qwen3moe"],
+            "model_formats": ["gguf"],
+            "operations": {"unload": true},
+        })
+    );
+    assert_eq!(
+        runtime.models().unwrap()[0].compatibility,
+        ModelCompatibility::Unverified
+    );
+    assert!(!runtime.models().unwrap()[0].loaded);
+}
+
+#[tokio::test]
+async fn alternate_runtime_defaults_to_unknown_identity_and_unsupported_unload() {
+    let runtime = Arc::new(FakeRuntime::new("must not run", &[]));
+    let app = router(runtime.clone());
+    let response = app
+        .clone()
+        .oneshot(request(Method::GET, "/v1/beholdd/info", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(
+        body_json(response).await,
+        json!({
+            "schema_version": 1,
+            "service": "beholdd",
+            "generation": 2,
+            "runtime": "unknown",
+            "execution_backends": [],
+            "architectures": [],
+            "model_formats": [],
+            "operations": {"unload": false},
+        })
+    );
+    let response = app
+        .oneshot(request(
+            Method::POST,
+            "/v1/models/qwen-test/unload",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    let error = body_json(response).await;
+    assert_eq!(error["error"]["code"], "unsupported_operation");
+    assert_eq!(error["error"]["type"], "server_error");
+    assert!(runtime.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn native_unload_is_idempotent_and_decodes_model_ids_exactly_once() {
+    let ids = ["owner/model", "name with spaces", "模型", "literal%2Fname"];
+    let paths = [
+        "owner%2Fmodel",
+        "name%20with%20spaces",
+        "%E6%A8%A1%E5%9E%8B",
+        "literal%252Fname",
+    ];
+    let runtime = Arc::new(
+        NativeRuntime::new(RuntimeConfig {
+            models: ids
+                .iter()
+                .map(|id| ModelConfig::new(*id, "/does/not/exist-unload.gguf"))
+                .collect(),
+            ..RuntimeConfig::default()
+        })
+        .unwrap(),
+    );
+    let app = router(runtime.clone());
+    for (id, encoded) in ids.iter().zip(paths) {
+        for _ in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(request(
+                    Method::POST,
+                    &format!("/v1/models/{encoded}/unload"),
+                    json!({}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                body_json(response).await,
+                json!({"id": id, "loaded": false})
+            );
+        }
+    }
+    assert!(runtime.models().unwrap().iter().all(|model| !model.loaded));
+    let response = app
+        .oneshot(request(Method::POST, "/v1/models/absent/unload", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let error = body_json(response).await;
+    assert_eq!(error["error"]["code"], "model_not_found");
+    assert_eq!(error["error"]["param"], "model");
+}
+
+#[tokio::test]
+async fn unload_errors_from_runtime_keep_the_management_contract() {
+    struct RefusingRuntime;
+
+    impl InferenceRuntime for RefusingRuntime {
+        fn models(&self) -> anyhow::Result<Vec<ModelInfo>> {
+            panic!("unload must not infer support from model listing")
+        }
+
+        fn generate(
+            &self,
+            _request: GenerateRequest,
+            _on_text: &mut (dyn FnMut(&str) -> anyhow::Result<()> + Send),
+        ) -> anyhow::Result<Generation> {
+            panic!("management must not generate")
+        }
+
+        fn unload(&self, model: &str) -> Result<(), UnloadError> {
+            match model {
+                "busy" => Err(UnloadError::Busy),
+                "failed" => Err(UnloadError::Failed("synthetic lock failure".into())),
+                _ => panic!("invalid URL must be refused before runtime access"),
+            }
+        }
+    }
+
+    let app = router(Arc::new(RefusingRuntime));
+    for (id, status, code) in [
+        ("busy", StatusCode::CONFLICT, "runtime_busy"),
+        ("failed", StatusCode::INTERNAL_SERVER_ERROR, "unload_error"),
+        ("%FF", StatusCode::BAD_REQUEST, "invalid_model"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                &format!("/v1/models/{id}/unload"),
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(body_json(response).await["error"]["code"], code);
+    }
+}
+
+#[tokio::test]
+async fn active_inference_refuses_unload_without_queueing_it() {
+    let (runtime, gate) = admission_runtime();
+    let _release_on_failure = OpenGateOnDrop(Arc::clone(&gate));
+    let app = router(runtime.clone());
+    let generation = tokio::spawn(app.clone().oneshot(request(
+        Method::POST,
+        "/v1/chat/completions",
+        completion_request(json!({})),
+    )));
+    tokio::time::timeout(Duration::from_secs(2), runtime.entered.notified())
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        app.clone().oneshot(request(
+            Method::POST,
+            "/v1/models/qwen-test/unload",
+            json!({}),
+        )),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(response).await["error"]["code"], "runtime_busy");
+    assert_eq!(runtime.unload_calls.load(Ordering::Acquire), 0);
+    open_gate(&gate);
+    assert_eq!(generation.await.unwrap().unwrap().status(), StatusCode::OK);
+    assert_eq!(runtime.unload_calls.load(Ordering::Acquire), 0);
+    let response = app
+        .oneshot(request(
+            Method::POST,
+            "/v1/models/qwen-test/unload",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(runtime.unload_calls.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test]
+async fn blocking_unload_keeps_admission_after_http_disconnect_and_leaves_reads_responsive() {
+    struct CleanupRuntime {
+        entered: Notify,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        inference: AdmissionRuntime,
+    }
+
+    impl InferenceRuntime for CleanupRuntime {
+        fn models(&self) -> anyhow::Result<Vec<ModelInfo>> {
+            self.inference.models()
+        }
+
+        fn generate(
+            &self,
+            request: GenerateRequest,
+            on_text: &mut (dyn FnMut(&str) -> anyhow::Result<()> + Send),
+        ) -> anyhow::Result<Generation> {
+            self.inference.generate(request, on_text)
+        }
+
+        fn unload(&self, _model: &str) -> Result<(), UnloadError> {
+            self.entered.notify_one();
+            let (lock, ready) = &*self.gate;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = ready.wait(open).unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let _release_on_failure = OpenGateOnDrop(Arc::clone(&gate));
+    let runtime = Arc::new(CleanupRuntime {
+        entered: Notify::new(),
+        gate: Arc::clone(&gate),
+        inference: AdmissionRuntime {
+            entered: Arc::new(Notify::new()),
+            gate: Arc::new((Mutex::new(true), Condvar::new())),
+            calls: AtomicUsize::new(0),
+            unload_calls: AtomicUsize::new(0),
+        },
+    });
+    let app = router(runtime.clone());
+    let unloading = tokio::spawn(app.clone().oneshot(request(
+        Method::POST,
+        "/v1/models/qwen-test/unload",
+        json!({}),
+    )));
+    tokio::time::timeout(Duration::from_secs(2), runtime.entered.notified())
+        .await
+        .unwrap();
+    unloading.abort();
+    assert!(unloading.await.unwrap_err().is_cancelled());
+
+    // The test uses a single-threaded async executor. These reads can complete only if
+    // synchronous worker cleanup is not occupying that thread.
+    for path in ["/health", "/v1/beholdd/info", "/v1/models"] {
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            app.clone().oneshot(request(Method::GET, path, json!({}))),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let response = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/v1/models/qwen-test/unload",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    let generation = tokio::spawn(app.oneshot(request(
+        Method::POST,
+        "/v1/chat/completions",
+        completion_request(json!({})),
+    )));
+    assert!(tokio::time::timeout(
+        Duration::from_millis(25),
+        runtime.inference.entered.notified()
+    )
+    .await
+    .is_err());
+    assert_eq!(runtime.inference.calls.load(Ordering::Acquire), 0);
+    open_gate(&gate);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), generation)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(runtime.inference.calls.load(Ordering::Acquire), 1);
 }
 
 #[tokio::test]

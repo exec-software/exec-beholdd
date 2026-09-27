@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context};
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{Json, State};
+use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::extract::{Json, Path, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -27,7 +27,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use beholdd_runtime::{
     FinishReason as RuntimeFinishReason, GenerateRequest, Generation, InferenceRuntime,
-    ModelCapabilities, ModelCompatibility,
+    ModelCapabilities, ModelCompatibility, UnloadError,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -62,7 +62,9 @@ struct AppState {
 pub fn router(runtime: Arc<dyn InferenceRuntime>) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/v1/beholdd/info", get(runtime_info))
         .route("/v1/models", get(models))
+        .route("/v1/models/:id/unload", post(unload_model))
         .route("/v1/chat/completions", post(chat_completions))
         .with_state(AppState {
             runtime,
@@ -82,6 +84,54 @@ pub async fn serve(
 
 async fn health() -> Json<Value> {
     Json(json!({"status": "ok"}))
+}
+
+async fn runtime_info(State(state): State<AppState>) -> Json<Value> {
+    let descriptor = state.runtime.descriptor();
+    Json(json!({
+        "schema_version": 1,
+        "service": "beholdd",
+        "generation": 2,
+        "runtime": descriptor.runtime,
+        "execution_backends": descriptor.execution_backends,
+        "architectures": descriptor.architectures,
+        "model_formats": descriptor.model_formats,
+        "operations": descriptor.operations,
+    }))
+}
+
+async fn unload_model(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Path(model) =
+        path.map_err(|error| ApiError::invalid(error.body_text(), Some("model"), "invalid_model"))?;
+    // Unlike inference, unload is never queued behind a request: a delayed management
+    // action must not remove the model immediately after a user's active turn completes.
+    let permit = state
+        .admission
+        .try_acquire_owned()
+        .map_err(|error| match error {
+            tokio::sync::TryAcquireError::NoPermits => ApiError::unload(UnloadError::Busy),
+            tokio::sync::TryAcquireError::Closed => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "model management admission is unavailable",
+                "server_error",
+                None,
+                "admission_closed",
+            ),
+        })?;
+    let runtime = state.runtime;
+    let unloaded_id = tokio::task::spawn_blocking(move || {
+        // Keep the permit in blocking work if the HTTP caller disconnects during cleanup.
+        let _permit = permit;
+        runtime.unload(&model)?;
+        Ok::<_, UnloadError>(model)
+    })
+    .await
+    .map_err(ApiError::join)?
+    .map_err(ApiError::unload)?;
+    Ok(Json(json!({"id": unloaded_id, "loaded": false})))
 }
 
 async fn models(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -665,6 +715,31 @@ struct ApiError {
 }
 
 impl ApiError {
+    fn unload(error: UnloadError) -> Self {
+        let (status, kind, param, code) = match &error {
+            UnloadError::NotFound(_) => (
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                Some("model"),
+                "model_not_found",
+            ),
+            UnloadError::Busy => (StatusCode::CONFLICT, "server_error", None, "runtime_busy"),
+            UnloadError::Unsupported => (
+                StatusCode::NOT_IMPLEMENTED,
+                "server_error",
+                None,
+                "unsupported_operation",
+            ),
+            UnloadError::Failed(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                None,
+                "unload_error",
+            ),
+        };
+        Self::new(status, error.to_string(), kind, param, code)
+    }
+
     fn new(
         status: StatusCode,
         message: impl Into<String>,

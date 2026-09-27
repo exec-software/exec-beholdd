@@ -1,0 +1,95 @@
+{
+  "files": {
+    "Cargo.lock": {
+      "bytes": 370,
+      "sha256": "4148b7145fc604d0e2c636123af8b2f5ef4ccf964721cac1695d2640886b429a"
+    },
+    "Cargo.toml": {
+      "bytes": 633,
+      "sha256": "2db3a53b48286069dc7cbf54dda3b51a61f92c05701c1f22a52f5e83a9994eec"
+    },
+    "LICENSE": {
+      "bytes": 1068,
+      "sha256": "ad8c27744611f80830f763017eb9dabbe498375eaf3bf145d9f5916b27ecea19"
+    },
+    "README.md": {
+      "bytes": 5732,
+      "sha256": "8a1dd2ec87c2c1aae6586bb2873d16ee82b2ef7659d9408714cef757330b7a03"
+    },
+    "docs/exact-inference.md": {
+      "bytes": 8205,
+      "sha256": "e86679dcabf027e6567ffdbeec6e506815b3edeb2fa1913b569c2490fa56278f"
+    },
+    "docs/native-backend.md": {
+      "bytes": 5231,
+      "sha256": "d098d52ec462f968ed3d1d044f95322c65ea33b79deead0633e1dc6d3f57f8b7"
+    },
+    "docs/native-compute.md": {
+      "bytes": 20037,
+      "sha256": "5f2f68040026deb548a9e53e3cb4e3f7ec71100d418920105ff4065366e3672a"
+    },
+    "docs/native-probe.md": {
+      "bytes": 9664,
+      "sha256": "13433a557c3c0fe8dc2ad4daa4030cea8f18e9d8fbe5e5b7073dd1633f97548f"
+    },
+    "examples/native_probe.rs": {
+      "bytes": 1870,
+      "sha256": "648b0f1e6e9d05a97f7002562acdb87209c7aead736842e7d143584e167aea96"
+    },
+    "src/budget.rs": {
+      "bytes": 12993,
+      "sha256": "15e3708e9f9abd960b1c6c0199e717121f91115eb7fceb5b57c96b0715a0f2af"
+    },
+    "src/lib.rs": {
+      "bytes": 3110,
+      "sha256": "0488758ad1280fd6bf2ba1b881ae12b19bf4ed384f1c20ffb89f7bef6dab6b27"
+    },
+    "src/linux.rs": {
+      "bytes": 42980,
+      "sha256": "6e0f5ff7fb3ce582e425cce9f9a6ddb4351c9ce0327fdb0188b4f5664384a4fd"
+    },
+    "src/linux/compute.rs": {
+      "bytes": 26658,
+      "sha256": "9e4376ddfce3a8ae98f13647c6da9a8a90da184de732765758ecaf9f3726e083"
+    },
+    "src/linux/compute/packets.rs": {
+      "bytes": 9061,
+      "sha256": "877137c4692db2d8b28ae964e83b221233122fc371f5835f6c96fc46cd944045"
+    },
+    "src/linux/compute/tests.rs": {
+      "bytes": 44201,
+      "sha256": "18d62798ac8d8f84db661e7913c4d4205cbb5e300e18fa96ea62b673e8ea3827"
+    },
+    "src/linux/probe.rs": {
+      "bytes": 23227,
+      "sha256": "2708fda70cfca13a288d2ffc82d0ee287e3961645d0b77d4e4ae4dbf0ae250db"
+    },
+    "src/linux/probe/lifecycle_tests.rs": {
+      "bytes": 25471,
+      "sha256": "859446dc3f215658664c35d61bc7a71734b7ce2122874612e434b2212c365052"
+    },
+    "src/linux/probe_packets.rs": {
+      "bytes": 10834,
+      "sha256": "421052a2502f12c31cec335bfb56308ff56bd240b21aef5fd61bb05c0c45e15e"
+    },
+    "src/linux/submission_uapi.rs": {
+      "bytes": 12239,
+      "sha256": "822f96605c17ca13df033f26f21531b0ed3d0cd7d48fece15e1516b79efdf58d"
+    },
+    "src/linux/uapi.rs": {
+      "bytes": 9433,
+      "sha256": "271f1d5704f9a97eba7ac6197b53808584670c4cd7f8c4500801de0ba908e8d0"
+    },
+    "thirdparty.md": {
+      "bytes": 1931,
+      "sha256": "02ccdab99442aeeebaec9a69f0a7d7a5767d57b194558ad33794f90e8cdebdbe"
+    }
+  },
+  "package": "exec-hag",
+  "schema_version": 1,
+  "source": {
+    "dirty": true,
+    "repository": "https://github.com/exec-software/exec-hag",
+    "revision": "1ae8cc26c516baf3ef1641239abb8137a3c381f3"
+  }
+}

@@ -15,7 +15,8 @@ use beholdd_model::{GenerationFinishReason, Qwen2Tokenizer, QwenModel};
 
 use crate::{
     FinishReason, GenerateRequest, Generation, InferenceRuntime, ModelCapabilities,
-    ModelCompatibility, ModelConfig, ModelInfo, RuntimeConfig,
+    ModelCompatibility, ModelConfig, ModelInfo, RuntimeConfig, RuntimeDescriptor, RuntimeKind,
+    RuntimeOperations, UnloadError,
 };
 
 /// Lazy native runtime backed by strict Qwen architecture dispatch, the Qwen2
@@ -215,12 +216,29 @@ impl NativeRuntime {
 }
 
 impl InferenceRuntime for NativeRuntime {
+    fn descriptor(&self) -> RuntimeDescriptor {
+        RuntimeDescriptor {
+            runtime: RuntimeKind::Native,
+            execution_backends: vec!["cpu"],
+            architectures: vec!["qwen3", "qwen3moe"],
+            model_formats: vec!["gguf"],
+            operations: RuntimeOperations { unload: true },
+        }
+    }
+
+    fn unload(&self, model: &str) -> std::result::Result<(), UnloadError> {
+        let entry = self
+            .registry
+            .get(model)
+            .ok_or_else(|| UnloadError::NotFound(model.to_owned()))?;
+        unload_registered_model(&self.execution, &entry.loaded)
+    }
+
     fn models(&self) -> Result<Vec<ModelInfo>> {
         self.registry
             .iter()
             .map(|(id, entry)| {
-                let published = published_model(&entry.loaded);
-                let loaded = published.as_deref().is_some_and(|model| {
+                let observed = inspect_published_model(&entry.loaded, |model| {
                     observe_liveness(&model.execution, &model.probe, |probe| {
                         model
                             .model
@@ -229,14 +247,14 @@ impl InferenceRuntime for NativeRuntime {
                             .unwrap_or(false)
                     })
                 });
-                let compatibility = if published.is_some() {
+                let compatibility = if observed.is_some() {
                     ModelCompatibility::Compatible(ModelCapabilities::CompletionOnly)
                 } else {
                     ModelCompatibility::Unverified
                 };
                 Ok(ModelInfo {
                     id: id.clone(),
-                    loaded,
+                    loaded: observed.unwrap_or(false),
                     compatibility,
                 })
             })
@@ -361,6 +379,31 @@ fn lock_runtime_execution<'a>(
     }
 }
 
+fn unload_registered_model<T>(
+    execution: &Mutex<()>,
+    loaded: &Mutex<Option<T>>,
+) -> std::result::Result<(), UnloadError> {
+    let _execution = match execution.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::WouldBlock) => return Err(UnloadError::Busy),
+        Err(TryLockError::Poisoned(_)) => {
+            return Err(UnloadError::Failed(
+                "runtime execution lock is poisoned".into(),
+            ));
+        }
+    };
+    let removed = {
+        let mut state = loaded
+            .lock()
+            .map_err(|_| UnloadError::Failed("model residency lock is poisoned".into()))?;
+        state.take()
+    };
+    // Destruction can stop and join prefetch workers. Release the registry lock before
+    // doing that, but retain runtime admission until those resources have been dropped.
+    drop(removed);
+    Ok(())
+}
+
 fn take_other_loaded<'a, T: 'a>(
     entries: impl IntoIterator<Item = (&'a str, &'a Mutex<Option<T>>)>,
     requested: &str,
@@ -381,9 +424,14 @@ fn take_other_loaded<'a, T: 'a>(
     Ok(evicted)
 }
 
-fn published_model<T>(state: &Mutex<Option<Arc<T>>>) -> Option<Arc<T>> {
+fn inspect_published_model<T, R>(
+    state: &Mutex<Option<Arc<T>>>,
+    inspect: impl FnOnce(&T) -> R,
+) -> Option<R> {
     match state.try_lock() {
-        Ok(state) => state.as_ref().cloned(),
+        // Do not clone the model Arc into readers: an in-flight model listing must not
+        // retain old weights past unload's execution-admission boundary.
+        Ok(state) => state.as_deref().map(inspect),
         // Loading has not published an executable model yet.
         Err(TryLockError::WouldBlock) | Err(TryLockError::Poisoned(_)) => None,
     }
@@ -680,6 +728,130 @@ mod tests {
     }
 
     #[test]
+    fn descriptor_and_idle_unload_do_not_open_checkpoint_paths() {
+        let runtime = NativeRuntime::new(RuntimeConfig {
+            models: vec![ModelConfig::new(
+                "owner/model",
+                "/does/not/exist-unload.gguf",
+            )],
+            ..RuntimeConfig::default()
+        })
+        .unwrap();
+        assert_eq!(runtime.descriptor().runtime, RuntimeKind::Native);
+        assert_eq!(runtime.descriptor().execution_backends, ["cpu"]);
+        assert_eq!(runtime.descriptor().architectures, ["qwen3", "qwen3moe"]);
+        assert_eq!(runtime.descriptor().model_formats, ["gguf"]);
+        assert!(runtime.descriptor().operations.unload);
+        runtime.unload("owner/model").unwrap();
+        runtime.unload("owner/model").unwrap();
+        assert!(!runtime.models().unwrap()[0].loaded);
+        assert!(
+            matches!(runtime.unload("missing"), Err(UnloadError::NotFound(id)) if id == "missing")
+        );
+    }
+
+    #[test]
+    fn unload_refuses_runtime_admission_without_changing_residency() {
+        let execution = Mutex::new(());
+        let loaded = Mutex::new(Some(42));
+        let held = execution.lock().unwrap();
+        assert!(matches!(
+            unload_registered_model(&execution, &loaded),
+            Err(UnloadError::Busy)
+        ));
+        assert_eq!(*loaded.lock().unwrap(), Some(42));
+        drop(held);
+        // The refusal did not enqueue future work.
+        assert_eq!(*loaded.lock().unwrap(), Some(42));
+        unload_registered_model(&execution, &loaded).unwrap();
+        assert_eq!(*loaded.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn unload_releases_registry_before_cleanup_but_keeps_runtime_admission() {
+        // Arc ownership gives the probe a non-recursive way to inspect the real registry.
+        struct OwnedDropProbe {
+            execution: Arc<Mutex<()>>,
+            registry: std::sync::Weak<Mutex<Option<OwnedDropProbe>>>,
+            dropped: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl Drop for OwnedDropProbe {
+            fn drop(&mut self) {
+                assert!(self
+                    .registry
+                    .upgrade()
+                    .unwrap()
+                    .try_lock()
+                    .unwrap()
+                    .is_none());
+                assert!(matches!(
+                    self.execution.try_lock(),
+                    Err(TryLockError::WouldBlock)
+                ));
+                self.dropped
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        let execution = Arc::new(Mutex::new(()));
+        let loaded = Arc::new(Mutex::new(None));
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *loaded.lock().unwrap() = Some(OwnedDropProbe {
+            execution: Arc::clone(&execution),
+            registry: Arc::downgrade(&loaded),
+            dropped: Arc::clone(&dropped),
+        });
+        unload_registered_model(&execution, &loaded).unwrap();
+        assert!(dropped.load(std::sync::atomic::Ordering::Acquire));
+        assert!(execution.try_lock().is_ok());
+        unload_registered_model(&execution, &loaded).unwrap();
+    }
+
+    #[test]
+    fn model_listing_borrows_published_state_without_retaining_weights() {
+        let model = Arc::new(42);
+        let published = Mutex::new(Some(Arc::clone(&model)));
+        let observed = inspect_published_model(&published, |value| {
+            assert_eq!(Arc::strong_count(&model), 2);
+            assert!(matches!(
+                published.try_lock(),
+                Err(TryLockError::WouldBlock)
+            ));
+            *value
+        });
+        assert_eq!(observed, Some(42));
+        let held = published.lock().unwrap();
+        assert_eq!(
+            inspect_published_model(&published, |_| unreachable!()),
+            None::<()>
+        );
+        drop(held);
+        let execution = Mutex::new(());
+        unload_registered_model(&execution, &published).unwrap();
+        assert_eq!(Arc::strong_count(&model), 1);
+        assert_eq!(
+            inspect_published_model(&published, |_| unreachable!()),
+            None::<()>
+        );
+    }
+
+    #[test]
+    fn poisoned_runtime_admission_cannot_authorize_unload() {
+        let execution = Mutex::new(());
+        let loaded = Mutex::new(Some(42));
+        let _ = std::panic::catch_unwind(|| {
+            let _held = execution.lock().unwrap();
+            panic!("synthetic poisoned admission");
+        });
+        assert!(matches!(
+            unload_registered_model(&execution, &loaded),
+            Err(UnloadError::Failed(_))
+        ));
+        assert_eq!(*loaded.lock().unwrap(), Some(42));
+    }
+
+    #[test]
     fn runtime_wide_admission_precedes_checkpoint_io() {
         let config = RuntimeConfig {
             models: vec![ModelConfig::new(
@@ -806,20 +978,20 @@ mod tests {
         let published = Mutex::new(Some(Arc::clone(&model)));
         let _busy = model.execution.lock().unwrap();
 
-        let observed = published_model(&published).unwrap();
-        assert!(!observe_liveness(
-            &observed.execution,
-            &observed.probe,
-            |live| *live
-        ));
+        assert_eq!(
+            inspect_published_model(&published, |observed| {
+                observe_liveness(&observed.execution, &observed.probe, |live| *live)
+            }),
+            Some(false)
+        );
 
         *model.probe.write().unwrap() = true;
-        let observed = published_model(&published).unwrap();
-        assert!(observe_liveness(
-            &observed.execution,
-            &observed.probe,
-            |live| *live
-        ));
+        assert_eq!(
+            inspect_published_model(&published, |observed| {
+                observe_liveness(&observed.execution, &observed.probe, |live| *live)
+            }),
+            Some(true)
+        );
     }
 
     #[test]
@@ -876,6 +1048,65 @@ mod tests {
         let mut incomplete = Utf8Sink::new(&mut callback);
         incomplete.push_bytes(&[0xe2]).unwrap();
         assert!(incomplete.finish().is_err());
+    }
+
+    #[cfg(feature = "test-fault-injection")]
+    #[test]
+    fn native_unload_drops_a_published_streaming_source_without_inference() {
+        let fixture = WorkerFaultFixture::new().unwrap();
+        let mut model = ModelConfig::new("unload-fixture", &fixture.path);
+        model.allow_unsafe_storage = true;
+        model.memory_budget_bytes = Some(16 * 1024 * 1024);
+        model.runtime_headroom_bytes = Some(0);
+        model.prefetch_bytes = 4 * 1024;
+        model.prefetch_queue_depth = 1;
+        model.prefetch_workers = 1;
+        let runtime = NativeRuntime::new(RuntimeConfig {
+            models: vec![model],
+            runtime_headroom_bytes: 0,
+            ..RuntimeConfig::default()
+        })
+        .unwrap();
+        let entry = runtime.entry("unload-fixture").unwrap();
+        let loaded = runtime
+            .load_model(
+                &entry.config,
+                &GenerateRequest {
+                    model: "unload-fixture".into(),
+                    prompt: "a".into(),
+                    max_new_tokens: 1,
+                },
+            )
+            .unwrap();
+        let source = {
+            let probe = loaded.probe.read().unwrap();
+            match &*probe {
+                LoadedWeights::Streaming(source) => {
+                    assert_eq!(source.stats().unwrap().requests(), 0);
+                    Arc::downgrade(source)
+                }
+                LoadedWeights::Resident(_) => panic!("expected streaming source"),
+            }
+        };
+        *entry.loaded.lock().unwrap() = Some(Arc::new(loaded));
+        assert!(runtime.models().unwrap()[0].loaded);
+        let active = runtime.execution.lock().unwrap();
+        assert!(matches!(
+            runtime.unload("unload-fixture"),
+            Err(UnloadError::Busy)
+        ));
+        assert!(runtime.models().unwrap()[0].loaded);
+        assert!(source.upgrade().is_some());
+        drop(active);
+        runtime.unload("unload-fixture").unwrap();
+        assert!(
+            source.upgrade().is_none(),
+            "the source survived successful unload"
+        );
+        let listed = runtime.models().unwrap();
+        assert!(!listed[0].loaded);
+        assert_eq!(listed[0].compatibility, ModelCompatibility::Unverified);
+        runtime.unload("unload-fixture").unwrap();
     }
 
     #[cfg(feature = "test-fault-injection")]

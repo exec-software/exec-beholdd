@@ -1,0 +1,22 @@
+[package]
+name = "exec-hag"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Native hardware and memory foundation for Beholdd and Anomalous"
+repository = "https://github.com/exec-software/exec-hag"
+include = ["src/**", "docs/**", "examples/**", "Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "thirdparty.md"]
+
+[features]
+default = []
+linux-drm = ["dep:libc"]
+native-probe = ["linux-drm"]
+native-compute = ["native-probe"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[[example]]
+name = "native_probe"
+required-features = ["native-probe"]

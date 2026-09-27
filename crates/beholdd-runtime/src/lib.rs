@@ -13,6 +13,57 @@ pub use config::{ModelConfig, RuntimeConfig, DEFAULT_RUNTIME_HEADROOM_BYTES};
 pub use native::NativeRuntime;
 
 use anyhow::Result;
+use serde::Serialize;
+
+/// Execution implementation, reported explicitly rather than inferred from model IDs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeKind {
+    /// The runtime has not declared a native execution contract.
+    #[default]
+    Unknown,
+    /// Beholdd's own model execution and arithmetic.
+    Native,
+}
+
+/// Process-wide implementation facts; these do not certify any configured checkpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RuntimeDescriptor {
+    /// Implementation that executes requests.
+    pub runtime: RuntimeKind,
+    /// Backends actually reachable through this serving runtime.
+    pub execution_backends: Vec<&'static str>,
+    /// Exact architecture tags accepted by this runtime's model dispatcher.
+    pub architectures: Vec<&'static str>,
+    /// Checkpoint formats accepted by the serving loader.
+    pub model_formats: Vec<&'static str>,
+    /// Explicitly implemented model-management operations.
+    pub operations: RuntimeOperations,
+}
+
+/// Optional operations must be declared, never assumed by a client.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct RuntimeOperations {
+    /// Whether the runtime implements explicit model unload.
+    pub unload: bool,
+}
+
+/// An unload refusal, distinguished from generation failures for management callers.
+#[derive(Debug, thiserror::Error)]
+pub enum UnloadError {
+    /// The model ID was never registered in this runtime.
+    #[error("unknown model {0:?}")]
+    NotFound(String),
+    /// Execution or another management operation currently owns admission.
+    #[error("runtime is busy; retry unloading after the active operation finishes")]
+    Busy,
+    /// Alternate runtimes must opt in to unload support.
+    #[error("this runtime does not support model unload")]
+    Unsupported,
+    /// Internal synchronization failed; residency was not assumed safe to change.
+    #[error("model unload failed: {0}")]
+    Failed(String),
+}
 
 /// Capabilities implemented by one runtime model.
 ///
@@ -100,6 +151,20 @@ pub struct Generation {
 
 /// Synchronous, object-safe inference boundary shared by HTTP and embedded callers.
 pub trait InferenceRuntime: Send + Sync {
+    /// Describe implemented execution paths without opening checkpoints or running inference.
+    fn descriptor(&self) -> RuntimeDescriptor {
+        RuntimeDescriptor::default()
+    }
+
+    /// Release an idle registered model; already-unloaded models succeed idempotently.
+    ///
+    /// This synchronous operation may join weight-source workers. Callers on an async
+    /// executor must move it to blocking work. Busy requests must be refused, not queued
+    /// to unexpectedly unload a model after an active generation finishes.
+    fn unload(&self, _model: &str) -> std::result::Result<(), UnloadError> {
+        Err(UnloadError::Unsupported)
+    }
+
     /// List configured models and their process-observed residency.
     fn models(&self) -> Result<Vec<ModelInfo>>;
 

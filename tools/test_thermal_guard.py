@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import signal
@@ -7,6 +8,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import thermal_guard as guard
 
@@ -73,7 +75,110 @@ def temps(*values):
     return iter(values).__next__
 
 
+def after_preflight(callback):
+    """Supply a safe preflight sample before the running-only test callback."""
+    sampled = False
+
+    def read():
+        nonlocal sampled
+        if not sampled:
+            sampled = True
+            return 60.0
+        return callback()
+
+    return read
+
+
 class ThermalGuardTests(unittest.TestCase):
+    def assert_preflight_refused(self, read_temp):
+        started = []
+
+        def forbidden_start(*args, **kwargs):
+            started.append((args, kwargs))
+            raise AssertionError("unsafe child must not start")
+
+        report = guard.supervise(["must-not-run"], read_temp=read_temp, popen=forbidden_start)
+        self.assertEqual(started, [])
+        self.assertFalse(report["ok"])
+        self.assertTrue(report["aborted_for_heat"])
+        self.assertFalse(report["process_started"])
+        self.assertEqual(report["abort_phase"], "preflight")
+        self.assertEqual(report["samples"], 1)
+        self.assertIsNone(report["pid"])
+        self.assertIsNone(report["exit_code"])
+        self.assertFalse(report["residual_group_cleaned"])
+        return report
+
+    def test_hot_preflight_never_spawns_even_at_the_exact_threshold(self):
+        for temperature in [90.0, 95.0, 100.0]:
+            with self.subTest(temperature=temperature):
+                report = self.assert_preflight_refused(temps(temperature))
+                self.assertEqual(report["max_tctl_c"], temperature)
+                self.assertIn("critical threshold", report["abort_reason"])
+
+    def test_invalid_preflight_readings_never_spawn_or_enter_json_as_nonfinite(self):
+        for value in [float("nan"), float("inf"), -float("inf"), -0.001, 125.001, "60", None, True]:
+            with self.subTest(value=value):
+                report = self.assert_preflight_refused(temps(value))
+                self.assertIsNone(report["max_tctl_c"])
+                self.assertIn("invalid", report["abort_reason"])
+                json.dumps(report, allow_nan=False)
+
+    def test_unreadable_or_malformed_sensor_files_prevent_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sensor = Path(directory) / "temp1_input"
+            self.assert_preflight_refused(lambda: guard.read_tctl_c(sensor))
+            for value in ["", "garbage", "nan", "inf", "60.5", "-1000", "126000"]:
+                with self.subTest(value=value):
+                    sensor.write_text(value, encoding="utf-8")
+                    self.assert_preflight_refused(lambda: guard.read_tctl_c(sensor))
+
+    def test_invalid_running_readings_terminate_the_child_instead_of_silent_safety(self):
+        for value in [float("nan"), float("inf"), -1.0, 126.0, "invalid"]:
+            with self.subTest(value=value):
+                process = FakeProcess()
+                report = guard.supervise(
+                    ["irrelevant"], read_temp=temps(60.0, value),
+                    popen=lambda command, **options: process,
+                    signal_group=process.signal_group, group_alive=process.group_alive,
+                )
+                self.assertTrue(process.terminated)
+                self.assertTrue(report["process_started"])
+                self.assertEqual(report["abort_phase"], "running")
+                self.assertEqual(report["max_tctl_c"], 60.0)
+                json.dumps(report, allow_nan=False)
+
+    def test_preflight_happens_before_even_an_immediately_finished_child(self):
+        order = []
+        process = FakeProcess(exit_after=1)
+
+        def read():
+            order.append("read")
+            return 60.0
+
+        def start(*args, **kwargs):
+            order.append("start")
+            return process
+
+        report = guard.supervise(["instant"], read_temp=read, popen=start, group_alive=lambda: False)
+        self.assertEqual(order, ["read", "start"])
+        self.assertTrue(report["process_started"])
+        self.assertEqual(report["samples"], 1)
+        self.assertEqual(report["exit_code"], 0)
+
+    def test_cli_preflight_refusal_has_nonzero_exit_and_no_invented_child(self):
+        output = io.StringIO()
+        with patch.object(guard, "find_k10temp_input", return_value="unused"), patch.object(
+            guard, "read_tctl_c", return_value=100.0
+        ), patch.object(sys, "stdout", output):
+            with self.assertRaises(SystemExit) as result:
+                guard.main(["--", "must-not-run"])
+        self.assertEqual(result.exception.code, 1)
+        report = json.loads(output.getvalue())
+        self.assertFalse(report["process_started"])
+        self.assertEqual(report["abort_phase"], "preflight")
+        self.assertIsNone(report["pid"])
+
     def test_child_that_finishes_on_its_own_is_never_touched(self):
         process = FakeProcess(exit_after=3, exit_code=0)
         popen_options = []
@@ -84,7 +189,7 @@ class ThermalGuardTests(unittest.TestCase):
 
         report = guard.supervise(
             ["irrelevant"],
-            read_temp=temps(60.0, 61.0),
+            read_temp=temps(60.0, 60.0, 61.0),
             sleep=lambda seconds: None,
             popen=start,
         )
@@ -92,7 +197,7 @@ class ThermalGuardTests(unittest.TestCase):
         self.assertEqual(report["aborted_for_heat"], False)
         self.assertIsNone(report["abort_reason"])
         self.assertEqual(report["exit_code"], 0)
-        self.assertEqual(report["samples"], 2)
+        self.assertEqual(report["samples"], 3)
         self.assertEqual(report["max_tctl_c"], 61.0)
         self.assertFalse(process.terminated)
         self.assertFalse(process.kill_called)
@@ -102,7 +207,7 @@ class ThermalGuardTests(unittest.TestCase):
         process = FakeProcess(exit_after=2, exit_code=7)
         report = guard.supervise(
             ["irrelevant"],
-            read_temp=temps(60.0),
+            read_temp=temps(60.0, 60.0),
             sleep=lambda seconds: None,
             popen=lambda command, **options: process,
         )
@@ -123,7 +228,7 @@ class ThermalGuardTests(unittest.TestCase):
 
         report = guard.supervise(
             ["launcher", "model"],
-            read_temp=temps(),
+            read_temp=temps(60.0),
             sleep=lambda seconds: None,
             popen=lambda command, **options: process,
             signal_group=signal_group,
@@ -164,7 +269,7 @@ class ThermalGuardTests(unittest.TestCase):
             ["irrelevant"],
             critical_c=90.0,
             grace_seconds=0.01,
-            read_temp=temps(95.0),
+            read_temp=temps(60.0, 95.0),
             sleep=lambda seconds: None,
             popen=lambda command, **options: process,
             signal_group=process.signal_group,
@@ -183,7 +288,7 @@ class ThermalGuardTests(unittest.TestCase):
 
         report = guard.supervise(
             ["irrelevant"],
-            read_temp=failing_read,
+            read_temp=after_preflight(failing_read),
             sleep=lambda seconds: None,
             popen=lambda command, **options: process,
             signal_group=process.signal_group,
@@ -192,7 +297,7 @@ class ThermalGuardTests(unittest.TestCase):
         self.assertTrue(report["aborted_for_heat"])
         self.assertIn("unreadable", report["abort_reason"])
         self.assertTrue(process.terminated)
-        self.assertIsNone(report["max_tctl_c"])
+        self.assertEqual(report["max_tctl_c"], 60.0)
 
     def test_keyboard_interrupt_terminates_the_process_group_before_propagating(self):
         process = FakeProcess(exit_after=None)
@@ -203,7 +308,7 @@ class ThermalGuardTests(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             guard.supervise(
                 ["irrelevant"],
-                read_temp=interrupt,
+                read_temp=after_preflight(interrupt),
                 sleep=lambda seconds: None,
                 popen=lambda command, **options: process,
                 signal_group=process.signal_group,
@@ -222,7 +327,7 @@ class ThermalGuardTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "unexpected probe failure"):
             guard.supervise(
                 ["irrelevant"],
-                read_temp=fail_unexpectedly,
+                read_temp=after_preflight(fail_unexpectedly),
                 sleep=lambda seconds: None,
                 popen=lambda command, **options: process,
                 signal_group=process.signal_group,
@@ -232,7 +337,7 @@ class ThermalGuardTests(unittest.TestCase):
         self.assertTrue(process.terminated)
         self.assertFalse(process.kill_called)
 
-    def test_log_write_failure_terminates_the_process_group_before_propagating(self):
+    def test_preflight_log_write_failure_prevents_launch(self):
         process = FakeProcess(exit_after=None)
         with tempfile.TemporaryDirectory() as directory:
             missing_log = Path(directory) / "missing" / "thermal.jsonl"
@@ -247,8 +352,32 @@ class ThermalGuardTests(unittest.TestCase):
                     log_path=missing_log,
                 )
 
-        self.assertTrue(process.terminated)
+        self.assertFalse(process.terminated)
         self.assertFalse(process.kill_called)
+
+    def test_running_log_write_failure_still_terminates_the_process_group(self):
+        process = FakeProcess(exit_after=None)
+        with tempfile.TemporaryDirectory() as directory:
+            log_directory = Path(directory) / "logs"
+            log_directory.mkdir()
+            log_path = log_directory / "thermal.jsonl"
+
+            def remove_log_directory():
+                log_path.unlink()
+                log_directory.rmdir()
+                return 60.0
+
+            with self.assertRaises(FileNotFoundError):
+                guard.supervise(
+                    ["irrelevant"],
+                    read_temp=after_preflight(remove_log_directory),
+                    sleep=lambda seconds: None,
+                    popen=lambda command, **options: process,
+                    signal_group=process.signal_group,
+                    group_alive=process.group_alive,
+                    log_path=log_path,
+                )
+        self.assertTrue(process.terminated)
 
     def test_thresholds_and_command_are_validated_before_anything_runs(self):
         with self.assertRaises(guard.ThermalGuardError):
@@ -280,17 +409,19 @@ class ThermalGuardTests(unittest.TestCase):
             guard.supervise(
                 ["irrelevant"],
                 warn_c=50.0,
-                read_temp=temps(60.0, 61.0),
+                read_temp=temps(60.0, 60.0, 61.0),
                 sleep=lambda seconds: None,
                 popen=lambda command, **options: process,
                 log_path=log_path,
             )
             lines = log_path.read_text(encoding="utf-8").strip().splitlines()
-            self.assertEqual(len(lines), 2)
+            self.assertEqual(len(lines), 3)
             first = json.loads(lines[0])
             self.assertEqual(first["tctl_c"], 60.0)
             self.assertTrue(first["sensor_ok"])
             self.assertTrue(first["warn"])
+            self.assertEqual(first["phase"], "preflight")
+            self.assertEqual(json.loads(lines[1])["phase"], "running")
 
     def test_a_surviving_grandchild_is_killed_after_the_direct_child_exits(self):
         process = FakeProcess(exit_after=None)
@@ -308,7 +439,7 @@ class ThermalGuardTests(unittest.TestCase):
         report = guard.supervise(
             ["runner", "model"],
             critical_c=90.0,
-            read_temp=temps(95.0),
+            read_temp=temps(60.0, 95.0),
             sleep=lambda seconds: None,
             popen=lambda command, **options: process,
             signal_group=signal_group,
@@ -363,7 +494,7 @@ class ThermalGuardTests(unittest.TestCase):
                     [sys.executable, "-c", parent_code],
                     critical_c=90.0,
                     grace_seconds=0.5,
-                    read_temp=hot_after_tree_starts,
+                    read_temp=after_preflight(hot_after_tree_starts),
                     sleep=lambda seconds: None,
                 )
                 process_group = report["pid"]

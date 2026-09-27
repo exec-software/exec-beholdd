@@ -7,9 +7,17 @@
 //! explicit, owned fact and lets the benchmark measure both the one-time upload and the
 //! steady-state kernel. The result is evidence for the tensor/residency seam M4 needs,
 //! not a hidden CPU fallback wearing a Vulkan name.
+//!
+//! A failed submission/completion poisons its shared context; callers must create a
+//! new context instead of retrying on possibly in-flight resources. During teardown,
+//! an idle result other than success or device loss quarantines device resources and
+//! loader ownership until process exit, with a diagnostic. This intentionally leaks
+//! rather than destroying potentially in-use GPU objects; there is no automatic recovery.
 
+use std::cell::Cell;
 use std::ffi::CStr;
-use std::io::Cursor;
+use std::io::{Cursor, Write};
+use std::mem::ManuallyDrop;
 use std::num::NonZeroUsize;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -21,6 +29,8 @@ use ash::{vk, Device, Entry, Instance};
 use crate::{DeviceError, Weight};
 
 const BACKEND: &str = "vulkan";
+// Keep in sync with build.rs's `--target-env=vulkan1.2` shader compilation.
+const REQUIRED_VULKAN_API_VERSION: u32 = vk::API_VERSION_1_2;
 const Q8_0_KIND: u32 = 8;
 const BF16_KIND: u32 = 30;
 const Q8_0_ELEMENTS: usize = 32;
@@ -498,12 +508,14 @@ struct ArenaStorage {
 
 impl Drop for ArenaStorage {
     fn drop(&mut self) {
-        let _state = lock_unpoisoned(&self.context.state);
+        let state = lock_unpoisoned(&self.context.state);
         // Synchronous calls normally make this redundant, but it also covers the
         // device-lost/error path where queue submission succeeded and fence waiting did
         // not. Future asynchronous submissions must retain this Arc until completion.
+        if !context_idle_for_teardown(&self.context, &state, "weight arena") {
+            return;
+        }
         unsafe {
-            let _ = self.context.device.device_wait_idle();
             for block in std::mem::take(&mut self.blocks).into_vec() {
                 block.destroy(&self.context.device, &self.context.live_allocations);
             }
@@ -532,7 +544,9 @@ impl Drop for ArenaBlockBuilder {
 }
 
 struct Context {
-    _entry: Entry,
+    // An uncertain teardown intentionally retains the loader as well as device
+    // objects. Unloading it while leaked device work remains pending is not safe.
+    _entry: ManuallyDrop<Entry>,
     instance: Instance,
     device: Device,
     device_name: String,
@@ -552,6 +566,7 @@ struct Context {
 }
 
 struct QueueState {
+    health: QueueHealth,
     queue: vk::Queue,
     descriptor_pool: vk::DescriptorPool,
     descriptor_set_layout: vk::DescriptorSetLayout,
@@ -577,6 +592,78 @@ struct QueueState {
     moe_metadata: Option<BufferAllocation>,
     moe_hidden: Option<BufferAllocation>,
     moe_routes: Option<BufferAllocation>,
+}
+
+/// Shared by every submission on a context, including prerecorded programs.
+/// Access is serialized by `Context::state`; interior mutability lets a submission
+/// borrow its buffer descriptors while changing only the queue's health state.
+#[derive(Default)]
+struct QueueHealth {
+    uncertain: Cell<bool>,
+}
+
+impl QueueHealth {
+    fn require_ready(&self) -> Result<(), DeviceError> {
+        if self.uncertain.get() {
+            return Err(backend_error(
+                "the Vulkan context is poisoned after an uncertain submission; create a new context before continuing",
+            ));
+        }
+        Ok(())
+    }
+
+    fn submit_and_wait(
+        &self,
+        submit: impl FnOnce() -> Result<(), DeviceError>,
+        wait: impl FnOnce() -> Result<(), DeviceError>,
+    ) -> Result<(), DeviceError> {
+        self.require_ready()?;
+        // Do not reuse mapped buffers, descriptors, fences, or command buffers unless
+        // submission AND completion were both observed. This also fails closed when
+        // either callback panics. Cleanup still waits for the device before freeing
+        // resources that may be in flight; it never restores this context to service.
+        self.uncertain.set(true);
+        submit()?;
+        wait()?;
+        self.uncertain.set(false);
+        Ok(())
+    }
+}
+
+/// DEVICE_LOST is equivalent to success for resource-in-use/pending-state decisions
+/// (Vulkan specification, "Lost Device"). OOM and other errors offer no such promise.
+fn teardown_is_safe(
+    completion: Result<(), vk::Result>,
+    quarantine: impl FnOnce(vk::Result),
+) -> bool {
+    match completion {
+        Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => true,
+        Err(error) => {
+            quarantine(error);
+            false
+        }
+    }
+}
+
+fn context_idle_for_teardown(context: &Arc<Context>, state: &QueueState, owner: &str) -> bool {
+    let completion = unsafe { context.device.device_wait_idle() };
+    if completion.is_err() {
+        state.health.uncertain.set(true);
+    }
+    teardown_is_safe(completion, |error| {
+        // Raw Vulkan handles have no automatic Drop. Retain the owner chain as well,
+        // so its device/instance/loader cannot disappear after these handles leak.
+        // This is process-lifetime quarantine, not automatic recovery or a retry.
+        std::mem::forget(Arc::clone(context));
+        report_teardown_quarantine(owner, error);
+    })
+}
+
+fn report_teardown_quarantine(owner: &str, error: vk::Result) {
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "beholdd Vulkan: quarantining {owner} and its device owner until process exit: device idle failed with {error:?}; completion is unknown, resources will not be destroyed and this context cannot be reused"
+    );
 }
 
 struct RoutedMoeProgramState {
@@ -2237,14 +2324,20 @@ impl VulkanMatvec {
                 .map_err(|error| vk_error("ending the routed-MoE command buffer", error))?;
             let command_buffers = [state.command_buffer];
             let submits = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
-            self.inner
-                .device
-                .queue_submit(state.queue, &submits, state.fence)
-                .map_err(|error| vk_error("submitting routed-MoE batch", error))?;
-            self.inner
-                .device
-                .wait_for_fences(&[state.fence], true, u64::MAX)
-                .map_err(|error| vk_error("waiting for routed-MoE batch", error))?;
+            state.health.submit_and_wait(
+                || {
+                    self.inner
+                        .device
+                        .queue_submit(state.queue, &submits, state.fence)
+                        .map_err(|error| vk_error("submitting routed-MoE batch", error))
+                },
+                || {
+                    self.inner
+                        .device
+                        .wait_for_fences(&[state.fence], true, u64::MAX)
+                        .map_err(|error| vk_error("waiting for routed-MoE batch", error))
+                },
+            )?;
         }
         let profile = match (timestamp_query_pool, timestamp_properties) {
             (Some(query_pool), Some(properties)) => {
@@ -2302,9 +2395,13 @@ impl VulkanMatvec {
     }
 
     fn state(&self) -> Result<MutexGuard<'_, QueueState>, DeviceError> {
-        self.inner.state.lock().map_err(|_| {
+        let state = self.inner.state.lock().map_err(|_| {
             backend_error("the Vulkan queue mutex was poisoned by an earlier failed dispatch")
-        })
+        })?;
+        // Check before callers replace allocations, map/write activations, update
+        // descriptors, or reset a command buffer from an uncertain earlier dispatch.
+        state.health.require_ready()?;
+        Ok(state)
     }
 
     fn run(
@@ -2506,14 +2603,20 @@ impl VulkanMatvec {
                 .map_err(|error| vk_error("ending the command buffer", error))?;
             let command_buffers = [state.command_buffer];
             let submits = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
-            self.inner
-                .device
-                .queue_submit(state.queue, &submits, state.fence)
-                .map_err(|error| vk_error("submitting Vulkan matvec", error))?;
-            self.inner
-                .device
-                .wait_for_fences(&[state.fence], true, u64::MAX)
-                .map_err(|error| vk_error("waiting for Vulkan matvec", error))?;
+            state.health.submit_and_wait(
+                || {
+                    self.inner
+                        .device
+                        .queue_submit(state.queue, &submits, state.fence)
+                        .map_err(|error| vk_error("submitting Vulkan matvec", error))
+                },
+                || {
+                    self.inner
+                        .device
+                        .wait_for_fences(&[state.fence], true, u64::MAX)
+                        .map_err(|error| vk_error("waiting for Vulkan matvec", error))
+                },
+            )?;
         }
         read_f32(&self.inner.device, output, y)
     }
@@ -2698,6 +2801,7 @@ impl RoutedMoeProgram {
         let queue_state = self.context.state.lock().map_err(|_| {
             backend_error("the Vulkan queue mutex was poisoned by an earlier failed dispatch")
         })?;
+        queue_state.health.require_ready()?;
         let resources = &program_state.resources;
         let fence = resources.fence;
         if let Err(error) = unsafe { self.context.device.reset_fences(&[fence]) } {
@@ -2745,21 +2849,22 @@ impl RoutedMoeProgram {
         let command_buffer = resources.command_buffers[usize::from(accumulate)];
         let command_buffers = [command_buffer];
         let submits = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
-        if let Err(error) = unsafe {
-            self.context
-                .device
-                .queue_submit(queue_state.queue, &submits, fence)
-        } {
+        if let Err(error) = queue_state.health.submit_and_wait(
+            || unsafe {
+                self.context
+                    .device
+                    .queue_submit(queue_state.queue, &submits, fence)
+                    .map_err(|error| vk_error("submitting the routed program", error))
+            },
+            || unsafe {
+                self.context
+                    .device
+                    .wait_for_fences(&[fence], true, u64::MAX)
+                    .map_err(|error| vk_error("waiting for the routed program", error))
+            },
+        ) {
             program_state.poisoned = true;
-            return Err(vk_error("submitting the routed program", error));
-        }
-        if let Err(error) = unsafe {
-            self.context
-                .device
-                .wait_for_fences(&[fence], true, u64::MAX)
-        } {
-            program_state.poisoned = true;
-            return Err(vk_error("waiting for the routed program", error));
+            return Err(error);
         }
         drop(queue_state);
         let output = program_state
@@ -2780,16 +2885,16 @@ impl Drop for RoutedMoeProgram {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let _queue_state = lock_unpoisoned(&self.context.state);
-        unsafe {
-            // Every successful execution waits its private fence before returning.
-            // Only an uncertain submit/wait poisons the program and requires the
-            // device-wide fallback before its private resources can be destroyed.
-            if state.poisoned {
-                let _ = self.context.device.device_wait_idle();
-            }
-            destroy_routed_moe_program_resources(&self.context, &mut state.resources);
+        let queue_state = lock_unpoisoned(&self.context.state);
+        // Every successful execution waits its private fence before returning.
+        // Include shared health so even a panic before the private poison flag
+        // is set requires device-wide idle before destroying private resources.
+        if (state.poisoned || queue_state.health.uncertain.get())
+            && !context_idle_for_teardown(&self.context, &queue_state, "routed program")
+        {
+            return;
         }
+        destroy_routed_moe_program_resources(&self.context, &mut state.resources);
     }
 }
 
@@ -2994,7 +3099,7 @@ impl Context {
             .application_version(1)
             .engine_name(c"beholdd")
             .engine_version(1)
-            .api_version(vk::API_VERSION_1_2);
+            .api_version(REQUIRED_VULKAN_API_VERSION);
         let instance = unsafe {
             init.entry
                 .as_ref()
@@ -3009,11 +3114,27 @@ impl Context {
         let instance = init.instance.as_ref().expect("instance was initialized");
 
         let mut candidates = Vec::new();
+        let mut incompatible_devices = Vec::new();
         for physical in unsafe { instance.enumerate_physical_devices() }
             .map_err(|error| vk_error("enumerating physical devices", error))?
         {
             let properties = unsafe { instance.get_physical_device_properties(physical) };
             if properties.device_type == vk::PhysicalDeviceType::CPU {
+                continue;
+            }
+            // Instance support does not imply physical-device support. Use only
+            // core-1.0 queries until this check passes, before properties2, logical
+            // device creation, memory-requirements2, or Vulkan-1.2 shader modules.
+            if !supports_required_vulkan_api(properties.api_version) {
+                let name =
+                    unsafe { CStr::from_ptr(properties.device_name.as_ptr()) }.to_string_lossy();
+                incompatible_devices.push(format!(
+                    "{name} (API {}.{}.{}, variant {})",
+                    vk::api_version_major(properties.api_version),
+                    vk::api_version_minor(properties.api_version),
+                    vk::api_version_patch(properties.api_version),
+                    vk::api_version_variant(properties.api_version),
+                ));
                 continue;
             }
             let queues = unsafe { instance.get_physical_device_queue_family_properties(physical) };
@@ -3043,7 +3164,16 @@ impl Context {
         let (_, _, physical, queue_family, properties, timestamp_valid_bits) = candidates
             .into_iter()
             .max_by_key(|(device, dedicated, _, _, _, _)| (*device, *dedicated))
-            .ok_or_else(|| backend_error("no non-CPU Vulkan compute queue is available"))?;
+            .ok_or_else(|| {
+                let skipped = if incompatible_devices.is_empty() {
+                    String::new()
+                } else {
+                    format!("; incompatible devices: {}", incompatible_devices.join(", "))
+                };
+                backend_error(format!(
+                    "no non-CPU Vulkan 1.2+ compute queue is available{skipped}; update the GPU driver or select the CPU backend explicitly"
+                ))
+            })?;
         let device_name = unsafe { CStr::from_ptr(properties.device_name.as_ptr()) }
             .to_string_lossy()
             .into_owned();
@@ -3222,9 +3352,13 @@ impl Context {
         let memory_properties = unsafe { instance.get_physical_device_memory_properties(physical) };
         let timestamp_properties =
             usable_timestamp_properties(timestamp_valid_bits, properties.limits.timestamp_period);
+        // Complete fallible conversions before disarming the initialization owner.
+        let storage_buffer_alignment =
+            usize::try_from(properties.limits.min_storage_buffer_offset_alignment)
+                .map_err(|_| backend_error("Vulkan storage-buffer alignment exceeds usize"))?;
 
         Ok(Self {
-            _entry: init.entry.take().expect("entry is owned"),
+            _entry: ManuallyDrop::new(init.entry.take().expect("entry is owned")),
             instance: init.instance.take().expect("instance is owned"),
             device: init.device.take().expect("device is owned"),
             device_name,
@@ -3236,14 +3370,12 @@ impl Context {
             max_work_group_size_x: properties.limits.max_compute_work_group_size[0],
             subgroup_arithmetic,
             max_storage_buffer_range: properties.limits.max_storage_buffer_range as usize,
-            storage_buffer_alignment: usize::try_from(
-                properties.limits.min_storage_buffer_offset_alignment,
-            )
-            .map_err(|_| backend_error("Vulkan storage-buffer alignment exceeds usize"))?,
+            storage_buffer_alignment,
             max_memory_allocations: properties.limits.max_memory_allocation_count,
             timestamp_properties,
             live_allocations: AtomicU32::new(0),
             state: Mutex::new(QueueState {
+                health: QueueHealth::default(),
                 queue,
                 descriptor_pool: std::mem::replace(
                     &mut init.descriptor_pool,
@@ -3301,14 +3433,28 @@ impl Context {
     }
 }
 
+fn supports_required_vulkan_api(version: u32) -> bool {
+    // A nonzero variant is a different Vulkan API (for example Vulkan SC), not a
+    // newer version compatible with the standard Vulkan calls and SPIR-V here.
+    vk::api_version_variant(version) == 0 && version >= REQUIRED_VULKAN_API_VERSION
+}
+
 impl Drop for Context {
     fn drop(&mut self) {
         let state = match self.state.get_mut() {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         };
+        let completion = unsafe { self.device.device_wait_idle() };
+        if !teardown_is_safe(completion, |error| {
+            report_teardown_quarantine("context", error);
+        }) {
+            // All Vulkan handles and the ManuallyDrop loader deliberately remain
+            // alive. Ordinary Rust metadata may be dropped, but it cannot free GPU
+            // resources or unload code still used by potentially pending work.
+            return;
+        }
         unsafe {
-            let _ = self.device.device_wait_idle();
             if let Some(input) = state.input.take() {
                 input.destroy(&self.device, &self.live_allocations);
             }
@@ -3365,6 +3511,7 @@ impl Drop for Context {
                 .destroy_descriptor_set_layout(state.descriptor_set_layout, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
+            ManuallyDrop::drop(&mut self._entry);
         }
     }
 }
@@ -3395,7 +3542,8 @@ impl Drop for InitGuard {
     fn drop(&mut self) {
         if let Some(device) = self.device.take() {
             unsafe {
-                let _ = device.device_wait_idle();
+                // Context initialization never submits work. Its partial resources
+                // can be destroyed without asking an idle API that may itself fail.
                 if self.fence != vk::Fence::null() {
                     device.destroy_fence(self.fence, None);
                 }
@@ -5280,6 +5428,159 @@ fn vk_error(action: impl std::fmt::Display, error: vk::Result) -> DeviceError {
 mod tests {
     use super::*;
     use crate::{cpu::Cpu, Device};
+
+    #[test]
+    fn physical_device_api_must_support_the_shader_target() {
+        assert!(!supports_required_vulkan_api(0));
+        assert!(!supports_required_vulkan_api(vk::API_VERSION_1_0));
+        assert!(!supports_required_vulkan_api(vk::make_api_version(
+            0, 1, 1, 4095,
+        )));
+        assert!(supports_required_vulkan_api(vk::API_VERSION_1_2));
+        assert!(supports_required_vulkan_api(vk::make_api_version(
+            0, 1, 2, 1,
+        )));
+        assert!(supports_required_vulkan_api(vk::API_VERSION_1_3));
+        assert!(!supports_required_vulkan_api(vk::make_api_version(
+            1, 1, 2, 0,
+        )));
+    }
+
+    #[test]
+    fn teardown_only_destroys_resources_after_completion_or_device_loss() {
+        for (result, may_destroy) in [
+            (Ok(()), true),
+            (Err(vk::Result::ERROR_DEVICE_LOST), true),
+            (Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY), false),
+            (Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY), false),
+            (Err(vk::Result::ERROR_UNKNOWN), false),
+            (Err(vk::Result::TIMEOUT), false),
+        ] {
+            let cleaned = Cell::new(0);
+            let quarantined = Cell::new(0);
+            let destroy = || cleaned.set(cleaned.get() + 1);
+            let quarantine = |error| {
+                assert_eq!(Err(error), result);
+                quarantined.set(quarantined.get() + 1);
+            };
+            if teardown_is_safe(result, quarantine) {
+                destroy();
+            }
+            assert_eq!(cleaned.get(), usize::from(may_destroy));
+            assert_eq!(quarantined.get(), usize::from(!may_destroy));
+        }
+    }
+
+    #[test]
+    fn uncertain_teardown_retains_owner_and_skips_cleanup() {
+        use std::cell::RefCell;
+
+        let owner = Arc::new(());
+        let observer = Arc::downgrade(&owner);
+        // The fake sink can be released at test end; production deliberately forgets
+        // this retained Arc so driver and loader ownership survive until exit.
+        let quarantine_sink = RefCell::new(None);
+        let cleanup = || panic!("uncertain completion must not destroy raw device handles");
+        if teardown_is_safe(Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY), |_| {
+            quarantine_sink.replace(Some(Arc::clone(&owner)));
+        }) {
+            cleanup();
+        }
+        drop(owner);
+        assert!(observer.upgrade().is_some());
+        drop(quarantine_sink);
+        assert!(observer.upgrade().is_none());
+    }
+
+    #[test]
+    fn successful_submissions_leave_shared_queue_reusable() {
+        let health = QueueHealth::default();
+        let submits = Cell::new(0);
+        let waits = Cell::new(0);
+        for _ in 0..3 {
+            health.require_ready().unwrap();
+            health
+                .submit_and_wait(
+                    || {
+                        submits.set(submits.get() + 1);
+                        Ok(())
+                    },
+                    || {
+                        waits.set(waits.get() + 1);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            health.require_ready().unwrap();
+        }
+        assert_eq!(submits.get(), 3);
+        assert_eq!(waits.get(), 3);
+    }
+
+    #[test]
+    fn submit_failure_poison_is_shared_and_refuses_later_mutation() {
+        let health = QueueHealth::default();
+        let result = health.submit_and_wait(
+            || Err(vk_error("injected submit", vk::Result::ERROR_DEVICE_LOST)),
+            || panic!("a failed submission must not be waited on"),
+        );
+        assert!(result.unwrap_err().to_string().contains("injected submit"));
+        // Immediate matvec, routed dispatch, and a prepared program all check the
+        // same context health before mapping/writing or resetting private resources.
+        for _consumer in ["matvec", "routed dispatch", "prepared program"] {
+            let writes = Cell::new(0);
+            let attempt = || -> Result<(), DeviceError> {
+                health.require_ready()?;
+                writes.set(writes.get() + 1);
+                Ok(())
+            };
+            assert!(attempt().unwrap_err().to_string().contains("poisoned"));
+            assert_eq!(writes.get(), 0);
+        }
+        assert!(health
+            .submit_and_wait(
+                || panic!("poisoned contexts must not submit again"),
+                || panic!("poisoned contexts must not wait again"),
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn wait_failure_keeps_shared_queue_poisoned() {
+        let health = QueueHealth::default();
+        let submits = Cell::new(0);
+        let result = health.submit_and_wait(
+            || {
+                submits.set(submits.get() + 1);
+                Ok(())
+            },
+            || {
+                Err(vk_error(
+                    "injected wait",
+                    vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+                ))
+            },
+        );
+        assert!(result.unwrap_err().to_string().contains("injected wait"));
+        assert_eq!(submits.get(), 1);
+        assert!(health.require_ready().is_err());
+        assert!(health
+            .submit_and_wait(
+                || panic!("an unobserved completion must not permit another submission"),
+                || panic!("an unobserved completion must not permit another wait"),
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn submission_panic_keeps_shared_queue_poisoned() {
+        let health = QueueHealth::default();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            health.submit_and_wait(|| Ok(()), || panic!("injected wait panic"))
+        }));
+        assert!(result.is_err());
+        assert!(health.require_ready().is_err());
+    }
 
     fn assert_close(expected: &[f32], actual: &[f32], tolerance: f32) {
         assert_eq!(expected.len(), actual.len());

@@ -8,9 +8,10 @@ reading runs cooler and is misleading for a safety decision, matching the operat
 rationale already documented in exec-bog's `beholdd-server/src/thermal.rs`.
 
 This tool does not replace that box-wide monitor -- it is a second, narrower net scoped
-to one supervised process: it polls Tctl while the command runs and hard-aborts it the
-moment Tctl reaches `--critical-c`, rather than trusting a graduated frequency cap to
-land in time for a multi-hour unattended run.  A sensor read failure is treated as a
+to one supervised process: it validates Tctl before launching, then polls while the
+command runs and hard-aborts it the moment Tctl reaches `--critical-c`, rather than
+trusting a graduated frequency cap to land in time for a multi-hour unattended run.
+A sensor read failure is treated as a
 critical breach, not as 0C -- an unreadable sensor must not be read as "safe to proceed."
 
 usage: thermal_guard.py [--warn-c N] [--critical-c N] [--poll-seconds N]
@@ -31,6 +32,8 @@ DEFAULT_WARN_C = 75.0
 DEFAULT_CRITICAL_C = 90.0
 DEFAULT_POLL_SECONDS = 2.0
 DEFAULT_GRACE_SECONDS = 5.0
+MIN_VALID_TCTL_C = 0.0
+MAX_VALID_TCTL_C = 125.0
 
 
 class ThermalGuardError(ValueError):
@@ -64,7 +67,22 @@ def find_k10temp_input(hwmon_root="/sys/class/hwmon"):
 
 def read_tctl_c(path):
     raw = Path(path).read_text().strip()
-    return int(raw) / 1000.0
+    return validate_tctl_c(int(raw) / 1000.0)
+
+
+def validate_tctl_c(value: object) -> float:
+    """Reject implausible sensor values; the stricter critical limit still applies."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not MIN_VALID_TCTL_C <= value <= MAX_VALID_TCTL_C
+    ):
+        raise ThermalGuardError(
+            f"invalid Tctl reading {value!r}; expected a finite temperature in "
+            f"[{MIN_VALID_TCTL_C}, {MAX_VALID_TCTL_C}]C"
+        )
+    return float(value)
 
 
 def process_group_alive(process_group):
@@ -118,10 +136,12 @@ def supervise(
     signal_group=None,
     group_alive=None,
 ):
-    """Run `command`, polling Tctl until it exits or a critical temperature is hit.
+    """Validate Tctl before launch, then poll until exit or a critical reading.
 
     Returns a JSON-serializable report. Never raises for a thermal abort or a normal
-    child failure -- both are reported, not thrown. Raises `ThermalGuardError` only for
+    child failure -- both are reported, not thrown. A preflight refusal reports
+    ``process_started=False`` with no PID or child exit code. Samples include the
+    preflight reading. Raises `ThermalGuardError` only for
     a request that cannot be judged at all (empty command, invalid thresholds).
     """
 
@@ -155,18 +175,70 @@ def supervise(
             handle.write(json.dumps(record, sort_keys=True) + "\n")
 
     started = clock()
+    samples = 0
+    max_tctl_c = None
+    abort_reason = None
+    abort_phase = None
+    exit_code = None
+    residual_group_cleaned = False
+
+    def sample_temperature(phase):
+        nonlocal samples, max_tctl_c
+        samples += 1
+        elapsed_s = clock() - started
+        try:
+            tctl_c = validate_tctl_c(resolved_read_temp())
+        except (OSError, ValueError, TypeError, OverflowError) as error:
+            emit(
+                {
+                    "sample": samples,
+                    "phase": phase,
+                    "elapsed_s": elapsed_s,
+                    "tctl_c": None,
+                    "sensor_ok": False,
+                    "error": str(error),
+                }
+            )
+            return f"thermal sensor unreadable or invalid ({error}); refusing unsafe work"
+
+        max_tctl_c = tctl_c if max_tctl_c is None else max(max_tctl_c, tctl_c)
+        emit(
+            {
+                "sample": samples,
+                "phase": phase,
+                "elapsed_s": elapsed_s,
+                "tctl_c": tctl_c,
+                "sensor_ok": True,
+                "warn": tctl_c >= warn_c,
+            }
+        )
+        if tctl_c >= critical_c:
+            return f"Tctl {tctl_c:.1f}C reached the critical threshold {critical_c:.1f}C"
+        return None
+
+    # Refuse before Popen, including fast commands that might complete before the
+    # first running poll. Logging failure also prevents launching untracked work.
+    abort_reason = sample_temperature("preflight")
+    if abort_reason is not None:
+        return {
+            "ok": False,
+            "aborted_for_heat": True,
+            "abort_reason": abort_reason,
+            "abort_phase": "preflight",
+            "max_tctl_c": max_tctl_c,
+            "samples": samples,
+            "exit_code": None,
+            "residual_group_cleaned": False,
+            "process_started": False,
+            "pid": None,
+        }
+
     # A benchmark command can itself be a runner (cargo, a shell harness, timeout) that
     # owns the model process. Give the whole tree a fresh process group so a thermal
     # abort cannot strand a compute-heavy grandchild after killing only its parent.
     process = popen(command, start_new_session=True)
     resolved_signal_group = signal_group or (lambda sig: os.killpg(process.pid, sig))
     resolved_group_alive = group_alive or (lambda: process_group_alive(process.pid))
-    samples = 0
-    max_tctl_c = None
-    abort_reason = None
-    exit_code = None
-    residual_group_cleaned = False
-
     cleanup_completed = False
     try:
         while True:
@@ -189,40 +261,9 @@ def supervise(
                     exit_code = launcher_exit_code
                 break
 
-            samples += 1
-            elapsed_s = clock() - started
-            try:
-                tctl_c = resolved_read_temp()
-            except OSError as error:
-                emit(
-                    {
-                        "sample": samples,
-                        "elapsed_s": elapsed_s,
-                        "tctl_c": None,
-                        "sensor_ok": False,
-                        "error": str(error),
-                    }
-                )
-                abort_reason = (
-                    f"thermal sensor became unreadable ({error}); aborting as a fail-safe"
-                )
-                break
-
-            max_tctl_c = tctl_c if max_tctl_c is None else max(max_tctl_c, tctl_c)
-            emit(
-                {
-                    "sample": samples,
-                    "elapsed_s": elapsed_s,
-                    "tctl_c": tctl_c,
-                    "sensor_ok": True,
-                    "warn": tctl_c >= warn_c,
-                }
-            )
-
-            if tctl_c >= critical_c:
-                abort_reason = (
-                    f"Tctl {tctl_c:.1f}C reached the critical threshold {critical_c:.1f}C"
-                )
+            abort_reason = sample_temperature("running")
+            if abort_reason is not None:
+                abort_phase = "running"
                 break
 
             sleep(poll_seconds)
@@ -255,10 +296,12 @@ def supervise(
         "ok": abort_reason is None,
         "aborted_for_heat": abort_reason is not None,
         "abort_reason": abort_reason,
+        "abort_phase": abort_phase,
         "max_tctl_c": max_tctl_c,
         "samples": samples,
         "exit_code": exit_code,
         "residual_group_cleaned": residual_group_cleaned,
+        "process_started": True,
         "pid": process.pid,
     }
 
