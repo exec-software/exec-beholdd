@@ -63,24 +63,64 @@ pub struct Weights<'a> {
     pub ffn: FfnWeights<'a>,
 }
 
+/// Attention weights shared by resident and streamed-expert execution.
+#[derive(Debug, Clone, Copy)]
+pub struct AttentionWeights<'a> {
+    /// Attention RMSNorm weights, `dim` wide.
+    pub norm: &'a [f32],
+    /// Fused query, key, and value rows.
+    pub qkv: &'a [f32],
+    /// Attention output projection.
+    pub output: &'a [f32],
+    /// Optional sink logits, one per query head.
+    pub sinks: Option<&'a [f32]>,
+}
+
+/// Routing weights available before any experts are read.
+#[derive(Debug, Clone, Copy)]
+pub struct RoutingWeights<'a> {
+    /// Feed-forward RMSNorm weights, `dim` wide.
+    pub norm: &'a [f32],
+    /// Expert router, `[dim, n_experts]`.
+    pub router: &'a [f32],
+    /// Bias used only for selection.
+    pub bias: Option<&'a [f32]>,
+}
+
 /// Keys and values already computed for earlier positions of this block.
 ///
 /// Flat and per-block: one of these belongs to one layer, because MiMo's key/value head count
 /// varies by layer and a cache shaped for one block is the wrong shape for its neighbour.
 #[derive(Debug, Clone, Default)]
 pub struct Cache {
-    /// `positions` × `n_kv_heads * key_head_dim`, rotated.
-    pub keys: Vec<f32>,
-    /// `positions` × `n_kv_heads * value_head_dim`, already value-scaled.
-    pub values: Vec<f32>,
-    /// How many positions are stored.
-    pub positions: usize,
+    keys: Vec<f32>,
+    values: Vec<f32>,
+    positions: usize,
 }
 
 impl Cache {
     /// An empty cache for a block.
     pub fn new() -> Cache {
         Cache::default()
+    }
+
+    /// Number of tokens processed, including positions evicted from a sliding window.
+    pub fn positions(&self) -> usize {
+        self.positions
+    }
+
+    fn append(&mut self, keys: &[f32], values: &[f32], window: Option<usize>) {
+        if let Some(window) = window.filter(|&capacity| self.positions >= capacity) {
+            let slot = self.positions % window;
+            let k = slot * keys.len();
+            let v = slot * values.len();
+            self.keys[k..k + keys.len()].copy_from_slice(keys);
+            self.values[v..v + values.len()].copy_from_slice(values);
+        } else {
+            self.keys.extend_from_slice(keys);
+            self.values.extend_from_slice(values);
+        }
+        self.positions += 1;
     }
 }
 
@@ -95,20 +135,131 @@ pub fn forward(
     x: &mut [f32],
     cache: &mut Cache,
 ) -> Result<()> {
-    let block = *cfg
-        .blocks
-        .get(layer)
-        .ok_or_else(|| anyhow::anyhow!("layer {layer} is past the {} in this model", cfg.n_layers()))?;
-    ensure!(x.len() == cfg.dim, "residual is {} wide, model is {}", x.len(), cfg.dim);
-    check_shapes(cfg, layer, w, block.ffn)?;
+    let block = cfg.blocks.get(layer).ok_or_else(|| {
+        anyhow::anyhow!("layer {layer} is past the {} in this model", cfg.n_layers())
+    })?;
+    check_ffn_shapes(cfg, layer, w, block.ffn)?;
+    let attn = AttentionWeights {
+        norm: w.attn_norm,
+        qkv: w.qkv,
+        output: w.attn_out,
+        sinks: w.sinks,
+    };
+    attention(cfg, layer, attn, x, cache)?;
+
+    let mut h = vec![0.0f32; cfg.dim];
+    vecops::rmsnorm(&mut h, x, Some(w.ffn_norm), cfg.eps);
+    let mut out = vec![0.0f32; cfg.dim];
+    match w.ffn {
+        FfnWeights::Dense { gate, up, down } => {
+            feed_forward(
+                &mut out,
+                &h,
+                Mlp { gate, up, down },
+                cfg.dim,
+                cfg.feed_forward,
+                1.0,
+            );
+        }
+        FfnWeights::Routed {
+            router,
+            bias,
+            gate,
+            up,
+            down,
+        } => {
+            let plane = cfg.dim * cfg.expert_ff;
+            for (expert, weight) in route(cfg, &h, router, bias) {
+                let at = expert * plane;
+                feed_forward(
+                    &mut out,
+                    &h,
+                    Mlp {
+                        gate: &gate[at..at + plane],
+                        up: &up[at..at + plane],
+                        down: &down[at..at + plane],
+                    },
+                    cfg.dim,
+                    cfg.expert_ff,
+                    weight,
+                );
+            }
+        }
+    }
+    add_residual(x, &out);
+    Ok(())
+}
+
+/// Execute one routed block, requesting only the chosen experts in routing order.
+///
+/// `apply_expert` receives the original expert index, the normalized activation, and its
+/// coefficient. It adds the weighted result to the shared output. An expert read failure leaves
+/// the cache advanced through attention, so the caller must discard this sequence on error.
+pub fn forward_streamed(
+    cfg: &Config,
+    layer: usize,
+    attn: AttentionWeights<'_>,
+    router: RoutingWeights<'_>,
+    x: &mut [f32],
+    cache: &mut Cache,
+    mut apply_expert: impl FnMut(usize, &[f32], f32, &mut [f32]) -> Result<()>,
+) -> Result<()> {
+    let Some(Ffn::Routed { selection_bias }) = cfg.blocks.get(layer).map(|block| block.ffn) else {
+        bail!("blk.{layer} is not a routed MiMo block");
+    };
+    check_routing_shapes(cfg, layer, selection_bias, router)?;
+    attention(cfg, layer, attn, x, cache)?;
+
+    let mut normed = vec![0.0f32; cfg.dim];
+    vecops::rmsnorm(&mut normed, x, Some(router.norm), cfg.eps);
+    let mut out = vec![0.0f32; cfg.dim];
+    for (expert, weight) in route(cfg, &normed, router.router, router.bias) {
+        apply_expert(expert, &normed, weight, &mut out)?;
+    }
+    add_residual(x, &out);
+    Ok(())
+}
+
+fn attention(
+    cfg: &Config,
+    layer: usize,
+    w: AttentionWeights<'_>,
+    x: &mut [f32],
+    cache: &mut Cache,
+) -> Result<()> {
+    let block = cfg.blocks[layer];
+    ensure!(
+        x.len() == cfg.dim,
+        "residual is {} wide, model is {}",
+        x.len(),
+        cfg.dim
+    );
+    check_attention_shapes(cfg, layer, w)?;
 
     let q_size = cfg.n_heads * cfg.key_head_dim;
     let k_size = block.n_kv_heads * cfg.key_head_dim;
     let v_size = block.n_kv_heads * cfg.value_head_dim;
+    let window = match block.attention {
+        Attention::Full => None,
+        Attention::SlidingWindow => {
+            ensure!(cfg.window != 0, "blk.{layer} has an empty attention window");
+            Some(cfg.window)
+        }
+    };
+    let pos = cache.positions;
+    ensure!(
+        pos < cfg.context,
+        "MiMo context limit {} reached",
+        cfg.context
+    );
+    let retained = window.map_or(pos, |capacity| pos.min(capacity));
+    ensure!(
+        cache.keys.len() == retained * k_size && cache.values.len() == retained * v_size,
+        "blk.{layer} cache was initialized for a different attention layout"
+    );
 
-    // --- attention ---------------------------------------------------------------------
     let mut h = vec![0.0f32; cfg.dim];
-    vecops::rmsnorm(&mut h, x, Some(w.attn_norm), cfg.eps);
+    vecops::rmsnorm(&mut h, x, Some(w.norm), cfg.eps);
 
     let mut qkv = vec![0.0f32; q_size + k_size + v_size];
     matvec(&mut qkv, &h, w.qkv, cfg.dim);
@@ -122,7 +273,6 @@ pub fn forward(
         *value *= cfg.value_scale;
     }
 
-    let pos = cache.positions;
     let freqs = vecops::rope_freqs(cfg.rope_base_for(layer)?, cfg.rope_dim, 0, 1.0, 0.0, 0.0);
     let mut cos = vec![0.0f32; cfg.rope_dim / 2];
     let mut sin = vec![0.0f32; cfg.rope_dim / 2];
@@ -138,17 +288,13 @@ pub fn forward(
         vecops::rope_apply_split_half(&mut k[at..at + cfg.rope_dim], &cos, &sin, false);
     }
 
-    cache.keys.extend_from_slice(k);
-    cache.values.extend_from_slice(v);
-    cache.positions += 1;
+    cache.append(k, v, window);
     let seen = cache.positions;
 
     // A windowed block attends to the last `window` positions, this one included; a full
     // block attends to everything before it.
-    let first = match block.attention {
-        Attention::Full => 0,
-        Attention::SlidingWindow => seen.saturating_sub(cfg.window),
-    };
+    let first = window.map_or(0, |width| seen.saturating_sub(width));
+    let physical_slot = |position| window.map_or(position, |width| position % width);
     let scale = 1.0 / (cfg.key_head_dim as f32).sqrt();
     let group = cfg.group(layer)?;
 
@@ -162,9 +308,11 @@ pub fn forward(
         let q_at = head * cfg.key_head_dim;
         let width = seen - first;
         for (slot, position) in (first..seen).enumerate() {
-            let k_at = position * k_size + kv_head * cfg.key_head_dim;
-            row[slot] = dot(&q[q_at..q_at + cfg.key_head_dim], &cache.keys[k_at..k_at + cfg.key_head_dim])
-                * scale;
+            let k_at = physical_slot(position) * k_size + kv_head * cfg.key_head_dim;
+            row[slot] = dot(
+                &q[q_at..q_at + cfg.key_head_dim],
+                &cache.keys[k_at..k_at + cfg.key_head_dim],
+            ) * scale;
         }
         let used = match w.sinks {
             Some(sinks) => {
@@ -178,7 +326,7 @@ pub fn forward(
         let out_at = head * cfg.value_head_dim;
         for (slot, position) in (first..seen).enumerate() {
             let weight = row[slot];
-            let v_at = position * v_size + kv_head * cfg.value_head_dim;
+            let v_at = physical_slot(position) * v_size + kv_head * cfg.value_head_dim;
             for i in 0..cfg.value_head_dim {
                 attended[out_at + i] += weight * cache.values[v_at + i];
             }
@@ -186,46 +334,29 @@ pub fn forward(
     }
 
     let mut projected = vec![0.0f32; cfg.dim];
-    matvec(&mut projected, &attended, w.attn_out, cfg.n_heads * cfg.value_head_dim);
-    for (residual, delta) in x.iter_mut().zip(&projected) {
-        *residual += delta;
-    }
-
-    // --- feed-forward ------------------------------------------------------------------
-    vecops::rmsnorm(&mut h, x, Some(w.ffn_norm), cfg.eps);
-    let mut out = vec![0.0f32; cfg.dim];
-    match w.ffn {
-        FfnWeights::Dense { gate, up, down } => {
-            feed_forward(&mut out, &h, Mlp { gate, up, down }, cfg.dim, cfg.feed_forward, 1.0);
-        }
-        FfnWeights::Routed { router, bias, gate, up, down } => {
-            let mut scores = vec![0.0f32; cfg.n_experts];
-            matvec(&mut scores, &h, router, cfg.dim);
-            for score in scores.iter_mut() {
-                *score = sigmoid(*score);
-            }
-            for (expert, weight) in choose(&scores, bias, cfg.n_experts_used, cfg.norm_topk) {
-                let gate_at = expert * cfg.dim * cfg.expert_ff;
-                let down_at = expert * cfg.expert_ff * cfg.dim;
-                feed_forward(
-                    &mut out,
-                    &h,
-                    Mlp {
-                        gate: &gate[gate_at..gate_at + cfg.dim * cfg.expert_ff],
-                        up: &up[gate_at..gate_at + cfg.dim * cfg.expert_ff],
-                        down: &down[down_at..down_at + cfg.expert_ff * cfg.dim],
-                    },
-                    cfg.dim,
-                    cfg.expert_ff,
-                    weight,
-                );
-            }
-        }
-    }
-    for (residual, delta) in x.iter_mut().zip(&out) {
-        *residual += delta;
-    }
+    matvec(
+        &mut projected,
+        &attended,
+        w.output,
+        cfg.n_heads * cfg.value_head_dim,
+    );
+    add_residual(x, &projected);
     Ok(())
+}
+
+fn add_residual(x: &mut [f32], delta: &[f32]) {
+    for (residual, delta) in x.iter_mut().zip(delta) {
+        *residual += delta;
+    }
+}
+
+fn route(cfg: &Config, normed: &[f32], router: &[f32], bias: Option<&[f32]>) -> Vec<(usize, f32)> {
+    let mut scores = vec![0.0f32; cfg.n_experts];
+    matvec(&mut scores, normed, router, cfg.dim);
+    for score in &mut scores {
+        *score = sigmoid(*score);
+    }
+    choose(&scores, bias, cfg.n_experts_used, cfg.norm_topk)
 }
 
 /// One feed-forward's three matrices, whichever expert they were sliced out of.
@@ -305,57 +436,29 @@ fn sigmoid(x: f32) -> f32 {
 ///
 /// A slice that is short by one row is a panic deep inside a loop; a slice that is *long* is
 /// silently the wrong tensor. Both are worth catching where the shapes are still named.
-fn check_shapes(cfg: &Config, layer: usize, w: &Weights<'_>, ffn: Ffn) -> Result<()> {
+fn check_attention_shapes(cfg: &Config, layer: usize, w: AttentionWeights<'_>) -> Result<()> {
     let block = cfg.blocks[layer];
     let q_size = cfg.n_heads * cfg.key_head_dim;
     let k_size = block.n_kv_heads * cfg.key_head_dim;
     let v_size = block.n_kv_heads * cfg.value_head_dim;
     let want = [
-        ("attn_norm", w.attn_norm.len(), cfg.dim),
-        ("attn_qkv", w.qkv.len(), (q_size + k_size + v_size) * cfg.dim),
-        ("attn_output", w.attn_out.len(), cfg.dim * cfg.n_heads * cfg.value_head_dim),
-        ("ffn_norm", w.ffn_norm.len(), cfg.dim),
+        ("attn_norm", w.norm.len(), cfg.dim),
+        (
+            "attn_qkv",
+            w.qkv.len(),
+            (q_size + k_size + v_size) * cfg.dim,
+        ),
+        (
+            "attn_output",
+            w.output.len(),
+            cfg.dim * cfg.n_heads * cfg.value_head_dim,
+        ),
     ];
     for (name, have, expected) in want {
-        ensure!(have == expected, "blk.{layer}.{name} holds {have} weights, block needs {expected}");
-    }
-    match (ffn, w.ffn) {
-        (Ffn::Dense, FfnWeights::Dense { gate, up, down }) => {
-            let plane = cfg.dim * cfg.feed_forward;
-            for (name, have) in [("ffn_gate", gate.len()), ("ffn_up", up.len()), ("ffn_down", down.len())] {
-                ensure!(have == plane, "blk.{layer}.{name} holds {have} weights, block needs {plane}");
-            }
-        }
-        (Ffn::Routed { selection_bias }, FfnWeights::Routed { router, bias, gate, up, down }) => {
-            let plane = cfg.n_experts * cfg.dim * cfg.expert_ff;
-            ensure!(
-                router.len() == cfg.n_experts * cfg.dim,
-                "blk.{layer}.ffn_gate_inp holds {} weights, block needs {}",
-                router.len(),
-                cfg.n_experts * cfg.dim
-            );
-            for (name, have) in
-                [("ffn_gate_exps", gate.len()), ("ffn_up_exps", up.len()), ("ffn_down_exps", down.len())]
-            {
-                ensure!(have == plane, "blk.{layer}.{name} holds {have} weights, block needs {plane}");
-            }
-            // The binder read whether this block has a bias out of the tensor table. Weights
-            // that disagree with it mean one of the two is describing a different checkpoint.
-            ensure!(
-                selection_bias == bias.is_some(),
-                "blk.{layer} was bound with selection_bias={selection_bias} but was given {} bias",
-                if bias.is_some() { "a" } else { "no" }
-            );
-            if let Some(bias) = bias {
-                ensure!(
-                    bias.len() == cfg.n_experts,
-                    "blk.{layer}.exp_probs_b holds {} entries for {} experts",
-                    bias.len(),
-                    cfg.n_experts
-                );
-            }
-        }
-        (bound, _) => bail!("blk.{layer} was bound as {bound:?} and given the other kind of weights"),
+        ensure!(
+            have == expected,
+            "blk.{layer}.{name} holds {have} weights, block needs {expected}"
+        );
     }
     match (block.sink, w.sinks) {
         (true, Some(sinks)) => ensure!(
@@ -367,6 +470,98 @@ fn check_shapes(cfg: &Config, layer: usize, w: &Weights<'_>, ffn: Ffn) -> Result
         (true, None) => bail!("blk.{layer} was bound with a sink and given none"),
         (false, Some(_)) => bail!("blk.{layer} was bound without a sink and given one"),
         (false, None) => {}
+    }
+    Ok(())
+}
+
+fn check_routing_shapes(
+    cfg: &Config,
+    layer: usize,
+    selection_bias: bool,
+    w: RoutingWeights<'_>,
+) -> Result<()> {
+    ensure!(
+        w.norm.len() == cfg.dim,
+        "blk.{layer}.ffn_norm must hold {} weights",
+        cfg.dim
+    );
+    ensure!(
+        w.router.len() == cfg.n_experts * cfg.dim,
+        "blk.{layer}.ffn_gate_inp holds {} weights, block needs {}",
+        w.router.len(),
+        cfg.n_experts * cfg.dim
+    );
+    ensure!(
+        selection_bias == w.bias.is_some(),
+        "blk.{layer} was bound with selection_bias={selection_bias} but was given {} bias",
+        if w.bias.is_some() { "a" } else { "no" }
+    );
+    if let Some(bias) = w.bias {
+        ensure!(
+            bias.len() == cfg.n_experts,
+            "blk.{layer}.exp_probs_b holds {} entries for {} experts",
+            bias.len(),
+            cfg.n_experts
+        );
+    }
+    Ok(())
+}
+
+fn check_ffn_shapes(cfg: &Config, layer: usize, w: &Weights<'_>, ffn: Ffn) -> Result<()> {
+    match (ffn, w.ffn) {
+        (Ffn::Dense, FfnWeights::Dense { gate, up, down }) => {
+            ensure!(
+                w.ffn_norm.len() == cfg.dim,
+                "blk.{layer}.ffn_norm must hold {} weights",
+                cfg.dim
+            );
+            let plane = cfg.dim * cfg.feed_forward;
+            for (name, have) in [
+                ("ffn_gate", gate.len()),
+                ("ffn_up", up.len()),
+                ("ffn_down", down.len()),
+            ] {
+                ensure!(
+                    have == plane,
+                    "blk.{layer}.{name} holds {have} weights, block needs {plane}"
+                );
+            }
+        }
+        (
+            Ffn::Routed { selection_bias },
+            FfnWeights::Routed {
+                router,
+                bias,
+                gate,
+                up,
+                down,
+            },
+        ) => {
+            check_routing_shapes(
+                cfg,
+                layer,
+                selection_bias,
+                RoutingWeights {
+                    norm: w.ffn_norm,
+                    router,
+                    bias,
+                },
+            )?;
+            let plane = cfg.n_experts * cfg.dim * cfg.expert_ff;
+            for (name, have) in [
+                ("ffn_gate_exps", gate.len()),
+                ("ffn_up_exps", up.len()),
+                ("ffn_down_exps", down.len()),
+            ] {
+                ensure!(
+                    have == plane,
+                    "blk.{layer}.{name} holds {have} weights, block needs {plane}"
+                );
+            }
+        }
+        (bound, _) => {
+            bail!("blk.{layer} was bound as {bound:?} and given the other kind of weights")
+        }
     }
     Ok(())
 }
@@ -505,10 +700,9 @@ mod tests {
     /// the weight — misses it by orders of magnitude rather than squeaking past.
     const TOLERANCE: f64 = 1e-5;
 
-    /// G2: both blocks, six positions, against the oracle.
+    /// G2: both blocks across several window wraps, against the unbounded oracle.
     ///
-    /// Six positions with a window of three means block 1 drops positions on the later
-    /// tokens, so the mask is exercised rather than merely present.
+    /// A window of three forces re-use of all slots, while the oracle retains every key.
     #[test]
     fn a_block_agrees_with_the_f64_oracle() {
         let cfg = config();
@@ -519,7 +713,7 @@ mod tests {
             (0..cfg.n_layers()).map(|_| oracle::Cache::new()).collect();
         let mut worst = 0.0f64;
 
-        for position in 0..6 {
+        for position in 0..12 {
             let start = token(&cfg, position);
             let mut x: Vec<f32> = start.clone();
             let mut reference: Vec<f64> = start.iter().map(|v| *v as f64).collect();
@@ -528,6 +722,21 @@ mod tests {
                 let w = view(&cfg, layer, &holders[layer], true);
                 forward(&cfg, layer, &w, &mut x, &mut caches[layer]).unwrap();
                 oracle::forward(&cfg, layer, &w, &mut reference, &mut references[layer]).unwrap();
+                let cache = &caches[layer];
+                let retained = if layer == 0 {
+                    position + 1
+                } else {
+                    (position + 1).min(cfg.window)
+                };
+                assert_eq!(cache.positions(), position + 1);
+                assert_eq!(
+                    cache.keys.len(),
+                    retained * cfg.blocks[layer].n_kv_heads * cfg.key_head_dim
+                );
+                assert_eq!(
+                    cache.values.len(),
+                    retained * cfg.blocks[layer].n_kv_heads * cfg.value_head_dim
+                );
             }
 
             for (got, want) in x.iter().zip(&reference) {
@@ -540,6 +749,76 @@ mod tests {
             );
         }
         assert!(worst < TOLERANCE, "worst disagreement {worst:e}");
+    }
+
+    #[test]
+    fn streamed_experts_match_resident_routing_and_advance_attention_once() {
+        let cfg = config();
+        let layer = 1;
+        let matrices = held(&cfg, layer);
+        let w = view(&cfg, layer, &matrices, true);
+        let FfnWeights::Routed {
+            router,
+            bias,
+            gate,
+            up,
+            down,
+        } = w.ffn
+        else {
+            unreachable!()
+        };
+        let attn = AttentionWeights {
+            norm: w.attn_norm,
+            qkv: w.qkv,
+            output: w.attn_out,
+            sinks: w.sinks,
+        };
+        let routing = RoutingWeights {
+            norm: w.ffn_norm,
+            router,
+            bias,
+        };
+        let plane = cfg.dim * cfg.expert_ff;
+        let mut streamed = Cache::new();
+        let mut resident = Cache::new();
+        for position in 0..10 {
+            let mut expected = token(&cfg, position);
+            let mut actual = expected.clone();
+            let mut loaded = Vec::new();
+            forward(&cfg, layer, &w, &mut expected, &mut resident).unwrap();
+            forward_streamed(
+                &cfg,
+                layer,
+                attn,
+                routing,
+                &mut actual,
+                &mut streamed,
+                |expert, input, weight, output| {
+                    assert!(!loaded.contains(&expert));
+                    loaded.push(expert);
+                    let at = expert * plane;
+                    feed_forward(
+                        output,
+                        input,
+                        Mlp {
+                            gate: &gate[at..at + plane],
+                            up: &up[at..at + plane],
+                            down: &down[at..at + plane],
+                        },
+                        cfg.dim,
+                        cfg.expert_ff,
+                        weight,
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(loaded.len(), cfg.n_experts_used);
+            assert_eq!(actual, expected);
+            assert_eq!(streamed.positions(), position + 1);
+            assert_eq!(streamed.keys, resident.keys);
+            assert_eq!(streamed.values, resident.values);
+        }
     }
 
     /// The sink is the reason the attention weights do not sum to one.

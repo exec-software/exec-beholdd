@@ -357,6 +357,9 @@ async fn native_info_is_metadata_free_and_does_not_claim_checkpoint_compatibilit
             "architectures": ["qwen3", "qwen3moe"],
             "model_formats": ["gguf"],
             "operations": {"unload": true},
+            "video": {"enabled": false},
+            "image": {"enabled": false},
+            "audio": {"enabled": false},
         })
     );
     assert_eq!(
@@ -386,6 +389,9 @@ async fn alternate_runtime_defaults_to_unknown_identity_and_unsupported_unload()
             "architectures": [],
             "model_formats": [],
             "operations": {"unload": false},
+            "video": {"enabled": false},
+            "image": {"enabled": false},
+            "audio": {"enabled": false},
         })
     );
     let response = app

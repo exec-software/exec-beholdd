@@ -6,9 +6,9 @@
 //! to stripe across two machines — which is the whole reason binding is its own gate.
 //!
 //! usage: cargo run -p beholdd-model --release --example bind_mimo2 -- <file.gguf>
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use beholdd_format::Gguf;
-use beholdd_model::mimo2::{Attention, Config, Ffn};
+use beholdd_model::mimo2::{Attention, Config, Ffn, KvStorage};
 
 fn main() -> Result<()> {
     let path = std::env::args().nth(1).unwrap_or_else(|| {
@@ -60,7 +60,44 @@ fn main() -> Result<()> {
         c.n_layers() - routed,
         c.feed_forward
     );
-    println!("  sinks: {} blocks carry one", c.blocks.iter().filter(|b| b.sink).count());
+    println!(
+        "  sinks: {} blocks carry one",
+        c.blocks.iter().filter(|b| b.sink).count()
+    );
+
+    let (trunk, expert_bank) = g.names().try_fold((0u64, 0u64), |(trunk, experts), name| -> Result<(u64, u64)> {
+        let bytes = g.get(name).expect("name came from this tensor index").nbytes();
+        if [".ffn_gate_exps.weight", ".ffn_up_exps.weight", ".ffn_down_exps.weight"]
+            .iter().any(|suffix| name.ends_with(suffix)) {
+            Ok((trunk, experts.checked_add(bytes).context("expert bank size overflow")?))
+        } else {
+            Ok((trunk.checked_add(bytes).context("trunk size overflow")?, experts))
+        }
+    })?;
+    ensure!(c.n_experts > 0 && expert_bank.is_multiple_of(c.n_experts as u64),
+        "expert byte count does not divide into the declared experts");
+    let selected = (expert_bank / c.n_experts as u64).checked_mul(c.n_experts_used as u64)
+        .context("routed payload overflow")?;
+    let gibibytes = |bytes| bytes as f64 / 1024f64.powi(3);
+    println!("  packed placement: trunk {:.2} GiB, full expert bank {:.2} GiB, selected experts per token {:.2} GiB before reuse",
+        gibibytes(trunk), gibibytes(expert_bank), gibibytes(selected));
+
+    println!("\n  single-sequence KV payload (GiB, excluding scratch and allocator overhead):");
+    for n in [16_384, 131_072, 262_144, 1_048_576]
+        .into_iter()
+        .filter(|&n| n <= c.context)
+    {
+        let gib = |storage| -> Result<f64> {
+            let span = c.kv_footprint(n, storage)?;
+            Ok((span.full as f64 + span.sliding as f64) / 1024f64.powi(3))
+        };
+        println!(
+            "  {n:>8}: f32 {:>6.2} | f16 candidate {:>6.2} | Q8_0 candidate {:>6.2}",
+            gib(KvStorage::F32)?,
+            gib(KvStorage::F16)?,
+            gib(KvStorage::Q8_0)?
+        );
+    }
 
     // The per-layer shapes are the reason this is not a Qwen config with extra fields, so
     // print the first blocks rather than only the summary: a pattern read the wrong way

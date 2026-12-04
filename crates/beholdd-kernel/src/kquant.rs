@@ -298,7 +298,9 @@ pub mod q5_k {
 /// reading it as something else.
 pub fn block_geometry(ggml_type: u32) -> Option<(usize, usize)> {
     match ggml_type {
-        0 | 1 | 8 | 12 | 13 | 14 | 30 => beholdd_core::ggml_block_geometry(ggml_type),
+        0 | 1 | 8 | 12 | 13 | 14 | 17 | 18 | 21 | 23 | 30 => {
+            beholdd_core::ggml_block_geometry(ggml_type)
+        }
         _ => None,
     }
 }
@@ -497,8 +499,12 @@ mod tests {
         assert_eq!(block_geometry(0), Some((1, 4)));
         assert_eq!(block_geometry(12), Some((256, 144)));
         assert_eq!(block_geometry(13), Some((256, 176)));
-        // IQ4_XS is real and not implemented: it must say so rather than guess.
-        assert_eq!(block_geometry(23), None);
+        assert_eq!(block_geometry(17), Some((256, 74)));
+        assert_eq!(block_geometry(18), Some((256, 98)));
+        assert_eq!(block_geometry(21), Some((256, 110)));
+        assert_eq!(block_geometry(23), Some((256, 136)));
+        // IQ2_XXS is real and not implemented: it must say so rather than guess.
+        assert_eq!(block_geometry(16), None);
         assert_eq!(block_geometry(9999), None);
     }
 }

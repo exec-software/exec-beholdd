@@ -195,6 +195,53 @@ pub(crate) fn normalize_message_content(
     Ok(())
 }
 
+pub(crate) fn render_byte_prompt(
+    messages: &[ChatMessage],
+    tools: &[ToolDefinition],
+) -> Result<String, ProtocolError> {
+    let _ = render_prompt(messages, tools)?;
+    let conversation = if messages[0].role == Role::System {
+        &messages[1..]
+    } else {
+        messages
+    };
+    if let [message] = conversation {
+        if message.role == Role::User && tools.is_empty() {
+            return Ok(message_text(message, true)?.to_owned());
+        }
+    }
+
+    let mut prompt = String::new();
+    if !tools.is_empty() {
+        prompt.push_str("Available tools:");
+        for tool in tools {
+            prompt.push(' ');
+            prompt.push_str(&tool.function.name);
+        }
+        prompt.push('\n');
+    }
+    for message in messages {
+        prompt.push_str(match message.role {
+            Role::System => "System: ",
+            Role::User => "User: ",
+            Role::Assistant => "Assistant: ",
+            Role::Tool => "Tool result: ",
+        });
+        if let Some(content) = optional_message_text(message)? {
+            prompt.push_str(content);
+        }
+        for call in message.tool_calls.as_deref().unwrap_or_default() {
+            prompt.push(' ');
+            prompt.push_str(&call.function.name);
+            prompt.push(' ');
+            prompt.push_str(&call.function.arguments);
+        }
+        prompt.push('\n');
+    }
+    prompt.push_str("Assistant:");
+    Ok(prompt)
+}
+
 pub(crate) fn render_prompt(
     messages: &[ChatMessage],
     tools: &[ToolDefinition],

@@ -14,7 +14,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
-use beholdd_runtime::{InferenceRuntime, NativeRuntime, RuntimeConfig};
+use beholdd_runtime::audio::AudioJobs;
+use beholdd_runtime::image::ImageJobs;
+use beholdd_runtime::video::VideoJobs;
+use beholdd_runtime::{ConfiguredRuntime, InferenceRuntime, RuntimeConfig};
 use tokio::net::TcpListener;
 
 /// Default loopback interface used by `beholdd serve`.
@@ -202,8 +205,11 @@ async fn serve(arguments: ServeArgs) -> anyhow::Result<()> {
             arguments.config.display()
         )
     })?;
+    let video_config = config.video.clone();
+    let image_config = config.image.clone();
+    let audio_config = config.audio.clone();
     let runtime: Arc<dyn InferenceRuntime> =
-        Arc::new(NativeRuntime::new(config).context("failed to initialize the native runtime")?);
+        Arc::new(ConfiguredRuntime::new(config).context("failed to initialize the inference runtime")?);
     let host = overridden_host(DEFAULT_HOST, &arguments.host);
     let port = overridden_port(DEFAULT_PORT, arguments.port);
     let listener = TcpListener::bind((host, port))
@@ -212,8 +218,57 @@ async fn serve(arguments: ServeArgs) -> anyhow::Result<()> {
     let address = listener
         .local_addr()
         .context("failed to inspect the server listener")?;
+    // Bind first: failure to claim the port must not leave a video worker running.
+    let video = video_config
+        .map(VideoJobs::new)
+        .transpose()
+        .context("failed to initialize the video runtime")?;
+    let image = image_config
+        .map(ImageJobs::new)
+        .transpose()
+        .context("failed to initialize the image runtime")?;
+    let audio = audio_config
+        .map(AudioJobs::new)
+        .transpose()
+        .context("failed to initialize audio runtime")?;
     eprintln!("beholdd v2 listening on http://{address}");
-    beholdd_server::serve(listener, runtime).await
+    let outcome = tokio::select! {
+        result = beholdd_server::serve_with_audio(listener, runtime, video.clone(), image.clone(), audio.clone()) => result,
+        result = shutdown_signal() => result,
+    };
+    if let Some(video) = video {
+        tokio::task::spawn_blocking(move || video.shutdown())
+            .await
+            .context("video runtime shutdown failed")?;
+    }
+    if let Some(image) = image {
+        tokio::task::spawn_blocking(move || image.shutdown())
+            .await
+            .context("image runtime shutdown failed")?;
+    }
+    if let Some(audio) = audio {
+        tokio::task::spawn_blocking(move || audio.shutdown())
+            .await
+            .context("audio runtime shutdown failed")?;
+    }
+    outcome
+}
+
+async fn shutdown_signal() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .context("could not register termination handler")?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result.context("could not receive Ctrl+C"),
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c()
+        .await
+        .context("could not receive Ctrl+C")
 }
 
 fn default_config_path_with<F>(env_var: &F) -> Result<PathBuf, CliError>

@@ -15,6 +15,9 @@ axum = { version = "=0.7.9", features = ["json", "tokio", "http1"] }
 tokio = { version = "=1.52.3", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-stream = "=0.1.18"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 beholdd-embed = { path = "../beholdd-embed" }
 beholdd-format = { path = "../beholdd-format" }

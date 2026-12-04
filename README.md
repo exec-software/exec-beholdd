@@ -2,6 +2,11 @@
 
 A modular inference engine and server, built from the ground up in Rust.
 
+Optional [Wan 2.2 video generation](docs/wan-video.md) and
+[Z-Image Turbo image generation](docs/image-generation.md) add separate media job APIs for
+Antimatter's creative universes. Beholdd supervises these initial Diffusers/ROCm backends;
+media models and their GPU allocation remain separate from native text inference.
+
 beholdd runs large models on the hardware you actually have, and tells you the truth about
 what it is doing. It is not a wrapper. There is no `llama.cpp` underneath, no vLLM, no
 Ollama, no lemonade — every token beholdd produces comes out of our own arithmetic.
@@ -448,3 +453,5 @@ config.example.yaml  strict native-runtime example configuration
 
 Engineering notes and measurements live in the `exec-bog` notebook until this project has
 its own.
+
+Music, sound effects, and narration use the owned [audio generation runtime](docs/audio-generation.md).

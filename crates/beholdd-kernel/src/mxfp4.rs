@@ -22,6 +22,9 @@
 
 use beholdd_core::{e8m0_scale, E2M1};
 
+const GGUF_GROUP: usize = 32;
+const GGUF_BLOCK_BYTES: usize = 1 + GGUF_GROUP / 2;
+
 /// The scalar definition. Every other path is diffed against this.
 ///
 /// Deliberately unclever: it exists to be obviously correct, not fast.
@@ -92,6 +95,48 @@ pub fn matvec(
     matvec_scalar(y, x, packed, scales, n_in, rows, group);
 }
 
+/// Multiply rows of raw GGUF MXFP4 blocks by `x`.
+///
+/// Each 17-byte block starts with an E8M0 byte. The low nibbles of the following bytes
+/// encode the first 16 values, and the high nibbles encode the next 16. Processing these
+/// halves directly preserves the corresponding path of [`matvec`] without repacking.
+pub fn matvec_gguf(y: &mut [f32], x: &[f32], raw: &[u8]) {
+    assert!(!x.is_empty() && x.len().is_multiple_of(GGUF_GROUP));
+    let row_bytes = x.len() / GGUF_GROUP * GGUF_BLOCK_BYTES;
+    assert_eq!(row_bytes.checked_mul(y.len()), Some(raw.len()));
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx512f") {
+        // SAFETY: the feature check and exact block dimensions are above.
+        unsafe { return avx512::matvec_gguf(y, x, raw, row_bytes) };
+    }
+    matvec_gguf_scalar(y, x, raw, row_bytes);
+}
+
+fn matvec_gguf_scalar(y: &mut [f32], x: &[f32], raw: &[u8], row_bytes: usize) {
+    for (out, row) in y.iter_mut().zip(raw.chunks_exact(row_bytes)) {
+        let mut acc = 0.0f32;
+        for (block, weights) in row
+            .chunks_exact(GGUF_BLOCK_BYTES)
+            .zip(x.chunks_exact(GGUF_GROUP))
+        {
+            let (scale, codes) = (block[0], &block[1..]);
+            if scale == 255 {
+                continue;
+            }
+            let (first, second) = weights.split_at(GGUF_GROUP / 2);
+            let mut sub = 0.0f32;
+            for (&code, &value) in codes.iter().zip(first) {
+                sub += E2M1[(code & 0xf) as usize] * value;
+            }
+            for (&code, &value) in codes.iter().zip(second) {
+                sub += E2M1[(code >> 4) as usize] * value;
+            }
+            acc += sub * e8m0_scale(scale);
+        }
+        *out = acc;
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod avx512 {
     //! Decode in the register file.
@@ -111,6 +156,8 @@ pub(crate) mod avx512 {
     use std::arch::x86_64::*;
 
     use beholdd_core::{e8m0_scale, E2M1};
+
+    use super::{GGUF_BLOCK_BYTES, GGUF_GROUP};
 
     /// # Safety
     /// Requires `avx512f`. `group` must be a multiple of 32. Slice lengths must match
@@ -177,6 +224,38 @@ pub(crate) mod avx512 {
             }
         }
     }
+
+    /// # Safety
+    /// Requires AVX-512F. The caller validates complete input groups and encoded rows.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn matvec_gguf(y: &mut [f32], x: &[f32], raw: &[u8], row_bytes: usize) {
+        unsafe {
+            let lut = _mm512_loadu_ps(E2M1.as_ptr());
+            let mask = _mm512_set1_epi32(0xf);
+            for (out, row) in y.iter_mut().zip(raw.chunks_exact(row_bytes)) {
+                let mut acc = 0.0f32;
+                for (block, activation) in row
+                    .chunks_exact(GGUF_BLOCK_BYTES)
+                    .zip(x.chunks_exact(GGUF_GROUP))
+                {
+                    let scale = block[0];
+                    if scale == 255 {
+                        continue;
+                    }
+                    let bytes = _mm_loadu_si128(block.as_ptr().add(1).cast());
+                    let codes = _mm512_cvtepu8_epi32(bytes);
+                    let first = _mm512_permutexvar_ps(_mm512_and_si512(codes, mask), lut);
+                    let second = _mm512_permutexvar_ps(_mm512_srli_epi32(codes, 4), lut);
+                    let x0 = _mm512_loadu_ps(activation.as_ptr());
+                    let x1 = _mm512_loadu_ps(activation.as_ptr().add(GGUF_GROUP / 2));
+                    let partial = _mm512_fmadd_ps(first, x0, _mm512_setzero_ps());
+                    let partial = _mm512_fmadd_ps(second, x1, partial);
+                    acc += _mm512_reduce_add_ps(partial) * e8m0_scale(scale);
+                }
+                *out = acc;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -237,6 +316,40 @@ mod tests {
             "a NaN-scaled block must vanish, not poison the row"
         );
         assert!(!y[0].is_nan());
+    }
+
+    #[test]
+    fn gguf_matvec_matches_each_repacked_path_bitwise() {
+        let (rows, n_in, group) = (17, 4096, GGUF_GROUP);
+        let (packed, mut scales, x) = setup(rows, n_in, group);
+        scales[0] = 255;
+        scales[1] = 0;
+        scales[2] = 1;
+        scales[n_in / group - 1] = 255;
+        let mut raw = Vec::with_capacity(scales.len() * GGUF_BLOCK_BYTES);
+        for (interleaved, scale) in packed.chunks_exact(group / 2).zip(&scales) {
+            raw.push(*scale);
+            let half = group / 2;
+            for i in 0..half {
+                let (first, second) = (interleaved[i / 2], interleaved[(i + half) / 2]);
+                let shift = 4 * (i % 2);
+                raw.push(((first >> shift) & 0xf) | (((second >> shift) & 0xf) << 4));
+            }
+        }
+
+        let mut expected = vec![0.0; rows];
+        let mut got = vec![0.0; rows];
+        matvec_scalar(&mut expected, &x, &packed, &scales, n_in, rows, group);
+        matvec_gguf_scalar(&mut got, &x, &raw, n_in / group * GGUF_BLOCK_BYTES);
+        for (&a, &b) in expected.iter().zip(&got) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        matvec(&mut expected, &x, &packed, &scales, n_in, rows, group);
+        matvec_gguf(&mut got, &x, &raw);
+        for (&a, &b) in expected.iter().zip(&got) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
     }
 
     /// Zero weights must stay zero at any scale. This is the exponent-add trap: folding

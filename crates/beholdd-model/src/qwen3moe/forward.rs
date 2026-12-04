@@ -2512,7 +2512,7 @@ mod tests {
     #[test]
     #[ignore = "requires the local 0.6B dense Qwen3 Q8_0 checkpoint"]
     fn real_dense_qwen3_binds_and_has_a_stable_coherent_decode() -> Result<()> {
-        const MODEL: &str = "/home/execute/exec/ext/exairt/local/huggingface/hub/models--unsloth--Qwen3-0.6B-GGUF/snapshots/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q8_0.gguf";
+        const MODEL: &str = "/home/nathan/Desktop/exec-extra/exairt/local/huggingface/hub/models--unsloth--Qwen3-0.6B-GGUF/snapshots/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q8_0.gguf";
         let checkpoint = Gguf::open(MODEL)?;
         let tokenizer = crate::Qwen2Tokenizer::from_gguf(&checkpoint)?;
         let model = QwenModel::load(&checkpoint)?;

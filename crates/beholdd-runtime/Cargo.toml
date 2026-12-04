@@ -13,8 +13,12 @@ anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_yaml.workspace = true
+serde_json.workspace = true
 beholdd-core = { path = "../beholdd-core" }
 beholdd-format = { path = "../beholdd-format" }
 beholdd-model = { path = "../beholdd-model" }
 beholdd-memory = { path = "../beholdd-memory" }
 beholdd-backend = { path = "../beholdd-backend" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

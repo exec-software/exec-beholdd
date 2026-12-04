@@ -12,9 +12,21 @@ use serde::{Deserialize, Deserializer};
 pub const DEFAULT_RUNTIME_HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Strict YAML configuration for the native runtime.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
+    /// Optional Beholdd-owned media backend. Its process and job state belong to this server.
+    #[serde(default)]
+    pub video: Option<crate::video::VideoConfig>,
+    /// Optional image generation runtime with independent model and output ownership.
+    #[serde(default)]
+    pub image: Option<crate::image::ImageConfig>,
+    /// Optional owned audio generation architectures.
+    #[serde(default)]
+    pub audio: Option<crate::audio::AudioConfig>,
+    /// Optional hash-pinned PyTorch byte checkpoints.
+    #[serde(default)]
+    pub byte_models: Vec<crate::ByteModelConfig>,
     /// Models exposed by this process.
     #[serde(default)]
     pub models: Vec<ModelConfig>,
@@ -29,7 +41,11 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
+            video: None,
+            image: None,
+            audio: None,
             models: Vec::new(),
+            byte_models: Vec::new(),
             memory_budget_bytes: None,
             runtime_headroom_bytes: DEFAULT_RUNTIME_HEADROOM_BYTES,
         }
@@ -56,6 +72,18 @@ impl RuntimeConfig {
                 model.path = base.join(&model.path);
             }
         }
+        for model in &mut config.byte_models {
+            model.resolve_paths(base);
+        }
+        if let Some(video) = &mut config.video {
+            video.resolve_paths(base);
+        }
+        if let Some(image) = &mut config.image {
+            image.resolve_paths(base);
+        }
+        if let Some(audio) = &mut config.audio {
+            audio.resolve_paths(base);
+        }
         config.validate()?;
         Ok(config)
     }
@@ -67,6 +95,15 @@ impl RuntimeConfig {
 
     /// Validate values supplied programmatically as strictly as parsed YAML.
     pub fn validate(&self) -> Result<()> {
+        if let Some(video) = &self.video {
+            video.validate()?;
+        }
+        if let Some(image) = &self.image {
+            image.validate()?;
+        }
+        if let Some(audio) = &self.audio {
+            audio.validate()?;
+        }
         let mut ids = HashSet::new();
         ids.try_reserve(self.models.len())
             .context("reserving model-ID validation set")?;
@@ -88,6 +125,12 @@ impl RuntimeConfig {
                     "model {:?} uses resident weights, so all streaming cache limits must be zero",
                     model.id
                 );
+            }
+        }
+        for model in &self.byte_models {
+            model.validate()?;
+            if !ids.insert(model.id.as_str()) {
+                bail!("duplicate model id {:?}", model.id);
             }
         }
         Ok(())

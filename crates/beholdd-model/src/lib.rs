@@ -18,7 +18,9 @@
 #![warn(missing_docs)]
 
 pub mod artifact;
+pub mod deepseek4;
 pub mod execution;
+pub mod laguna;
 /// MiMo-V2 family (`mimo2`): hybrid sliding-window/full attention with sinks, asymmetric
 /// key/value head widths, a split RoPE schedule and sigmoid expert routing. See ADR-0002.
 pub mod mimo2;

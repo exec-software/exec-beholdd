@@ -17,6 +17,7 @@ use beholdd_format::gguf::{Gguf, Value};
 
 pub mod block;
 pub mod oracle;
+pub mod streamed;
 
 /// What binding needs from a checkpoint: its architecture tag, its architecture-scoped
 /// metadata, and the shape of the embedding.
@@ -159,6 +160,26 @@ pub const ARCHITECTURE: &str = "mimo2";
 /// `expert_gating_func = 2` is sigmoid. Softmax (1) is the Qwen core's and is not this.
 const GATING_SIGMOID: u64 = 2;
 
+/// Logical cache payload format used by the MiMo capacity estimate.
+#[derive(Debug, Clone, Copy)]
+pub enum KvStorage {
+    /// The current reference cache uses f32.
+    F32,
+    /// Half-precision cache candidate.
+    F16,
+    /// GGML Q8_0 cache candidate, including one f16 scale for every 32 samples.
+    Q8_0,
+}
+
+/// Per-sequence KV payload, excluding scratch and allocator overhead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvFootprint {
+    /// Cache bytes in full-attention layers.
+    pub full: u64,
+    /// Cache bytes in sliding-window layers.
+    pub sliding: u64,
+}
+
 impl Config {
     /// Read from GGUF metadata. Every semantic hyperparameter is required: a MiMo
     /// checkpoint that omits one is not a MiMo checkpoint we can execute, and guessing a
@@ -192,7 +213,9 @@ impl Config {
         let value_head_dim = need_usize("attention.value_length")?;
         let rope_dim = need_usize("rope.dimension_count")?;
         if rope_dim > key_head_dim {
-            bail!("{arch}.rope.dimension_count={rope_dim} exceeds the {key_head_dim}-wide key head");
+            bail!(
+                "{arch}.rope.dimension_count={rope_dim} exceeds the {key_head_dim}-wide key head"
+            );
         }
         if rope_dim % 2 != 0 {
             bail!("{arch}.rope.dimension_count={rope_dim} is odd; rotation takes pairs");
@@ -216,7 +239,11 @@ impl Config {
                 }
                 Ok(Block {
                     // The pattern marks sliding-window blocks with 1 and full blocks with 0.
-                    attention: if windowed == 1 { Attention::SlidingWindow } else { Attention::Full },
+                    attention: if windowed == 1 {
+                        Attention::SlidingWindow
+                    } else {
+                        Attention::Full
+                    },
                     n_kv_heads,
                     ffn: ffn_of(g, index)?,
                     sink: g.has_tensor(&format!("blk.{index}.attn_sinks.weight")),
@@ -235,12 +262,12 @@ impl Config {
 
         // Honoured when stated, assumed when not, and refused when it disagrees with the
         // only behaviour implemented. See `Config::norm_topk`.
-        let norm_topk = match g.kv("expert_weights_norm").and_then(|v| v.as_u64()) {
-            Some(0) => bail!(
-                "{arch}.expert_weights_norm=0 asks for unnormalised routing weights, which \
-                 this loader does not implement"
-            ),
-            _ => true,
+        let norm_topk = match g.kv("expert_weights_norm") {
+            None | Some(Value::Bool(true)) => true,
+            Some(value) if value.as_u64() == Some(1) => true,
+            Some(value) => {
+                bail!("{arch}.expert_weights_norm={value:?} does not request normalized routing")
+            }
         };
 
         let gating = need("expert_gating_func")?;
@@ -287,21 +314,92 @@ impl Config {
         self.blocks.len()
     }
 
+    /// Estimate the payload needed at a position count supported by this checkpoint.
+    ///
+    /// Sliding layers never accumulate more than the window. Half precision and Q8_0 here are
+    /// estimates for candidate GPU caches, not formats implemented by the f32 reference path.
+    pub fn kv_footprint(&self, positions: usize, storage: KvStorage) -> Result<KvFootprint> {
+        let mut report = KvFootprint {
+            full: 0,
+            sliding: 0,
+        };
+        for (block, bytes) in self.blocks.iter().zip(self.kv_layers(positions, storage)?) {
+            let total = match block.attention {
+                Attention::Full => &mut report.full,
+                Attention::SlidingWindow => &mut report.sliding,
+            };
+            *total = total
+                .checked_add(bytes)
+                .context("MiMo KV total size overflow")?;
+        }
+        Ok(report)
+    }
+
+    /// One sequence's KV payload in model block order.
+    pub fn kv_layers(&self, positions: usize, storage: KvStorage) -> Result<Vec<u64>> {
+        anyhow::ensure!(
+            positions <= self.context,
+            "MiMo context limit {} reached",
+            self.context
+        );
+        anyhow::ensure!(
+            self.window > 0 && self.key_head_dim > 0 && self.value_head_dim > 0,
+            "MiMo attention shapes must be nonzero"
+        );
+        let head_bytes = match storage {
+            KvStorage::F32 | KvStorage::F16 => {
+                let size = if matches!(storage, KvStorage::F32) {
+                    4
+                } else {
+                    2
+                };
+                self.key_head_dim
+                    .checked_add(self.value_head_dim)
+                    .and_then(|n| n.checked_mul(size))
+            }
+            KvStorage::Q8_0 => {
+                // Size K and V separately. A quantization block cannot span their boundary.
+                self.key_head_dim
+                    .div_ceil(32)
+                    .checked_add(self.value_head_dim.div_ceil(32))
+                    .and_then(|n| n.checked_mul(34))
+            }
+        }
+        .context("MiMo KV head size overflow")? as u64;
+        self.blocks
+            .iter()
+            .map(|block| {
+                let retained = match block.attention {
+                    Attention::Full => positions,
+                    Attention::SlidingWindow => positions.min(self.window),
+                };
+                (retained as u64)
+                    .checked_mul(block.n_kv_heads as u64)
+                    .and_then(|n| n.checked_mul(head_bytes))
+                    .context("MiMo KV layer size overflow")
+            })
+            .collect()
+    }
+
     /// Query heads sharing each key/value pair in `layer`.
     pub fn group(&self, layer: usize) -> Result<usize> {
-        let block = self
-            .blocks
-            .get(layer)
-            .with_context(|| format!("layer {layer} is past the {} in this model", self.blocks.len()))?;
+        let block = self.blocks.get(layer).with_context(|| {
+            format!(
+                "layer {layer} is past the {} in this model",
+                self.blocks.len()
+            )
+        })?;
         Ok(self.n_heads / block.n_kv_heads)
     }
 
     /// The RoPE base `layer` rotates with. Sliding-window blocks use the shorter one.
     pub fn rope_base_for(&self, layer: usize) -> Result<f64> {
-        let block = self
-            .blocks
-            .get(layer)
-            .with_context(|| format!("layer {layer} is past the {} in this model", self.blocks.len()))?;
+        let block = self.blocks.get(layer).with_context(|| {
+            format!(
+                "layer {layer} is past the {} in this model",
+                self.blocks.len()
+            )
+        })?;
         Ok(match block.attention {
             Attention::Full => self.rope_base,
             Attention::SlidingWindow => self.rope_base_swa,
@@ -332,7 +430,8 @@ fn per_layer(g: &impl Header, key: &str, n_layers: usize) -> Result<Vec<usize>> 
                 let raw = item
                     .as_u64()
                     .with_context(|| format!("mimo2.{key} holds a non-integer"))?;
-                usize::try_from(raw).with_context(|| format!("mimo2.{key}={raw} does not fit this host"))
+                usize::try_from(raw)
+                    .with_context(|| format!("mimo2.{key}={raw} does not fit this host"))
             })
             .collect::<Result<Vec<usize>>>()?,
         other => {
@@ -376,6 +475,11 @@ fn refuse_unimplemented(g: &impl Header) -> Result<()> {
     for key in UNIMPLEMENTED {
         if g.kv(key).is_some() {
             bail!("mimo2.{key} is present and this loader does not implement it yet");
+        }
+    }
+    if let Some(nextn) = g.kv("nextn_predict_layers") {
+        if nextn.as_u64() != Some(0) {
+            bail!("mimo2.nextn_predict_layers={nextn:?} requires MTP execution; bind the original text shards instead");
         }
     }
     Ok(())
@@ -447,7 +551,11 @@ mod tests {
             ("attention.head_count", Value::U(64)),
             (
                 "attention.head_count_kv",
-                Value::Arr((0..n_layers).map(|i| Value::U(if windowed(i) == 1 { 8 } else { 4 })).collect()),
+                Value::Arr(
+                    (0..n_layers)
+                        .map(|i| Value::U(if windowed(i) == 1 { 8 } else { 4 }))
+                        .collect(),
+                ),
             ),
             ("attention.key_length", Value::U(192)),
             ("attention.value_length", Value::U(128)),
@@ -474,7 +582,12 @@ mod tests {
         // other 47 route with a selection bias, and the 39 windowed blocks carry a sink.
         let mut tensors = BTreeSet::new();
         for i in 0..n_layers {
-            for suffix in ["attn_norm.weight", "attn_qkv.weight", "attn_output.weight", "ffn_norm.weight"] {
+            for suffix in [
+                "attn_norm.weight",
+                "attn_qkv.weight",
+                "attn_output.weight",
+                "ffn_norm.weight",
+            ] {
                 tensors.insert(format!("blk.{i}.{suffix}"));
             }
             if i == 0 {
@@ -496,7 +609,12 @@ mod tests {
                 tensors.insert(format!("blk.{i}.attn_sinks.weight"));
             }
         }
-        Fixture { arch: ARCHITECTURE.into(), meta, embedding: vec![4096, 152_576], tensors }
+        Fixture {
+            arch: ARCHITECTURE.into(),
+            meta,
+            embedding: vec![4096, 152_576],
+            tensors,
+        }
     }
 
     fn with(n_layers: usize, key: &str, value: Value) -> Fixture {
@@ -525,14 +643,21 @@ mod tests {
         // mistake this asserts against: it is the only dense block in the model.
         assert_eq!(
             cfg.blocks[0],
-            Block { attention: Attention::Full, n_kv_heads: 4, ffn: Ffn::Dense, sink: false }
+            Block {
+                attention: Attention::Full,
+                n_kv_heads: 4,
+                ffn: Ffn::Dense,
+                sink: false
+            }
         );
         assert_eq!(
             cfg.blocks[1],
             Block {
                 attention: Attention::SlidingWindow,
                 n_kv_heads: 8,
-                ffn: Ffn::Routed { selection_bias: true },
+                ffn: Ffn::Routed {
+                    selection_bias: true
+                },
                 sink: true,
             }
         );
@@ -542,7 +667,10 @@ mod tests {
             "the 39 windowed blocks carry a sink and the 9 full blocks do not"
         );
         assert_eq!(
-            cfg.blocks.iter().filter(|b| matches!(b.ffn, Ffn::Routed { .. })).count(),
+            cfg.blocks
+                .iter()
+                .filter(|b| matches!(b.ffn, Ffn::Routed { .. }))
+                .count(),
             47
         );
         assert_eq!(cfg.group(0).unwrap(), 16);
@@ -558,38 +686,64 @@ mod tests {
     fn a_uniform_scalar_describes_every_block() {
         let mut f = mimo(4);
         f.meta.insert("attention.head_count_kv".into(), Value::U(8));
-        f.meta.insert("attention.sliding_window_pattern".into(), Value::U(1));
+        f.meta
+            .insert("attention.sliding_window_pattern".into(), Value::U(1));
         let cfg = Config::from_header(&f).expect("a uniform checkpoint is still a checkpoint");
-        assert!(cfg.blocks.iter().all(|b| b.attention == Attention::SlidingWindow));
+        assert!(cfg
+            .blocks
+            .iter()
+            .all(|b| b.attention == Attention::SlidingWindow));
         assert!(cfg.blocks.iter().all(|b| b.n_kv_heads == 8));
     }
 
     #[test]
     fn a_per_layer_array_of_the_wrong_length_is_refused() {
-        let f = with(48, "attention.head_count_kv", Value::Arr(vec![Value::U(4); 47]));
+        let f = with(
+            48,
+            "attention.head_count_kv",
+            Value::Arr(vec![Value::U(4); 47]),
+        );
         let error = Config::from_header(&f).expect_err("47 blocks described for 48 must not bind");
-        assert!(format!("{error:#}").contains("describes 47 blocks"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("describes 47 blocks"),
+            "{error:#}"
+        );
     }
 
     #[test]
     fn softmax_routing_is_not_this_architecture() {
         let f = with(4, "expert_gating_func", Value::U(1));
         let error = Config::from_header(&f).expect_err("softmax gating must not bind as sigmoid");
-        assert!(format!("{error:#}").contains("expert_gating_func=1"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("expert_gating_func=1"),
+            "{error:#}"
+        );
     }
 
     #[test]
     fn heads_that_do_not_group_evenly_are_refused() {
-        let f = with(4, "attention.head_count_kv", Value::Arr(vec![Value::U(5); 4]));
-        let error = Config::from_header(&f).expect_err("64 query heads over 5 kv heads must not bind");
-        assert!(format!("{error:#}").contains("do not group evenly"), "{error:#}");
+        let f = with(
+            4,
+            "attention.head_count_kv",
+            Value::Arr(vec![Value::U(5); 4]),
+        );
+        let error =
+            Config::from_header(&f).expect_err("64 query heads over 5 kv heads must not bind");
+        assert!(
+            format!("{error:#}").contains("do not group evenly"),
+            "{error:#}"
+        );
     }
 
     #[test]
     fn rotating_more_than_the_head_is_refused() {
         let f = with(4, "rope.dimension_count", Value::U(256));
-        let error = Config::from_header(&f).expect_err("rotating 256 of a 192-wide head must not bind");
-        assert!(format!("{error:#}").contains("exceeds the 192-wide key head"), "{error:#}");
+        let error =
+            Config::from_header(&f).expect_err("rotating 256 of a 192-wide head must not bind");
+        assert!(
+            format!("{error:#}").contains("exceeds the 192-wide key head"),
+            "{error:#}"
+        );
     }
 
     #[test]
@@ -599,10 +753,10 @@ mod tests {
             "expert_shared_feed_forward_length",
             "expert_weights_scale",
             "attention.kv_lora_rank",
+            "nextn_predict_layers",
         ] {
             let f = with(4, key, Value::U(1));
-            let error = Config::from_header(&f)
-                .unwrap_err_or_else_panic(key);
+            let error = Config::from_header(&f).unwrap_err_or_else_panic(key);
             assert!(format!("{error:#}").contains(key), "{error:#}");
         }
     }
@@ -613,18 +767,32 @@ mod tests {
         // Absent, as it is in every MiMo GGUF: normalised, because the architecture is.
         assert!(Config::from_header(&mimo(4)).unwrap().norm_topk);
         // Stated: honoured.
-        assert!(Config::from_header(&with(4, "expert_weights_norm", Value::U(1))).unwrap().norm_topk);
-        // Stated false: refused, because unnormalised routing is not what this computes.
-        let error = Config::from_header(&with(4, "expert_weights_norm", Value::U(0)))
-            .expect_err("unnormalised routing must not bind as normalised");
-        assert!(format!("{error:#}").contains("expert_weights_norm=0"), "{error:#}");
+        assert!(
+            Config::from_header(&with(4, "expert_weights_norm", Value::U(1)))
+                .unwrap()
+                .norm_topk
+        );
+        assert!(
+            Config::from_header(&with(4, "expert_weights_norm", Value::Bool(true)))
+                .unwrap()
+                .norm_topk
+        );
+        for invalid in [Value::U(0), Value::Bool(false), Value::Str("true".into())] {
+            let error = Config::from_header(&with(4, "expert_weights_norm", invalid))
+                .expect_err("unsupported routing must not bind as normalised");
+            assert!(
+                format!("{error:#}").contains("expert_weights_norm="),
+                "{error:#}"
+            );
+        }
     }
 
     #[test]
     fn a_missing_hyperparameter_is_an_error_not_a_default() {
         let mut f = mimo(4);
         f.meta.remove("attention.value_scale");
-        let error = Config::from_header(&f).expect_err("a missing value scale must not default to 1.0");
+        let error =
+            Config::from_header(&f).expect_err("a missing value scale must not default to 1.0");
         assert!(format!("{error:#}").contains("value_scale"), "{error:#}");
     }
 
@@ -638,14 +806,18 @@ mod tests {
 
         let f = with(4, "expert_group_count", Value::U(8));
         let error = Config::from_header(&f).expect_err("8 routing groups must not bind as none");
-        assert!(format!("{error:#}").contains("expert_group_count=8"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("expert_group_count=8"),
+            "{error:#}"
+        );
     }
 
     #[test]
     fn a_block_with_no_feed_forward_is_refused() {
         let mut f = mimo(4);
         f.tensors.remove("blk.2.ffn_gate_inp.weight");
-        let error = Config::from_header(&f).expect_err("a block with no feed-forward must not bind");
+        let error =
+            Config::from_header(&f).expect_err("a block with no feed-forward must not bind");
         assert!(format!("{error:#}").contains("block 2"), "{error:#}");
     }
 
@@ -654,7 +826,10 @@ mod tests {
         let mut f = mimo(4);
         f.tensors.insert("blk.2.ffn_gate.weight".into());
         let error = Config::from_header(&f).expect_err("a block cannot be both and be executed");
-        assert!(format!("{error:#}").contains("both a router and a dense"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("both a router and a dense"),
+            "{error:#}"
+        );
     }
 
     #[test]
@@ -664,8 +839,18 @@ mod tests {
         let mut f = mimo(4);
         f.tensors.remove("blk.3.exp_probs_b.bias");
         let cfg = Config::from_header(&f).expect("a router without a bias is still a router");
-        assert_eq!(cfg.blocks[2].ffn, Ffn::Routed { selection_bias: true });
-        assert_eq!(cfg.blocks[3].ffn, Ffn::Routed { selection_bias: false });
+        assert_eq!(
+            cfg.blocks[2].ffn,
+            Ffn::Routed {
+                selection_bias: true
+            }
+        );
+        assert_eq!(
+            cfg.blocks[3].ffn,
+            Ffn::Routed {
+                selection_bias: false
+            }
+        );
     }
 
     /// `expect_err` with a message naming the metadata key, so a regression says which

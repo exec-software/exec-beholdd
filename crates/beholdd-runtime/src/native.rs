@@ -683,7 +683,7 @@ mod tests {
     #[test]
     #[ignore = "requires the local 0.6B dense Qwen3 Q8_0 checkpoint"]
     fn real_dense_qwen3_routes_through_the_native_runtime() -> Result<()> {
-        const MODEL: &str = "/home/execute/exec/ext/exairt/local/huggingface/hub/models--unsloth--Qwen3-0.6B-GGUF/snapshots/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q8_0.gguf";
+        const MODEL: &str = "/home/nathan/Desktop/exec-extra/exairt/local/huggingface/hub/models--unsloth--Qwen3-0.6B-GGUF/snapshots/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q8_0.gguf";
         let mut model = ModelConfig::new("qwen3-0.6b", MODEL);
         model.weight_mode = beholdd_model::execution::WeightMode::Resident;
         model.memory_budget_bytes = Some(2_000_000_000);
@@ -691,8 +691,8 @@ mod tests {
         model.allow_unsafe_storage = true;
         let runtime = NativeRuntime::new(RuntimeConfig {
             models: vec![model],
-            memory_budget_bytes: None,
             runtime_headroom_bytes: 0,
+            ..RuntimeConfig::default()
         })?;
 
         let mut chunks = Vec::new();
@@ -1129,6 +1129,9 @@ mod tests {
             models: vec![model],
             memory_budget_bytes: None,
             runtime_headroom_bytes: 0,
+            video: None,
+            image: None,
+            audio: None,
         })
         .unwrap();
         assert_eq!(

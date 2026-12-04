@@ -7,7 +7,11 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+mod audio;
+mod image;
+mod inference_metrics;
 mod protocol;
+mod video;
 
 #[cfg(test)]
 mod tests;
@@ -25,6 +29,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use beholdd_runtime::audio::AudioJobs;
+use beholdd_runtime::image::ImageJobs;
+use beholdd_runtime::video::VideoJobs;
 use beholdd_runtime::{
     FinishReason as RuntimeFinishReason, GenerateRequest, Generation, InferenceRuntime,
     ModelCapabilities, ModelCompatibility, UnloadError,
@@ -36,8 +43,9 @@ use tokio::sync::{mpsc, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 
+use inference_metrics::InferenceMetrics;
 use protocol::{
-    normalize_message_content, render_prompt, translate_output, ChatRequest, ProtocolError,
+    normalize_message_content, render_byte_prompt, render_prompt, translate_output, ChatRequest, ProtocolError,
     ToolDefinition, TranslatedOutput, DEFAULT_MAX_TOKENS, MAX_TOKENS,
 };
 
@@ -56,19 +64,57 @@ const TOOL_MARKERS: &[&str] = &[
 struct AppState {
     runtime: Arc<dyn InferenceRuntime>,
     admission: Arc<Semaphore>,
+    video: Option<Arc<VideoJobs>>,
+    image: Option<Arc<ImageJobs>>,
+    audio: Option<Arc<AudioJobs>>,
 }
 
 /// Build the OpenAI-compatible application around an inference runtime.
 pub fn router(runtime: Arc<dyn InferenceRuntime>) -> Router {
+    router_with_video(runtime, None)
+}
+
+/// Build HTTP with an optional, separately configured video job runtime.
+///
+/// Video models have their own discovery route and never enter the chat model list.
+pub fn router_with_video(
+    runtime: Arc<dyn InferenceRuntime>,
+    video: Option<Arc<VideoJobs>>,
+) -> Router {
+    router_with_media(runtime, video, None)
+}
+
+/// Build HTTP with separately configured video and image job runtimes.
+pub fn router_with_media(
+    runtime: Arc<dyn InferenceRuntime>,
+    video: Option<Arc<VideoJobs>>,
+    image: Option<Arc<ImageJobs>>,
+) -> Router {
+    router_with_audio(runtime, video, image, None)
+}
+
+/// Build HTTP with owned audio, image and video queues.
+pub fn router_with_audio(
+    runtime: Arc<dyn InferenceRuntime>,
+    video: Option<Arc<VideoJobs>>,
+    image: Option<Arc<ImageJobs>>,
+    audio: Option<Arc<AudioJobs>>,
+) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/v1/beholdd/info", get(runtime_info))
         .route("/v1/models", get(models))
         .route("/v1/models/:id/unload", post(unload_model))
         .route("/v1/chat/completions", post(chat_completions))
+        .merge(video::routes())
+        .merge(image::routes())
+        .merge(audio::routes())
         .with_state(AppState {
             runtime,
             admission: Arc::new(Semaphore::new(1)),
+            video,
+            image,
+            audio,
         })
 }
 
@@ -77,7 +123,39 @@ pub async fn serve(
     listener: TcpListener,
     runtime: Arc<dyn InferenceRuntime>,
 ) -> anyhow::Result<()> {
-    axum::serve(listener, router(runtime))
+    serve_with_video(listener, runtime, None).await
+}
+
+/// Serve HTTP with video jobs whose lifecycle remains owned by the caller.
+pub async fn serve_with_video(
+    listener: TcpListener,
+    runtime: Arc<dyn InferenceRuntime>,
+    video: Option<Arc<VideoJobs>>,
+) -> anyhow::Result<()> {
+    serve_with_media(listener, runtime, video, None).await
+}
+
+/// Serve HTTP while the caller owns both media queues and their shutdown.
+pub async fn serve_with_media(
+    listener: TcpListener,
+    runtime: Arc<dyn InferenceRuntime>,
+    video: Option<Arc<VideoJobs>>,
+    image: Option<Arc<ImageJobs>>,
+) -> anyhow::Result<()> {
+    axum::serve(listener, router_with_media(runtime, video, image))
+        .await
+        .context("beholdd HTTP server stopped unexpectedly")
+}
+
+/// Serve all configured media architectures.
+pub async fn serve_with_audio(
+    listener: TcpListener,
+    runtime: Arc<dyn InferenceRuntime>,
+    video: Option<Arc<VideoJobs>>,
+    image: Option<Arc<ImageJobs>>,
+    audio: Option<Arc<AudioJobs>>,
+) -> anyhow::Result<()> {
+    axum::serve(listener, router_with_audio(runtime, video, image, audio))
         .await
         .context("beholdd HTTP server stopped unexpectedly")
 }
@@ -97,6 +175,11 @@ async fn runtime_info(State(state): State<AppState>) -> Json<Value> {
         "architectures": descriptor.architectures,
         "model_formats": descriptor.model_formats,
         "operations": descriptor.operations,
+        "audio": state.audio.as_ref().map(|audio| audio.descriptor()).unwrap_or_else(|| json!({"enabled":false})),
+        "image": state.image.as_ref().map(|image| image.descriptor())
+            .unwrap_or_else(|| json!({"enabled": false})),
+        "video": state.video.as_ref().map(|video| video.descriptor())
+            .unwrap_or_else(|| json!({"enabled": false})),
     }))
 }
 
@@ -145,7 +228,7 @@ async fn models(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
                     ("compatible", vec!["completion"])
                 }
             };
-            json!({
+            let mut entry = json!({
                 "id": model.id,
                 "object": "model",
                 "created": 0,
@@ -153,7 +236,15 @@ async fn models(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
                 "loaded": model.loaded,
                 "compatibility": compatibility,
                 "capabilities": capabilities,
-            })
+            });
+            if let Some(profile) = state.runtime.model_profile(&model.id) {
+                entry["display_name"] = json!(profile.display_name);
+                entry["context_length"] = json!(profile.context_bytes);
+                entry["tokenizer_unit"] = json!("byte");
+                entry["max_output_bytes"] = json!(profile.max_output_bytes);
+                entry["checkpoint_sha256"] = json!(profile.checkpoint_sha256);
+            }
+            entry
         })
         .collect::<Vec<_>>();
     Ok(Json(json!({"object": "list", "data": data})))
@@ -168,15 +259,27 @@ async fn chat_completions(
     normalize_message_content(&mut request.messages, &request.model)
         .map_err(ApiError::request_protocol)?;
     let tools = request.tools.unwrap_or_default();
-    let prompt = render_prompt(&request.messages, &tools).map_err(ApiError::request_protocol)?;
+    let profile = state.runtime.model_profile(&request.model);
+    let prompt = if profile.is_some() {
+        render_byte_prompt(&request.messages, &tools)
+    } else {
+        render_prompt(&request.messages, &tools)
+    }
+    .map_err(ApiError::request_protocol)?;
     let max_new_tokens = request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+    let response_id = next_response_id();
+    let created = unix_timestamp();
+    let metrics = profile.and_then(|profile| {
+        InferenceMetrics::new(
+            profile, &response_id, created, &request.model, prompt.len(),
+            request.stream, &request.messages, tools.len(),
+        )
+    });
     let generation_request = GenerateRequest {
         model: request.model.clone(),
         prompt,
         max_new_tokens,
     };
-    let response_id = next_response_id();
-    let created = unix_timestamp();
 
     if request.stream {
         Ok(streaming_response(
@@ -187,6 +290,7 @@ async fn chat_completions(
             tools,
             response_id,
             created,
+            metrics,
         ))
     } else {
         nonstream_response(
@@ -197,6 +301,7 @@ async fn chat_completions(
             tools,
             response_id,
             created,
+            metrics,
         )
         .await
     }
@@ -250,6 +355,7 @@ async fn nonstream_response(
     tools: Vec<ToolDefinition>,
     response_id: String,
     created: u64,
+    mut metrics: Option<InferenceMetrics>,
 ) -> Result<Response, ApiError> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let mut cancel_on_drop = CancelOnDrop::new(cancelled.clone());
@@ -288,6 +394,9 @@ async fn nonstream_response(
     let translated =
         translate_output(&generation.text, &tools).map_err(ApiError::generated_protocol)?;
     let finish_reason = finish_reason(&generation, &translated);
+    if let Some(metrics) = &mut metrics {
+        metrics.finish(&generation, finish_reason, translated.tool_calls.len());
+    }
     let tool_calls = translated
         .tool_calls
         .iter()
@@ -363,6 +472,7 @@ fn streaming_response(
     tools: Vec<ToolDefinition>,
     response_id: String,
     created: u64,
+    mut metrics: Option<InferenceMetrics>,
 ) -> Response {
     let (sender, receiver) = mpsc::channel::<Event>(STREAM_QUEUE);
     let role = chunk_event(
@@ -409,6 +519,7 @@ fn streaming_response(
                     &response_id,
                     created,
                     &model,
+                    metrics.as_mut(),
                 );
             } else {
                 stream_tool_generation(
@@ -419,6 +530,7 @@ fn streaming_response(
                     &response_id,
                     created,
                     &model,
+                    metrics.as_mut(),
                 );
             }
         });
@@ -450,6 +562,7 @@ fn stream_text_generation(
     response_id: &str,
     created: u64,
     model: &str,
+    metrics: Option<&mut InferenceMetrics>,
 ) {
     let callback_sender = sender.clone();
     let control_sender = sender.clone();
@@ -499,6 +612,9 @@ fn stream_text_generation(
                 ));
             }
             let finish = runtime_finish_reason(generation.finish_reason);
+            if let Some(metrics) = metrics {
+                metrics.finish(&generation, finish, 0);
+            }
             let _ = sender.blocking_send(chunk_event(
                 response_id,
                 created,
@@ -522,6 +638,7 @@ fn stream_tool_generation(
     response_id: &str,
     created: u64,
     model: &str,
+    metrics: Option<&mut InferenceMetrics>,
 ) {
     let cancellation = sender.clone();
     let control_cancellation = cancellation.clone();
@@ -579,6 +696,9 @@ fn stream_tool_generation(
                     ));
                 }
                 let finish = finish_reason(&generation, &translated);
+                if let Some(metrics) = metrics {
+                    metrics.finish(&generation, finish, translated.tool_calls.len());
+                }
                 let _ = sender.blocking_send(chunk_event(
                     response_id,
                     created,
@@ -645,8 +765,11 @@ fn runtime_finish_reason(reason: RuntimeFinishReason) -> &'static str {
 }
 
 fn next_response_id() -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     format!(
-        "chatcmpl-beholdd-{}",
+        "chatcmpl-beholdd-{:x}-{}-{}",
+        now.as_nanos(),
+        std::process::id(),
         REQUEST_ID.fetch_add(1, Ordering::Relaxed)
     )
 }

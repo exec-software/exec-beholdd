@@ -34,7 +34,7 @@
 //! vecops calls elsewhere in this file (rmsnorm, softmax, rope) are untouched.
 
 use beholdd_format::GgmlType;
-use beholdd_kernel::{bf16, fp8, kquant, mxfp4, vecops};
+use beholdd_kernel::{bf16, fp8, iquant, kquant, mxfp4, vecops};
 
 use crate::{AttentionConfig, Device, DeviceError, IncrementalAttentionConfig, RopeLayout, Weight};
 
@@ -124,6 +124,10 @@ impl Cpu {
             12 => kquant::q4_k::dequant(w.bytes, out),
             13 => kquant::q5_k::dequant(w.bytes, out),
             14 => kquant::q6_k::dequant(w.bytes, out),
+            17 => iquant::iq2_xs::dequant(w.bytes, out),
+            18 => iquant::iq3_xxs::dequant(w.bytes, out),
+            21 => iquant::iq3_s::dequant(w.bytes, out),
+            23 => iquant::iq4_xs::dequant(w.bytes, out),
             _ => return Err(self.unsupported(w)),
         }
         Ok(())
@@ -266,29 +270,28 @@ impl Cpu {
         });
     }
 
-    /// Fused Q8_0 decode and dot product for a contiguous row range.
-    fn q8_0_dot_row_range(
+    /// Fused decode and dot product for a contiguous packed row range.
+    fn packed_dot_row_range(
         y: &mut [f32],
         x: &[f32],
         packed: &[u8],
         row_bytes: usize,
         scale: f32,
         accumulate: bool,
+        dot: impl Fn(&[u8], &[f32]) -> f32,
     ) {
         for (out, row) in y.iter_mut().zip(packed.chunks_exact(row_bytes)) {
-            let acc = kquant::q8_0::dot(row, x);
+            let result = dot(row, x) * scale;
             if accumulate {
-                *out += acc * scale;
+                *out += result;
             } else {
-                *out = acc * scale;
+                *out = result;
             }
         }
     }
 
-    /// Row-parallel fused Q8_0 matvec. Each worker decodes only the packed rows it owns,
-    /// eliminating the full `rows * cols * sizeof(f32)` scratch allocation and making
-    /// decode part of the same row-parallel region as the dot product.
-    fn q8_0_dot_rows(
+    /// Row-parallel packed matvec. Each worker decodes only its own rows.
+    fn packed_dot_rows(
         y: &mut [f32],
         x: &[f32],
         packed: &[u8],
@@ -296,11 +299,12 @@ impl Cpu {
         scale: f32,
         accumulate: bool,
         threads: usize,
+        dot: impl Fn(&[u8], &[f32]) -> f32 + Copy + Send,
     ) {
         let rows = y.len();
         let threads = threads.clamp(1, rows.max(1));
         if threads <= 1 {
-            Self::q8_0_dot_row_range(y, x, packed, row_bytes, scale, accumulate);
+            Self::packed_dot_row_range(y, x, packed, row_bytes, scale, accumulate, dot);
             return;
         }
 
@@ -315,78 +319,18 @@ impl Cpu {
                 y_rest = y_next;
                 packed_rest = packed_next;
                 scope.spawn(move || {
-                    Self::q8_0_dot_row_range(
+                    Self::packed_dot_row_range(
                         y_chunk,
                         x,
                         packed_chunk,
                         row_bytes,
                         scale,
                         accumulate,
+                        dot,
                     );
                 });
             }
-            Self::q8_0_dot_row_range(y_rest, x, packed_rest, row_bytes, scale, accumulate);
-        });
-    }
-
-    /// Fused BF16 decode and dot product for a contiguous row range.
-    fn bf16_dot_row_range(
-        y: &mut [f32],
-        x: &[f32],
-        packed: &[u8],
-        row_bytes: usize,
-        scale: f32,
-        accumulate: bool,
-    ) {
-        for (out, row) in y.iter_mut().zip(packed.chunks_exact(row_bytes)) {
-            let acc = bf16::dot_bytes(x, row);
-            if accumulate {
-                *out += acc * scale;
-            } else {
-                *out = acc * scale;
-            }
-        }
-    }
-
-    /// Row-parallel fused BF16 matvec over the packed little-endian GGUF bytes.
-    fn bf16_dot_rows(
-        y: &mut [f32],
-        x: &[f32],
-        packed: &[u8],
-        row_bytes: usize,
-        scale: f32,
-        accumulate: bool,
-        threads: usize,
-    ) {
-        let rows = y.len();
-        let threads = threads.clamp(1, rows.max(1));
-        if threads <= 1 {
-            Self::bf16_dot_row_range(y, x, packed, row_bytes, scale, accumulate);
-            return;
-        }
-
-        let base = rows / threads;
-        let extra = rows % threads;
-        std::thread::scope(|scope| {
-            let (mut y_rest, mut packed_rest) = (y, packed);
-            for chunk in 0..threads - 1 {
-                let take = base + usize::from(chunk < extra);
-                let (y_chunk, y_next) = y_rest.split_at_mut(take);
-                let (packed_chunk, packed_next) = packed_rest.split_at(take * row_bytes);
-                y_rest = y_next;
-                packed_rest = packed_next;
-                scope.spawn(move || {
-                    Self::bf16_dot_row_range(
-                        y_chunk,
-                        x,
-                        packed_chunk,
-                        row_bytes,
-                        scale,
-                        accumulate,
-                    );
-                });
-            }
-            Self::bf16_dot_row_range(y_rest, x, packed_rest, row_bytes, scale, accumulate);
+            Self::packed_dot_row_range(y_rest, x, packed_rest, row_bytes, scale, accumulate, dot);
         });
     }
 
@@ -451,28 +395,22 @@ impl Cpu {
             return Ok(());
         }
 
-        // Q8_0 is the selected native-v2 checkpoint's format. Decode it inside each
-        // row's dot product: this preserves the reference operation order while avoiding
-        // an allocation and two full passes over a 4x larger f32 matrix.
-        if w.kind.0 == 8 {
-            let blocks_per_row = w.cols / kquant::q8_0::ELEMS;
-            let row_bytes = blocks_per_row
-                .checked_mul(kquant::q8_0::BYTES)
-                .ok_or_else(|| DeviceError::Shape("Q8_0 row byte count overflows".into()))?;
-            Self::q8_0_dot_rows(y, x, w.bytes, row_bytes, scale, accumulate, threads);
-            return Ok(());
-        }
-
-        // BF16 is already the native compute fidelity the caller asked for. Widen each
-        // value in-register as its row is consumed instead of materialising an f32 copy
-        // of the complete matrix. This removes the expanded matrix's four-byte write
-        // and four-byte read, plus four bytes of transient allocation per parameter.
-        if w.kind.0 == 30 {
-            let row_bytes = w
-                .cols
-                .checked_mul(2)
-                .ok_or_else(|| DeviceError::Shape("BF16 row byte count overflows".into()))?;
-            Self::bf16_dot_rows(y, x, w.bytes, row_bytes, scale, accumulate, threads);
+        // Use block-sized decode scratch instead of expanding a whole expert matrix.
+        // All packed kernels reduce in reference order, independent of worker count.
+        let dot: Option<fn(&[u8], &[f32]) -> f32> = match w.kind.0 {
+            8 => Some(kquant::q8_0::dot),
+            17 => Some(iquant::iq2_xs::dot),
+            18 => Some(iquant::iq3_xxs::dot),
+            21 => Some(iquant::iq3_s::dot),
+            23 => Some(iquant::iq4_xs::dot),
+            30 => Some(|row, x| bf16::dot_bytes(x, row)),
+            _ => None,
+        };
+        if let Some(dot) = dot {
+            if w.rows > 0 {
+                let row_bytes = w.bytes.len() / w.rows;
+                Self::packed_dot_rows(y, x, w.bytes, row_bytes, scale, accumulate, threads, dot);
+            }
             return Ok(());
         }
 
@@ -1072,10 +1010,10 @@ mod tests {
     fn an_undecodable_format_is_refused_by_name() {
         let cpu = Cpu::new();
         let bytes = vec![0u8; 256];
-        // 23 = IQ4_XS, deliberately not implemented.
+        // 16 = IQ2_XXS, deliberately not implemented.
         let w = Weight {
             bytes: &bytes,
-            kind: GgmlType(23),
+            kind: GgmlType(16),
             rows: 1,
             cols: 256,
         };
@@ -1084,7 +1022,7 @@ mod tests {
         let e = cpu.matvec(&mut y, &vec![0.0; 256], &w).unwrap_err();
         let msg = e.to_string();
         assert!(msg.contains("cpu"), "must name the device: {msg}");
-        assert!(msg.contains("IQ4_XS"), "must name the format: {msg}");
+        assert!(msg.contains("IQ2_XXS"), "must name the format: {msg}");
     }
 
     #[test]
@@ -1274,6 +1212,53 @@ mod tests {
     }
 
     #[test]
+    fn importance_quantized_matvec_preserves_reference_reduction() {
+        let cpu = Cpu::new();
+        let (rows, cols) = (31, 2 * iquant::BLOCK_VALUES);
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.113).sin()).collect();
+        for (kind, block_bytes) in [
+            (17, iquant::iq2_xs::BLOCK_BYTES),
+            (18, iquant::iq3_xxs::BLOCK_BYTES),
+            (21, iquant::iq3_s::BLOCK_BYTES),
+            (23, iquant::iq4_xs::BLOCK_BYTES),
+        ] {
+            let mut bytes: Vec<_> = (0..rows * 2 * block_bytes)
+                .map(|i| ((i * 37 + i / 71) & 255) as u8)
+                .collect();
+            for (i, block) in bytes.chunks_exact_mut(block_bytes).enumerate() {
+                block[..2].copy_from_slice(&(0x2800 + i as u16).to_le_bytes());
+            }
+            let weight = Weight {
+                bytes: &bytes,
+                kind: GgmlType(kind),
+                rows,
+                cols,
+            };
+            let mut dense = vec![0.0; rows * cols];
+            cpu.dequantize(&mut dense, &weight).unwrap();
+            let mut expected = vec![2.0; rows];
+            Cpu::dot_rows(&mut expected, &x, &dense, cols, 0.3, true, 1);
+
+            for threads in [1, 3, 8] {
+                let mut actual = vec![2.0; rows];
+                cpu.matvec_add_with_threads(&mut actual, &x, &weight, 0.3, threads)
+                    .unwrap();
+                assert!(actual
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+            let malformed = Weight {
+                bytes: &bytes[..bytes.len() - 1],
+                ..weight
+            };
+            let mut output = vec![2.0; rows];
+            assert!(cpu.matvec(&mut output, &x, &malformed).is_err());
+            assert_eq!(output, vec![2.0; rows]);
+        }
+    }
+
+    #[test]
     fn fused_q8_refuses_truncated_storage_without_touching_output() {
         let cpu = Cpu::new();
         let bytes = q8_row(0.5, &[1i8; 32]);
@@ -1357,10 +1342,10 @@ mod tests {
     #[test]
     fn supports_reports_the_formats_we_actually_decode() {
         let cpu = Cpu::new();
-        for code in [0u32, 1, 8, 12, 13, 14, 30] {
+        for code in [0u32, 1, 8, 12, 13, 14, 17, 18, 21, 23, 30] {
             assert!(cpu.supports(GgmlType(code)), "should support {code}");
         }
-        for code in [23u32, 16, 9999] {
+        for code in [16u32, 9999] {
             assert!(!cpu.supports(GgmlType(code)), "should refuse {code}");
         }
     }

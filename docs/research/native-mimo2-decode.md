@@ -100,3 +100,43 @@ matvec is a scalar loop, every block is re-read from disk, and each routed posit
 attention twice so the router can be asked which experts to fetch before fetching them.
 
 Remaining: G5 (MTP drafting).
+
+## Packed reference follow-up
+
+**Date:** 2026-12-02. The CPU text reference now advances attention once per routed token.
+The router hands the original expert ID and normalized weight to the expert reader. That reader
+keeps a bounded cache of packed MXFP4 experts and operates directly on the split-nibble GGUF
+bytes. Vocabulary output is read in batches of 128 Q8_0 rows, and decode retains the new residual
+while the per-layer KV holds the prior positions.
+
+Sliding attention uses a ring of 128 positions per layer. The absolute RoPE position still
+advances with the sequence, and the dot-product and value accumulation visit the live window in
+chronological order. The existing f64 oracle retains all positions and agrees across several ring
+wraps. The streamed expert hook also agrees bit for bit with resident f32 routing on the fixture.
+
+The five-token prompt above was rerun on the exact two-shard MXFP4 release
+[`a5d1269`](https://huggingface.co/ggml-org/MiMo-V2.6-Flash-RL-GGUF/tree/a5d1269fdcf9c3346934411f700038e9cd9d5102).
+Both shards matched SHA-256. All eight token IDs, ranks, and log probabilities matched the earlier
+scalar result to four printed decimal places. The CPU path took 56.2 seconds to prefill and produce
+the initial prediction, then 20.3 seconds for the next prediction. The reference run peaked at
+1.5 GiB of cgroup memory and used no swap. The 236.9-second result above is a historical baseline.
+
+The subsequent direct-read kernel matches the repacked kernel bit for bit on both scalar and
+AVX-512F paths. In 31 synthetic runs per shape on one pinned Ryzen AI Max+ PRO 395 CPU core,
+median matvec time was 0.431 ms for a 2,048 by 4,096 plane and 0.435 ms for a 4,096 by 2,048
+plane. This is 1.22 to 1.25 times the speed of the previous matvec with an already repacked
+buffer and about 14 times the speed including repacking. These timings cover arithmetic and
+layout conversion in memory. They exclude checkpoint reads and whole-model decode.
+
+The checkpoint's packed non-expert tensors occupy 6.06 GiB. Its full expert bank occupies
+149.81 GiB and the selected expert matrices account for up to 4.68 GiB per token before reuse. A
+resident trunk fits much more easily than the expert bank. Serving speed will depend on placing
+hot experts on fast memory and coalescing cold expert reads across the tokens in a prefill batch.
+For one sequence at 1,048,576 positions, the 9 global layers and 39 sliding layers need 45.05 GiB
+with f32 KV, 22.52 GiB with a candidate f16 cache, or 11.97 GiB with a candidate Q8_0 cache. These
+figures exclude allocation and compute overhead. The reference only implements f32 KV.
+
+Use the original text checkpoint for this reference. A merged draft bundle cannot relabel a shard
+without also updating the declared split layout. The loader checks every shard's split declaration
+and refuses an MTP-enabled header until native draft execution supports its projection layout.
+Native HTTP serving, HAG execution and long-context accuracy are still separate qualification gates.
