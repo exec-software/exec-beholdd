@@ -3,7 +3,7 @@
 
 The destination is always this Beholdd checkout's vendor/exec-hag directory.
 --check performs no writes. The source must be an explicitly supplied HAG Git
-checkout, not the unrelated historical exec-bog/crates/exec-hag package.
+checkout, not a nested crate or an unrelated package with the same name.
 """
 
 from __future__ import annotations
@@ -26,14 +26,25 @@ FILES = (
     "Cargo.toml",
     "Cargo.lock",
     "LICENSE",
-    "README.md",
+    # Upstream's governance documents are deliberately not vendored: they describe
+    # how to contribute to HAG, not how this snapshot builds, and a frozen copy of
+    # someone else's README only goes stale. Source, headers, licence and notices
+    # are what a vendored snapshot owes its readers.
+    "VERSION",
+    ".gitleaks.toml",
     "thirdparty.md",
+    "include/exec_hag.h",
+    "docs/development.md",
+    "docs/publication.md",
     "docs/native-backend.md",
     "docs/native-probe.md",
     "docs/native-compute.md",
     "docs/exact-inference.md",
     "examples/native_probe.rs",
+    "scripts/check_public_tree.py",
+    "tools/audit_secrets.py",
     "src/lib.rs",
+    "src/capi.rs",
     "src/budget.rs",
     "src/linux.rs",
     "src/linux/uapi.rs",
