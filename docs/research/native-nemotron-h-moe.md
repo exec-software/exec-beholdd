@@ -34,7 +34,7 @@ are part of the fixture; a mutable branch name or model label is not enough.
 
 On 2026-09-19, files with exactly those names and sizes were present under
 `/mnt/weights/lmstudio-community/NVIDIA-Nemotron-3-Super-120B-A12B-GGUF/`. That mount is
-the read-only CIFS share `//executesoftware.com/weights`, so it is deliberately unsafe
+the read-only CIFS share `//releases.example.invalid/weights`, so it is deliberately unsafe
 storage under beholdd's normal preflight policy. Size equality is not an integrity check:
 the local share copies have not yet been rehashed against the LFS digests above.
 
