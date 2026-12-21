@@ -16,6 +16,9 @@ test-fault-injection = ["beholdd-memory/test-fault-injection"]
 [dependencies]
 anyhow.workspace = true
 sha2 = "=0.10.9"
+png = "=0.18.1"
+zune-core = { version = "=0.5.5", features = ["std"] }
+zune-jpeg = { version = "=0.5.17", default-features = false, features = ["std"] }
 thiserror.workspace = true
 serde.workspace = true
 serde_yaml.workspace = true

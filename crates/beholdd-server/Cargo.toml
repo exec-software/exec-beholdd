@@ -13,6 +13,7 @@ hag-native = ["beholdd-runtime/hag-native"]
 
 [dependencies]
 anyhow.workspace = true
+base64 = "=0.22.1"
 thiserror.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
