@@ -38,6 +38,7 @@ use beholdd_core::ggml_block_geometry;
 use beholdd_format::{gguf::Value, CheckpointId, Gguf, GgufTensor};
 
 mod forward;
+pub(crate) use forward::{greedy_token, rope_at, rope_frequencies};
 mod recorded_attention;
 mod recorded_ffn;
 mod recorded_model;

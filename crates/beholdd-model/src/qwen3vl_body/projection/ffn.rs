@@ -134,7 +134,7 @@ fn project(
     Ok(())
 }
 
-fn check_row(
+pub(in crate::qwen3vl_body) fn check_row(
     device: &dyn ExecutionDevice,
     checker: &mut FiniteCheck,
     row: &F32TensorView,
@@ -166,7 +166,7 @@ fn check_row(
     Ok(())
 }
 
-fn activate(
+pub(in crate::qwen3vl_body) fn activate(
     device: &dyn ExecutionDevice,
     gate: &F32TensorView,
     up: &F32TensorView,

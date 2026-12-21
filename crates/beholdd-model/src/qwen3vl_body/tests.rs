@@ -1,6 +1,8 @@
 //! One dense synthetic block exercises the complete streaming path without
 //! granting a reduced checkpoint access to the public 8B profile.
 
+mod resident;
+
 use super::*;
 use crate::GenerationFinishReason;
 use beholdd_backend::{cpu::Cpu, execution::CpuExecutionDevice};
@@ -13,6 +15,10 @@ use std::{
 };
 
 fn checkpoint() -> Result<Gguf> {
+    checkpoint_with_context(16)
+}
+
+fn checkpoint_with_context(context: u32) -> Result<Gguf> {
     fn string(bytes: &mut Vec<u8>, value: &str) {
         bytes.extend((value.len() as u64).to_le_bytes());
         bytes.extend(value.as_bytes());
@@ -32,7 +38,7 @@ fn checkpoint() -> Result<Gguf> {
         ("attention.key_length", 256),
         ("attention.value_length", 256),
         ("feed_forward_length", 256),
-        ("context_length", 16),
+        ("context_length", context),
     ] {
         string(&mut header, &format!("qwen3.{key}"));
         header.extend(4u32.to_le_bytes());

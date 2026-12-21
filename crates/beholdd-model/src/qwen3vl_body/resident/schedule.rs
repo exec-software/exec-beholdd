@@ -1,0 +1,158 @@
+//! Header-only resource planning for the Qwen3VlProbe queue. Payload totals
+//! exclude command-buffer transfers and driver-private allocations.
+use super::*;
+use beholdd_backend::hag::native_execution::{
+    NativeExecutionConfig, NativeExecutionProfile, NativeExecutionStats, NativeRecordingFootprint,
+};
+
+const PROFILE: NativeExecutionProfile = NativeExecutionProfile::Qwen3VlProbe;
+
+impl ResidentPlan {
+    /// Capacities and peak simultaneous recordings for this exact graph.
+    /// Every recording retires before the next one. A single grouped attention
+    /// command lowers to three dispatches per query head and position.
+    pub fn hag_requirements(&self) -> Result<(NativeExecutionConfig, NativeRecordingFootprint)> {
+        let spec = PROFILE
+            .finite_check_spec()
+            .context("missing resident HAG finite checker")?;
+        self.check_spec(spec)?;
+        let memory = self.memory();
+        let width = self.text.prefill.tokens().min(self.capacity);
+        let dispatches = (3 * self.shape.heads * width) as u64;
+        let config = NativeExecutionConfig {
+            weight_capacity_bytes: memory.packed_bytes.try_into()?,
+            tensor_capacity_bytes: memory.tensor_bytes.try_into()?,
+            auxiliary_capacity_bytes: self.auxiliary_bytes(self.capacity).try_into()?,
+        };
+        config.allocation_bytes_for_profile(PROFILE)?;
+        let footprint = NativeRecordingFootprint {
+            batches: 1,
+            dispatches,
+            weight_allocations: 1,
+            // Shared scratch, shared KV, norm storage and the status packet.
+            tensor_allocations: 4,
+            auxiliary_allocations: 2,
+            retained_allocation_references: 6,
+            max_batch_commands: 1,
+            max_batch_dispatches: dispatches,
+            ..Default::default()
+        };
+        Ok((config, footprint))
+    }
+
+    fn auxiliary_bytes(&self, end: usize) -> usize {
+        // Both weighted RMS and a scaled residual require scratch plus a
+        // four-byte scalar. Attention reserves scores, probabilities, up to
+        // four alignment bytes and one scale.
+        (4 * self.shape.dim + 4).max(12 * end + 8)
+    }
+
+    /// Expected cumulative native counters for one fresh request. Sample zero
+    /// describes the prepared graph before any prompt evaluation. Subsequent
+    /// snapshots cover the prompt and exactly samples - 1 cached evaluations.
+    pub fn hag_expected(
+        &self,
+        charge: u64,
+        prompt: usize,
+        samples: usize,
+    ) -> Result<NativeExecutionStats> {
+        let (config, _) = self.hag_requirements()?;
+        ensure!(
+            charge == config.allocation_bytes_for_profile(PROFILE)?,
+            "wrong resident HAG charge"
+        );
+        let evaluated = prompt
+            .checked_add(samples.saturating_sub(1))
+            .context("resident evaluation length overflow")?;
+        ensure!(
+            prompt > 0 && evaluated <= self.capacity,
+            "invalid resident evaluation length"
+        );
+        let spec = PROFILE
+            .finite_check_spec()
+            .context("missing resident HAG finite checker")?;
+        let live = self.memory().tensor_bytes;
+        let mut receipt = NativeExecutionStats {
+            allocation_bytes: charge,
+            tensor_live_bytes: live,
+            tensor_peak_bytes: live,
+            host_write_bytes: live - CHECKER_BYTES
+                + self.norm_bytes()
+                + spec.initialization_write_bytes,
+            ..Default::default()
+        };
+        if samples == 0 {
+            return Ok(receipt);
+        }
+        let s = self.shape;
+        let mut remaining = prompt;
+        let mut chunks = 0u64;
+        let mut attention_bytes = 0u64;
+        while remaining > 0 {
+            remaining -= chunk_width(remaining, self.text.prefill.tokens());
+            chunks += 1;
+            attention_bytes += (12 * (prompt - remaining) + 8) as u64;
+        }
+        for end in prompt + 1..=evaluated {
+            chunks += 1;
+            attention_bytes += (12 * end + 8) as u64;
+        }
+        let n = evaluated as u64;
+        let samples = samples as u64;
+        let layers = self.text.layers.len() as u64;
+        let d = s.dim as u64;
+        let h = s.head_dim as u64;
+        let heads = (s.heads + s.kv_heads) as u64;
+        let embed = self.text.embedding.row_bytes() as u64;
+        let head = self.text.head.geometry();
+        let body = self.text.body_cost();
+        let packed = (body.packed_bytes - embed) * chunks
+            + n * embed
+            + samples * head.row_range(0..head.rows())?.nbytes();
+        let packed_commands = n * body.tiles + samples * self.text.head.tiles() as u64;
+        let residual_tiles = self
+            .text
+            .layers
+            .iter()
+            .map(|l| {
+                l.output.rows().div_ceil(l.output.tile_rows())
+                    + l.down.rows().div_ceil(l.down.tile_rows())
+            })
+            .sum::<usize>() as u64;
+        let rms = n * layers * (2 + heads) + samples;
+        let rotate = n * layers * heads;
+        let swiglu = n * layers * s.ff.div_ceil(SWIGLU_SLICE) as u64;
+        // One embedding check per chunk, eight attention and five FFN
+        // validations per layer and one final normalization per sampled row.
+        let checks = chunks * (1 + 13 * layers) + samples;
+        let single = packed_commands + rms + rotate + swiglu;
+        receipt.logical_submissions = single + chunks * layers + checks * spec.logical_submissions;
+        receipt.dispatch_count = single
+            + rms
+            + n * residual_tiles
+            + 3 * n * layers * s.heads as u64
+            + checks * spec.physical_dispatches;
+        receipt.dispatch_attempts = receipt.dispatch_count;
+        receipt.weight_peak_bytes = self.memory().packed_bytes;
+        receipt.auxiliary_peak_bytes = self.auxiliary_bytes(evaluated) as u64;
+        receipt.uploaded_weight_bytes = packed;
+        // Poison the embedding, seven attention destinations, three FFN
+        // destinations and the two final projection views. Scaled adds use
+        // the previous hidden row as their read/write destination.
+        let poison = 4
+            * (n * (d + layers * (5 * d + 3 * s.kv() as u64 + 2 * s.ff as u64))
+                + samples * (d + s.vocab as u64));
+        let rms_workspace = 4 * (n * layers * (2 * d + heads * h) + samples * d + rms);
+        let residual_workspace = 4 * n * (2 * d * layers + residual_tiles);
+        receipt.host_write_bytes += packed
+            + poison
+            + n * (4 * h + 4)
+            + rms_workspace
+            + residual_workspace
+            + attention_bytes * layers
+            + 4 * swiglu
+            + checks * spec.pending_write_bytes;
+        receipt.host_read_bytes = 4 * samples * s.vocab as u64 + checks * spec.status_read_bytes;
+        Ok(receipt)
+    }
+}

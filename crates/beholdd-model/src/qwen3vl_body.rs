@@ -1,10 +1,13 @@
 //! Development-only Qwen3-VL-8B text execution with streamed packed weights.
 //!
 //! All 254 language matrices use one caller-selected execution device. The
-//! host owns normalization, rotary positions, attention, KV, residuals and
-//! sampling. SwiGLU runs on the host unless device FFN execution is selected.
+//! hybrid schedules keep attention, KV, normalization and residuals on the
+//! host with optional device SwiGLU. The resident schedule keeps the entire
+//! transformer and KV on the device. Sampling stays on the host in all cases.
 //! A device error is terminal for the current request.
 mod projection;
+mod resident;
+pub use resident::{PreparedResident, ResidentPlan, ResidentStats};
 
 use anyhow::{ensure, Context, Result};
 use beholdd_backend::execution::{ExecutionDevice, FiniteCheck};
@@ -27,11 +30,11 @@ use projection::Projection;
 pub struct TextMemory {
     /// Peak packed weight arena, reusing one tile across operations.
     pub packed_bytes: u64,
-    /// Head, optional checker and temporary activation views at peak.
+    /// Peak device tensors, including any resident KV, norms and checker.
     pub tensor_bytes: u64,
     /// One live returned weight slice.
     pub source_tile_bytes: u64,
-    /// Private readback, poison and any concurrent finite-check scratch.
+    /// Private row, poison and concurrent checker or attention scratch.
     pub host_row_bytes: u64,
 }
 

@@ -2,7 +2,7 @@
 //! body binder checks the exact role and shape of each matrix. This primitive
 //! bounds all allocations and publishes only complete, finite output rows.
 
-mod ffn;
+pub(super) mod ffn;
 pub(super) use ffn::feed_forward;
 
 use anyhow::{ensure, Context, Result};
@@ -23,7 +23,7 @@ const LIMITS: ReadLimits = ReadLimits {
 
 #[derive(Debug, Clone)]
 pub(super) struct Projection {
-    plan: PackedRowPlan,
+    pub(super) plan: PackedRowPlan,
     checkpoint: CheckpointId,
     kind: GgmlType,
 }

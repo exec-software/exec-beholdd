@@ -871,7 +871,7 @@ impl Qwen3Moe {
         })
     }
 
-    fn with_prefetch_cleanup<T>(
+    pub(crate) fn with_prefetch_cleanup<T>(
         weights: &dyn WeightSource,
         operation: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
@@ -2208,7 +2208,7 @@ fn copy_slice<T: Copy>(values: &[T], label: &str) -> Result<Vec<T>> {
     Ok(copy)
 }
 
-fn greedy_token(logits: &[f32]) -> Result<u32> {
+pub(crate) fn greedy_token(logits: &[f32]) -> Result<u32> {
     let (&first, rest) = logits
         .split_first()
         .context("cannot select a token from empty logits")?;
@@ -2230,7 +2230,7 @@ fn greedy_token(logits: &[f32]) -> Result<u32> {
     u32::try_from(best_index).context("selected token ID does not fit u32")
 }
 
-fn rope_frequencies(theta: f64, dim: usize) -> Result<Vec<f64>> {
+pub(crate) fn rope_frequencies(theta: f64, dim: usize) -> Result<Vec<f64>> {
     let half = dim / 2;
     let mut frequencies = reserved_vec(half, "RoPE frequencies")?;
     for index in 0..half {
@@ -2239,7 +2239,12 @@ fn rope_frequencies(theta: f64, dim: usize) -> Result<Vec<f64>> {
     Ok(frequencies)
 }
 
-fn rope_at(frequencies: &[f64], position: usize, cos: &mut [f32], sin: &mut [f32]) -> Result<()> {
+pub(crate) fn rope_at(
+    frequencies: &[f64],
+    position: usize,
+    cos: &mut [f32],
+    sin: &mut [f32],
+) -> Result<()> {
     if cos.len() != frequencies.len() || sin.len() != frequencies.len() {
         bail!(
             "RoPE table shape mismatch: {} frequencies, {} cosine values, {} sine values",
