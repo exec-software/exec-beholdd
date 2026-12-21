@@ -1,4 +1,4 @@
-//! Development only. Run one explicit Qwen3-VL-8B head or text schedule under
+//! Development only. Run an explicit Qwen3-VL-8B head, text or still-image schedule under
 //! external memory, thermal and lifetime supervision. No discovery, fallback,
 //! serving registration or whole-graph qualification. See docs/qwen3vl-hag-coverage.md.
 
@@ -11,6 +11,7 @@ mod hag_qwen3vl_head_probe {
     mod blocks;
     mod resident;
     mod scores;
+    mod vision;
     use std::{
         ffi::{OsStr, OsString},
         fs,
@@ -43,9 +44,9 @@ mod hag_qwen3vl_head_probe {
     use serde_json::{json, Value};
 
     const USAGE: &str = "usage: hag_qwen3vl_head_probe --native|--native-text /dev/dri/renderDNNN streamed|resident TEXT PROJECTOR\n\
-    hag_qwen3vl_head_probe --cpu-blocks|--cpu-ffn|--cpu-resident TEXT PROJECTOR\n\
+    hag_qwen3vl_head_probe --cpu-blocks|--cpu-ffn|--cpu-resident|--cpu-vision TEXT PROJECTOR\n\
     hag_qwen3vl_head_probe --native-blocks /dev/dri/renderDNNN TEXT PROJECTOR\n\
-    hag_qwen3vl_head_probe --native-ffn|--native-resident /dev/dri/renderDNNN TEXT PROJECTOR --atol A --rtol R\n\
+    hag_qwen3vl_head_probe --native-ffn|--native-resident|--native-vision /dev/dri/renderDNNN TEXT PROJECTOR --atol A --rtol R\n\
     Use absolute paths and finite tolerances in 0..=1.";
     const PROFILE: NativeExecutionProfile = NativeExecutionProfile::Qwen35Probe;
     const MIB: u64 = 1 << 20;
@@ -285,6 +286,12 @@ mod hag_qwen3vl_head_probe {
     pub fn run() -> Result<Value> {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         let trace = std::env::var_os("HAG_TRACE_SUBMISSION");
+        if matches!(
+            args.first().and_then(|arg| arg.to_str()),
+            Some("--cpu-vision" | "--native-vision")
+        ) {
+            return vision::run(&args, trace.as_deref());
+        }
         if matches!(
             args.first().and_then(|arg| arg.to_str()),
             Some("--cpu-resident" | "--native-resident")

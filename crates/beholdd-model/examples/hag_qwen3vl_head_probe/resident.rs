@@ -3,7 +3,10 @@
 //! Only explicit native execution can request a non-bitwise score comparison.
 
 use super::*;
-use beholdd_backend::execution::CpuExecutionDevice;
+use beholdd_backend::{
+    execution::CpuExecutionDevice, hag::native_execution::NativeExecutionConfig,
+};
+use beholdd_model::qwen3vl_vision::encoder::VisionFeatures;
 use beholdd_model::{
     qwen3vl_body::{ResidentPlan, ResidentStats, TextMemory, TextPlan},
     DecodeOutput, GenerationFinishReason,
@@ -23,23 +26,32 @@ const MEMORY: TextMemory = TextMemory {
     host_row_bytes: SCORES + 262_144,
 };
 
-struct Target {
+pub(super) struct Target {
     node: PathBuf,
     minor: u8,
-    tolerance: Tolerance,
+    pub(super) tolerance: Tolerance,
 }
 
-struct Inputs {
-    text: PathBuf,
-    projector: PathBuf,
-    native: Option<Target>,
+pub(super) struct Inputs {
+    pub(super) text: PathBuf,
+    pub(super) projector: PathBuf,
+    pub(super) native: Option<Target>,
 }
 
 fn inputs(args: &[OsString], trace: Option<&OsStr>) -> Result<Inputs> {
+    parse_modes(args, trace, "--cpu-resident", "--native-resident")
+}
+
+pub(super) fn parse_modes(
+    args: &[OsString],
+    trace: Option<&OsStr>,
+    cpu: &str,
+    gpu: &str,
+) -> Result<Inputs> {
     let (text, projector, native) = match args {
-        [mode, text, projector] if mode == "--cpu-resident" => (text, projector, None),
+        [mode, text, projector] if mode == cpu => (text, projector, None),
         [mode, node, text, projector, a, atol, r, rtol]
-            if mode == "--native-resident" && a == "--atol" && r == "--rtol" =>
+            if mode == gpu && a == "--atol" && r == "--rtol" =>
         {
             (
                 text,
@@ -68,17 +80,31 @@ fn inputs(args: &[OsString], trace: Option<&OsStr>) -> Result<Inputs> {
 // prefill and after the single cached row. Only score rows and 256-byte
 // statuses are read back. No activation or cache payloads are transferred.
 fn schedule(plan: &ResidentPlan, charge: u64) -> Result<[NativeExecutionStats; 3]> {
-    let mut stages = [NativeExecutionStats::default(); 3];
-    for (n, submissions, dispatches, packed, writes, reads) in [
-        (0, 0, 0, 0, 4_221_988, 0),
-        (1, 13_622, 25_899, 4_791_452_160, 4_816_546_416, 728_064),
-        (2, 20_835, 39_233, 9_582_902_016, 9_618_813_832, 1_456_128),
-    ] {
-        stages[n] = plan.hag_expected(charge, PROMPT_IDS.len(), n)?;
+    pinned_stages(
+        charge,
+        MEMORY.tensor_bytes,
+        [
+            (0, 0, 0, 4_221_988, 0),
+            (13_622, 25_899, 4_791_452_160, 4_816_546_416, 728_064),
+            (20_835, 39_233, 9_582_902_016, 9_618_813_832, 1_456_128),
+        ],
+        |n| plan.hag_expected(charge, PROMPT_IDS.len(), n),
+    )
+}
+
+pub(super) fn pinned_stages(
+    charge: u64,
+    tensor_bytes: u64,
+    totals: [(u64, u64, u64, u64, u64); STEPS + 1],
+    planned: impl Fn(usize) -> Result<NativeExecutionStats>,
+) -> Result<[NativeExecutionStats; STEPS + 1]> {
+    let mut stages = [NativeExecutionStats::default(); STEPS + 1];
+    for (n, (submissions, dispatches, packed, writes, reads)) in totals.into_iter().enumerate() {
+        stages[n] = planned(n)?;
         let reference = NativeExecutionStats {
             allocation_bytes: charge,
-            tensor_live_bytes: MEMORY.tensor_bytes,
-            tensor_peak_bytes: MEMORY.tensor_bytes,
+            tensor_live_bytes: tensor_bytes,
+            tensor_peak_bytes: tensor_bytes,
             weight_peak_bytes: if n == 0 { 0 } else { TILE },
             auxiliary_peak_bytes: if n == 0 { 0 } else { 16_388 },
             uploaded_weight_bytes: packed,
@@ -120,13 +146,16 @@ fn completed() -> ResidentStats {
     }
 }
 
-struct Comparison<'a> {
-    model: &'a QwenModel,
-    source: &'a dyn beholdd_memory::WeightSource,
-    plan: &'a ResidentPlan,
-    baseline: &'a DecodeOutput,
-    stop: u32,
-    working: u64,
+pub(super) struct Comparison<'a> {
+    pub(super) model: &'a QwenModel,
+    pub(super) source: &'a dyn beholdd_memory::WeightSource,
+    pub(super) plan: &'a ResidentPlan,
+    pub(super) baseline: &'a DecodeOutput,
+    pub(super) stop: u32,
+    pub(super) working: u64,
+    pub(super) prompt: &'a [u32],
+    pub(super) features: Option<&'a VisionFeatures>,
+    pub(super) expected: ResidentStats,
 }
 
 impl Comparison<'_> {
@@ -138,7 +167,9 @@ impl Comparison<'_> {
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Value> {
         let start = Instant::now();
-        let mut prepared = self.plan.prepare(device, self.source, MEMORY, check)?;
+        let mut prepared = self
+            .plan
+            .prepare(device, self.source, self.plan.memory(), check)?;
         ensure!(
             prepared.stats() == ResidentStats::default(),
             "unexpected initial resident progress"
@@ -148,46 +179,62 @@ impl Comparison<'_> {
         let mut comparison = Scores::default();
         let mut delivered = Vec::with_capacity(STEPS);
         let mut timings = Vec::with_capacity(STEPS);
-        let result = prepared.generate_with_scores(
-            self.model,
-            &PROMPT_IDS,
-            STEPS,
-            &[self.stop],
-            self.working,
-            check,
-            |id| {
-                ensure!(
-                    id != self.stop
-                        && pending.take() == Some(id)
-                        && self.baseline.generated.get(delivered.len()) == Some(&id),
-                    "resident token mismatch or callback out of order"
-                );
-                delivered.push(id);
-                Ok(())
-            },
-            |row| {
-                let step = timings.len();
-                ensure!(
-                    pending.get().is_none(),
-                    "new scores before prior token callback"
-                );
-                let reference = self
-                    .baseline
-                    .logits_for_step(step)
-                    .context("extra resident score row")?;
-                let id = comparison
-                    .observe(row, reference, tolerance)
-                    .with_context(|| format!("resident score row {step}"))?;
-                ensure!(
-                    self.baseline.generated[step] as usize == id,
-                    "reference winner mismatch"
-                );
-                check_queue(step + 1)?;
-                pending.set(Some(id as u32));
-                timings.push(start.elapsed().as_micros());
-                Ok(())
-            },
-        )?;
+        let emit = |id: u32| -> Result<()> {
+            ensure!(
+                id != self.stop
+                    && pending.take() == Some(id)
+                    && self.baseline.generated.get(delivered.len()) == Some(&id),
+                "resident token mismatch or callback out of order"
+            );
+            delivered.push(id);
+            Ok(())
+        };
+        let observe = |row: &[f32]| -> Result<()> {
+            let step = timings.len();
+            ensure!(
+                pending.get().is_none(),
+                "new scores before prior token callback"
+            );
+            let reference = self
+                .baseline
+                .logits_for_step(step)
+                .context("extra resident score row")?;
+            let id = comparison
+                .observe(row, reference, tolerance)
+                .with_context(|| format!("resident score row {step}"))?;
+            ensure!(
+                self.baseline.generated[step] as usize == id,
+                "reference winner mismatch"
+            );
+            check_queue(step + 1)?;
+            pending.set(Some(id as u32));
+            timings.push(start.elapsed().as_micros());
+            Ok(())
+        };
+        let result = if let Some(features) = self.features {
+            prepared.generate_image_with_scores(
+                self.model,
+                self.prompt,
+                features,
+                STEPS,
+                &[self.stop],
+                self.working,
+                check,
+                emit,
+                observe,
+            )?
+        } else {
+            prepared.generate_with_scores(
+                self.model,
+                self.prompt,
+                STEPS,
+                &[self.stop],
+                self.working,
+                check,
+                emit,
+                observe,
+            )?
+        };
         let stats = prepared.stats();
         drop(prepared);
         let stop = self
@@ -211,7 +258,7 @@ impl Comparison<'_> {
             "resident output length, callback sequence or termination differs"
         );
         ensure!(
-            stats == completed(),
+            stats == self.expected,
             "unexpected resident progress or visible KV suffix: {stats:?}"
         );
         let mut report = json!({
@@ -220,7 +267,7 @@ impl Comparison<'_> {
             "resident_generation_us":start.elapsed().as_micros(), "compared_score_rows":stats.score_rows,
             "evaluated_positions":stats.evaluated_positions, "completed_chunks":stats.completed_chunks,
             "finite_checks":stats.finite_checks, "kv_positions_after_generation":stats.kv_positions,
-            "kv_capacity":self.plan.capacity(), "kv_bytes":self.plan.kv_bytes(), "prefill_width":2,
+            "kv_capacity":self.plan.capacity(), "kv_bytes":self.plan.kv_bytes(), "prefill_width":if self.features.is_some() { 4 } else { 2 },
             "packed_read_bytes":stats.body.returned_read_bytes + stats.head.returned_read_bytes,
             "peak_packed_read_bytes":stats.body.peak_read_bytes.max(stats.head.peak_read_bytes),
             "body_distinct_tiles":stats.body.completed_tiles, "body_packed_submissions":stats.body.submission_attempts,
@@ -230,73 +277,105 @@ impl Comparison<'_> {
         Ok(report)
     }
 
-    fn native(
+    pub(super) fn compare(
         &self,
-        target: &Target,
-        config: beholdd_backend::hag::native_execution::NativeExecutionConfig,
-        stages: &[NativeExecutionStats; 3],
+        target: Option<&Target>,
+        config: NativeExecutionConfig,
+        stages: &[NativeExecutionStats; STEPS + 1],
+        ceiling: u64,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Value> {
+        let Some(target) = target else {
+            return self.execute(&CpuExecutionDevice::new(), None, |_| Ok(()), check);
+        };
         check()?;
+        let mut retired = stages[STEPS];
+        retired.tensor_live_bytes = 0;
+        let (mut report, counters) =
+            with_queue(target, VL, config, ceiling, retired, |device, budget| {
+                self.execute(
+                    device,
+                    Some(target.tolerance),
+                    |n| {
+                        ensure!(
+                            budget.current_bytes() == stages[n].allocation_bytes
+                                && device.stats()? == stages[n],
+                            "resident queue counters differ after {n} samples"
+                        );
+                        Ok(())
+                    },
+                    check,
+                )
+            })?;
+        report["native"] = counters;
+        Ok(report)
+    }
+}
+
+// A queue is private to one stage. Its device must drop, including on error,
+// before the next stage may open the same render node.
+pub(super) fn with_queue<T>(
+    target: &Target,
+    profile: NativeExecutionProfile,
+    config: NativeExecutionConfig,
+    ceiling: u64,
+    retired: NativeExecutionStats,
+    execute: impl FnOnce(&NativeExecutionDevice, &MemoryBudget) -> Result<T>,
+) -> Result<(T, Value)> {
+    let charge = config.allocation_bytes_for_profile(profile)?;
+    ensure!(
+        charge <= ceiling
+            && retired.allocation_bytes == charge
+            && retired.tensor_live_bytes == 0
+            && retired.weight_live_bytes == 0
+            && retired.auxiliary_live_bytes == 0,
+        "invalid {profile:?} retirement plan"
+    );
+    verify_node(&target.node, target.minor)?;
+    let budget = MemoryBudget::new(ceiling);
+    let result = (|| -> Result<(T, Value)> {
+        let device =
+            NativeExecutionDevice::open_with_profile(&target.node, &budget, config, profile)?;
         verify_node(&target.node, target.minor)?;
-        let charge = stages[0].allocation_bytes;
-        let budget = MemoryBudget::new(CEILING);
-        let result = (|| -> Result<Value> {
-            let device =
-                NativeExecutionDevice::open_with_profile(&target.node, &budget, config, VL)?;
-            verify_node(&target.node, target.minor)?;
-            ensure!(
-                device.profile() == VL
-                    && budget.current_bytes() == charge
-                    && device.stats()?
-                        == NativeExecutionStats {
-                            allocation_bytes: charge,
-                            ..Default::default()
-                        },
-                "unexpected fresh resident queue"
-            );
-            let mut report = self.execute(
-                &device,
-                Some(target.tolerance),
-                |n| {
-                    ensure!(
-                        budget.current_bytes() == charge && device.stats()? == stages[n],
-                        "resident queue counters differ after {n} samples"
-                    );
-                    Ok(())
-                },
-                check,
-            )?;
-            let mut retired = stages[STEPS];
-            retired.tensor_live_bytes = 0;
-            let stats = device.stats()?;
-            ensure!(
-                stats == retired && budget.current_bytes() == charge,
-                "resident graph did not retire cleanly"
-            );
-            report["native"] = json!({
-                "profile":format!("{VL:?}"), "render_node":target.node, "charge_bytes":charge,
-                "gpu_budget_bytes":CEILING, "weight_peak_bytes":stats.weight_peak_bytes,
+        ensure!(
+            device.profile() == profile
+                && budget.current_bytes() == charge
+                && device.stats()?
+                    == NativeExecutionStats {
+                        allocation_bytes: charge,
+                        ..Default::default()
+                    },
+            "unexpected fresh {profile:?} queue"
+        );
+        let value = execute(&device, &budget)?;
+        let stats = device.stats()?;
+        ensure!(
+            stats == retired && budget.current_bytes() == charge,
+            "{profile:?} did not retire cleanly: {stats:?}"
+        );
+        Ok((
+            value,
+            json!({
+                "profile":format!("{profile:?}"), "render_node":target.node, "charge_bytes":charge,
+                "gpu_budget_bytes":ceiling, "weight_peak_bytes":stats.weight_peak_bytes,
                 "tensor_peak_bytes":stats.tensor_peak_bytes, "auxiliary_peak_bytes":stats.auxiliary_peak_bytes,
                 "host_write_bytes":stats.host_write_bytes, "host_read_bytes":stats.host_read_bytes,
                 "uploaded_weight_bytes":stats.uploaded_weight_bytes, "fenced_dispatches":stats.dispatch_count,
                 "logical_submissions":stats.logical_submissions,
-            });
-            Ok(report)
-        })();
-        // The queue must release its entire charge on failure as well as success.
-        let retained = budget.current_bytes();
-        if retained != 0 {
-            let message = format!("resident cleanup retained {retained} bytes");
-            return match result {
-                Err(error) => Err(error.context(message)),
-                Ok(_) => anyhow::bail!(message),
-            };
-        }
-        let mut report = result?;
-        report["native"]["budget_after_drop_bytes"] = json!(retained);
-        Ok(report)
+            }),
+        ))
+    })();
+    let retained = budget.current_bytes();
+    if retained != 0 {
+        let message = format!("{profile:?} cleanup retained {retained} bytes");
+        return match result {
+            Err(error) => Err(error.context(message)),
+            Ok(_) => anyhow::bail!(message),
+        };
     }
+    let (value, mut counters) = result?;
+    counters["budget_after_drop_bytes"] = json!(retained);
+    Ok((value, counters))
 }
 
 pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
@@ -400,11 +479,12 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
         baseline: &baseline,
         stop,
         working,
+        prompt: &PROMPT_IDS,
+        features: None,
+        expected: completed(),
     };
-    let mut report = match &opts.native {
-        Some(target) => comparison.native(target, config, &stages, &mut check)?,
-        None => comparison.execute(&CpuExecutionDevice::new(), None, |_| Ok(()), &mut check)?,
-    };
+    let mut report =
+        comparison.compare(opts.native.as_ref(), config, &stages, CEILING, &mut check)?;
     ensure!(
         pair == identify()?,
         "checkpoint changed during resident comparison"
