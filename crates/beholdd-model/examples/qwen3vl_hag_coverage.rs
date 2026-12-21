@@ -10,21 +10,16 @@ use std::{collections::BTreeMap, path::PathBuf};
 use anyhow::{ensure, Context, Result};
 use beholdd_backend::{
     cpu::Cpu,
-    execution::{
-        CommandList, CpuExecutionDevice, ExecutionDevice, F32TensorView, LinearMode, RecordedBatch,
-    },
-    Weight,
+    execution::{CpuExecutionDevice, ExecutionDevice},
 };
 use beholdd_format::{Gguf, GgufTensor};
-use beholdd_memory::{
-    available_memory, check_checkpoint_storage, ResidentSource, StorageOverride, WeightAccess,
-    WeightSource,
-};
+use beholdd_memory::{available_memory, check_checkpoint_storage, ResidentSource, StorageOverride};
 use beholdd_model::{
     qwen35::{
-        recorded_weights::{PackedRowPlan, StreamStats},
+        recorded_weights::PackedRowPlan,
         weights::{self, ReadLimits},
     },
+    qwen3vl_head::{HeadPlan, HeadSchedule},
     qwen3vl_vision::Qwen3VlProjector,
     QwenModel,
 };
@@ -148,25 +143,9 @@ fn inventory(gguf: &Gguf, vision: bool) -> Result<Coverage> {
 // No queue is constructed here. The HAG cost API accounts for the embedded
 // library, command page, arena rounding and guards. No full-model fit claim.
 #[cfg(all(target_os = "linux", feature = "hag-native"))]
-fn queue_cost(peak: usize, tensors: usize, weights: u64) -> Result<Value> {
-    use beholdd_backend::hag::native_execution::{
-        NativeExecutionConfig, NativeExecutionProfile, NativeRecordingFootprint,
-    };
-    let config = NativeExecutionConfig {
-        weight_capacity_bytes: u32::try_from(peak.next_multiple_of(4))?,
-        tensor_capacity_bytes: u32::try_from(tensors)?,
-        auxiliary_capacity_bytes: 4096,
-    };
-    let recording = NativeRecordingFootprint {
-        batches: 1,
-        dispatches: weights,
-        weight_allocations: weights,
-        tensor_allocations: 2,
-        retained_allocation_references: weights + 2,
-        max_batch_commands: weights,
-        max_batch_dispatches: weights,
-        ..Default::default()
-    };
+fn queue_cost(plan: &HeadPlan, schedule: HeadSchedule) -> Result<Value> {
+    use beholdd_backend::hag::native_execution::NativeExecutionProfile;
+    let (config, recording) = plan.hag_requirements(schedule)?;
     Ok(json!({
         "weight_arena_bytes": config.weight_capacity_bytes,
         "tensor_arena_bytes": config.tensor_capacity_bytes,
@@ -177,59 +156,8 @@ fn queue_cost(peak: usize, tensors: usize, weights: u64) -> Result<Value> {
 }
 
 #[cfg(not(all(target_os = "linux", feature = "hag-native")))]
-fn queue_cost(_: usize, _: usize, _: u64) -> Result<Value> {
+fn queue_cost(_: &HeadPlan, _: HeadSchedule) -> Result<Value> {
     Ok(json!({"unavailable": "build on Linux with --features hag-native for the queue charge"}))
-}
-
-fn head_plan(tensor: &GgufTensor) -> Result<PackedRowPlan> {
-    let plan = PackedRowPlan::new(tensor, LIMITS)?;
-    ensure!(
-        plan.rows() <= LIMITS.decoded_bytes / 4,
-        "oversized head output"
-    );
-    ensure!(
-        plan.row_range(0..plan.rows())?.nbytes() == tensor.nbytes(),
-        "head range mismatch"
-    );
-    Ok(plan)
-}
-
-// Each command retains its prepared tile. The runner can reuse this batch
-// after changing the input, with no source access between tokens.
-fn record_resident(
-    device: &dyn ExecutionDevice,
-    source: &dyn WeightSource,
-    head: &GgufTensor,
-    plan: &PackedRowPlan,
-    x: &F32TensorView,
-    y: &F32TensorView,
-) -> Result<RecordedBatch> {
-    let mut commands = CommandList::new();
-    let mut uploaded = 0;
-    for first in (0..plan.rows()).step_by(plan.tile_rows()) {
-        let end = (first + plan.tile_rows()).min(plan.rows());
-        let range = plan.row_range(first..end)?;
-        let tile = source.load_range(&range, WeightAccess::Cyclic)?;
-        let packed = device.upload_weight(&Weight {
-            bytes: tile.bytes(),
-            kind: head.kind(),
-            rows: end - first,
-            cols: plan.cols(),
-        })?;
-        uploaded += packed.byte_len() as u64;
-        let weight = device.prepare_weight(&packed)?;
-        commands.linear(
-            &y.view(first, end - first)?,
-            x,
-            &weight,
-            LinearMode::Overwrite,
-        )?;
-    }
-    ensure!(
-        uploaded == head.nbytes(),
-        "resident head upload size differs"
-    );
-    Ok(device.record(&commands)?)
 }
 
 fn matching(actual: &[f32], expected: &[f32]) -> bool {
@@ -240,41 +168,36 @@ fn matching(actual: &[f32], expected: &[f32]) -> bool {
             .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits())
 }
 
-fn rehearse(gguf: &Gguf, head: &GgufTensor, plan: &PackedRowPlan) -> Result<Value> {
+fn rehearse(gguf: &Gguf, head: &GgufTensor, plan: &HeadPlan) -> Result<Value> {
+    let rows = plan.geometry();
     ensure!(
         available_memory()?.effective_available_bytes() >= head.nbytes() + (512 << 20),
         "resident CPU rehearsal needs one packed head plus 512 MiB headroom"
     );
     let source = ResidentSource::new(gguf);
-    let input: Vec<f32> = (0..plan.cols())
+    let input: Vec<f32> = (0..rows.cols())
         .map(|i| ((i * 37 + 11) % 257) as f32 / 128.0 - 1.0)
         .collect();
     let device = CpuExecutionDevice::new();
-    let x = device.upload_f32(&input)?;
-    let y = device.upload_f32(&vec![f32::NAN; plan.rows()])?;
-    let mut stats = StreamStats::default();
-    plan.execute_rows(
+    let mut streamed = plan.prepare_streamed(
         &device,
         &source,
-        0..plan.rows(),
-        &x.full_view(),
-        &y.full_view(),
-        LinearMode::Overwrite,
-        &mut stats,
+        plan.memory(HeadSchedule::Streamed),
         &mut || Ok(()),
     )?;
-    let tiles = plan.rows().div_ceil(plan.tile_rows()) as u64;
+    let actual = streamed.project(&input, &mut || Ok(()))?;
+    let stats = streamed.stats();
+    drop(streamed);
+    let tiles = plan.tiles() as u64;
     ensure!(
         stats.completed_tiles == tiles
             && stats.submission_attempts == tiles
             && stats.read_attempts == tiles
-            && stats.peak_read_bytes == plan.peak_read_bytes() as u64
+            && stats.peak_read_bytes == rows.peak_read_bytes() as u64
             && stats.returned_read_bytes == head.nbytes()
             && stats.uploaded_bytes == head.nbytes(),
         "recorded head did not follow its exact tile plan"
     );
-    let mut actual = vec![0.0; plan.rows()];
-    device.read_f32(&y.full_view(), &mut actual)?;
     // The two paths share CPU arithmetic. Deliberately use a different
     // partition to catch misplaced or omitted rows in the command schedule.
     let expected = weights::matvec(
@@ -289,10 +212,20 @@ fn rehearse(gguf: &Gguf, head: &GgufTensor, plan: &PackedRowPlan) -> Result<Valu
         matching(&actual, &expected),
         "streamed and direct CPU head results differ"
     );
-    let resident = record_resident(&device, &source, head, plan, &x.full_view(), &y.full_view())?;
+    let mut resident = plan.prepare_resident(
+        &device,
+        &source,
+        plan.memory(HeadSchedule::Resident),
+        &mut || Ok(()),
+    )?;
+    let prepared = resident.stats();
     ensure!(
-        resident.len() as u64 == tiles,
-        "resident tile count differs"
+        prepared.read_attempts == tiles
+            && prepared.uploaded_bytes == head.nbytes()
+            && prepared.returned_read_bytes == head.nbytes()
+            && prepared.peak_read_bytes == rows.peak_read_bytes() as u64
+            && prepared.submission_attempts == 0,
+        "resident tile preparation differs"
     );
     let changed = input.iter().map(|v| -0.5 * v).collect::<Vec<_>>();
     let second = weights::matvec(
@@ -308,16 +241,20 @@ fn rehearse(gguf: &Gguf, head: &GgufTensor, plan: &PackedRowPlan) -> Result<Valu
         "head is insensitive to the changed input, cannot check replay"
     );
     for (values, reference) in [(&input, &expected), (&changed, &second)] {
-        device.write_f32(&x.full_view(), values)?;
-        actual.fill(f32::NAN);
-        device.write_f32(&y.full_view(), &actual)?;
-        device.wait(&device.submit(&resident)?)?;
-        device.read_f32(&y.full_view(), &mut actual)?;
+        let actual = resident.project(values, &mut || Ok(()))?;
         ensure!(
             matching(&actual, reference),
             "resident and direct CPU head results differ"
         );
     }
+    let replayed = resident.stats();
+    ensure!(
+        replayed.submission_attempts == 2
+            && replayed.completed_tiles == 2 * tiles
+            && replayed.read_attempts == prepared.read_attempts
+            && replayed.uploaded_bytes == prepared.uploaded_bytes,
+        "resident projection reloaded weights or skipped work"
+    );
     Ok(json!({
         "backend": device.name(), "bitwise_equal_finite_scores": actual.len(),
         "completed_tiles": stats.completed_tiles, "resident_replays_checked": 2,
@@ -344,23 +281,24 @@ fn report(text: &Gguf, projector: &Gguf, check: bool) -> Result<Value> {
     let head = text
         .get("output.weight")
         .context("report requires an untied output head")?;
-    let target = match head_plan(head) {
+    let target = match HeadPlan::bind(&model, text) {
         Ok(plan) => {
-            let x = plan.cols() * 4;
-            let y = plan.rows() * 4;
+            let rows = plan.geometry();
+            let x = rows.cols() * 4;
+            let y = rows.rows() * 4;
             json!({
                 "name": "output.weight", "kind": head.kind().name(),
                 "profile": "Qwen35Probe", "operator": "overwrite matvec after final normalization",
-                "rows": plan.rows(), "columns": plan.cols(), "row_bytes": plan.row_bytes(),
-                "tile_rows": plan.tile_rows(), "tiles": plan.rows().div_ceil(plan.tile_rows()),
+                "rows": rows.rows(), "columns": rows.cols(), "row_bytes": rows.row_bytes(),
+                "tile_rows": rows.tile_rows(), "tiles": plan.tiles(),
                 "streamed_weight_bytes_per_token": head.nbytes(),
                 "resident_initial_weight_bytes": head.nbytes(), "resident_replay_weight_bytes": 0,
-                "peak_source_read_bytes": plan.peak_read_bytes(),
+                "peak_source_read_bytes": rows.peak_read_bytes(),
                 "host_to_device_input_bytes": x, "device_to_host_score_bytes": y,
                 "tensor_initialization_write_bytes": x+y,
-                "streamed_queue": queue_cost(plan.peak_read_bytes(), x+y, 1)?,
-                "resident_queue": queue_cost(usize::try_from(head.nbytes())?, x+y,
-                    plan.rows().div_ceil(plan.tile_rows()) as u64)?,
+                "sentinel_write_bytes_per_projection": y,
+                "streamed_queue": queue_cost(&plan, HeadSchedule::Streamed)?,
+                "resident_queue": queue_cost(&plan, HeadSchedule::Resident)?,
                 "cpu_rehearsal": if check { rehearse(text, head, &plan)? } else { Value::Null },
             })
         }
@@ -434,14 +372,6 @@ mod tests {
         let (block, size) = beholdd_core::ggml_block_geometry(kind).unwrap();
         let start = bytes.len().next_multiple_of(32);
         bytes.resize(start + rows * (256 / block * size), 0);
-        if kind == 14 {
-            // One Q6_K block per row. Vary the F16 scale across the tile
-            // boundary so a repeated tile or a stale second replay is visible.
-            for (index, row) in bytes[start..].chunks_exact_mut(size).enumerate() {
-                row[192..208].fill(1);
-                row[208..].copy_from_slice(&(0x3400 | (index as u16 & 1023)).to_le_bytes());
-            }
-        }
         fs::File::create_new(&file)?.write_all(&bytes)?;
         let checkpoint = Gguf::open_single(&file);
         fs::remove_file(file)?;
@@ -471,16 +401,11 @@ mod tests {
     }
 
     #[test]
-    fn final_partial_tile_is_counted_and_rehearsed() -> Result<()> {
+    fn final_partial_tile_is_counted_and_mismatches_are_detected() -> Result<()> {
         let gguf = fixture("output.weight", 14, 513)?;
         let report = inventory(&gguf, false)?;
         assert_eq!(report.eligible_read_bytes, 513 * 210);
         assert_eq!(report.eligible_dispatches, 2);
-        let t = gguf.get("output.weight").unwrap();
-        let check = rehearse(&gguf, t, &head_plan(t)?)?;
-        assert_eq!(check["recorded_peak_read_bytes"], 512 * 210);
-        assert_eq!(check["bitwise_equal_finite_scores"], 513);
-        assert_eq!(check["resident_replays_checked"], 2);
         assert!(!matching(&[f32::NAN], &[f32::NAN]));
         assert!(!matching(&[1.0], &[1.0, 2.0]));
         Ok(())
@@ -495,25 +420,8 @@ mod tests {
             assert_eq!(report.eligible_matrix_tensors, 0);
             assert_eq!(report.eligible_read_bytes, 0);
             assert_eq!(report.eligible_dispatches, 0);
-            assert!(head_plan(gguf.get("matrix").unwrap()).is_err());
+            assert!(PackedRowPlan::new(gguf.get("matrix").unwrap(), LIMITS).is_err());
         }
-        Ok(())
-    }
-
-    #[cfg(all(target_os = "linux", feature = "hag-native"))]
-    #[test]
-    fn queue_cost_includes_library_command_and_guards() -> Result<()> {
-        let cost = queue_cost(1_720_320, 624_128, 1)?;
-        assert!(
-            cost["page_rounded_gpu_charge_bytes"].as_u64().unwrap()
-                > 1_720_320 + 624_128 + 4096 + 7 * 4096
-        );
-        assert!(
-            cost["host_recording_metadata_estimate_bytes"]
-                .as_u64()
-                .unwrap()
-                > 0
-        );
         Ok(())
     }
 }

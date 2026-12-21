@@ -4,7 +4,42 @@ The first candidate is the untied output head after the final language
 RMSNorm. It takes one 4,096-element vector and produces 151,936 scores. It
 has no KV state, image coordinates or dependencies on earlier GPU operators.
 The existing `Qwen35Probe` library can express its Q6_K matrix in row tiles.
-This is an operator plan. The server still uses CPU for Qwen3-VL.
+The [projection backend](../crates/beholdd-model/src/qwen3vl_head.rs)
+accepts a caller-supplied execution device. The server still uses CPU for
+Qwen3-VL. The new binding and its hardware behavior await qualification.
+
+## Use the projection backend
+
+Bind `HeadPlan::bind(&model, &language)` with the same open GGUF used by
+`QwenModel::load`. The plan checks the 8B language profile, checkpoint
+identity, untied output tensor, Q6_K type, dimensions and packed extent.
+Planning reads no payloads. Pick a schedule before reserving device memory.
+
+- `HeadSchedule::Streamed` uses `prepare_streamed`. Each call reads,
+  uploads and fences one tile at a time. Completed tiles retire before
+  the next source read.
+- `HeadSchedule::Resident` uses `prepare_resident`. Preparation reads
+  each tile once. The immutable recording keeps the weights alive after
+  the source is dropped. Each projection submits the complete recording
+  and waits for completion. A cancellation arriving during the batch is
+  observed after it retires.
+
+`plan.memory(schedule)` returns four logical payload requirements. Check
+these against the application budget and pass the independent limits as
+`HeadMemory` to preparation. On Linux with `hag-native`, use
+`plan.hag_requirements(schedule)` to size an isolated Qwen35Probe queue
+and account for its recording metadata. Reserve additional space for the
+checkpoint cache, backend transfers, host input and retained score vectors.
+Neither planning call opens a render node or selects a device.
+
+`PreparedHead::project` takes one finite vector after the language
+model's final RMSNorm and a cancellation callback. Both input and output
+are private. Each call overwrites stale destinations with NaNs and
+returns a vector only after every score has been written and checked.
+A failed or cancelled call publishes no scores. Device transport errors
+propagate to the caller. Use `stats()` to distinguish the initial resident
+uploads from repeated submissions. The caller owns queue serialization
+and sequence state.
 
 ## Reproduce the report without a GPU
 
@@ -15,6 +50,8 @@ open a render node or create a GPU queue.
 
 ```sh
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/beholdd/target}"
+python3 tools/run_dev_guarded.py -- env CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+  cargo test --locked -p beholdd-model --features hag-native --lib qwen3vl_head
 python3 tools/run_dev_guarded.py -- env CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
   cargo test --locked -p beholdd-model --features hag-native --example qwen3vl_hag_coverage
 python3 tools/run_dev_guarded.py -- env CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
@@ -29,9 +66,11 @@ head and retains a full packed copy during the resident test. It compares the
 the same arithmetic. One pass streams tiles. Another records all tiles in
 one batch and replays it with two different input vectors. All destinations
 start as NaNs so an omitted write fails. These tests cover scheduling,
-row boundaries and ownership. On the paired 8B checkpoint all 151,936
-finite scores matched bit for bit on the streamed pass and on each of the two
-resident replays. GPU numerical accuracy and timing need live measurements.
+row boundaries and ownership. The earlier example-only CPU rehearsal on
+the paired 8B checkpoint matched all 151,936 finite scores bit for bit on
+the streamed pass and both resident replays. Repeat it through the new
+binding before using those results to assess a device. GPU numerical
+accuracy and timing need live measurements.
 
 ## Operator inventory
 
@@ -71,8 +110,10 @@ Each Q6_K row is 3,360 bytes. The 297 tiles comprise 296 full 512-row tiles
 and 384 final rows. One packed read peaks at 1,720,320 bytes in either
 schedule. The input needs 16,384 bytes and the destination needs 607,744
 bytes. A CPU consumer reading all logits transfers that entire destination
-each step. Reusing a resident head avoids uploading 510,504,960 bytes on
-each subsequent step. It still executes 297 physical dispatches per step.
+each step. The checked projection also writes 607,744 bytes of sentinel
+values before each step to catch unwritten rows. Reusing a resident head
+avoids uploading 510,504,960 bytes on each subsequent step. It still
+executes 297 physical dispatches per step.
 
 HAG's allocation estimator gives the following figures for this build on
 x86-64 Linux. Each alternative includes a 4,096-byte auxiliary arena, shaders,
