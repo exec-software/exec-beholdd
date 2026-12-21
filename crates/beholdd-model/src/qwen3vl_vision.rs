@@ -11,12 +11,15 @@ use beholdd_format::{gguf::Value, CheckpointId, Gguf, GgufTensor};
 
 use crate::{Config, QwenArchitecture, QwenModel};
 
+pub mod encoder;
 pub mod patch;
 
 const IMAGE_SIZE: usize = 768;
 const PATCH: usize = 16;
 const MERGE: usize = 2;
 const WIDTH: usize = 1152;
+const HEADS: usize = 16;
+const EPSILON: f32 = 1e-6;
 const MERGED_WIDTH: usize = WIDTH * MERGE * MERGE;
 const PROJECTION: usize = 4096;
 const FFN: usize = 4304;
@@ -32,13 +35,14 @@ const PATCH_1: &str = "v.patch_embd.weight.1";
 const PATCH_BIAS: &str = "v.patch_embd.bias";
 const POSITION: &str = "v.position_embd.weight";
 
-/// The checked encoder geometry, packed weight sizes and patch tensor locations.
+/// The checked encoder geometry, packed weight sizes and tensor locations.
 /// The caller retains the corresponding open GGUF and owns weight residency.
 #[derive(Debug)]
 pub struct Qwen3VlProjector {
     patch_weights: [GgufTensor; 2],
     patch_bias: GgufTensor,
     position_embedding: GgufTensor,
+    encoder: BTreeMap<String, GgufTensor>,
     payload: u64,
     largest: u64,
 }
@@ -67,6 +71,11 @@ impl Qwen3VlProjector {
             patch_weights: [bind(PATCH_0)?, bind(PATCH_1)?],
             patch_bias: bind(PATCH_BIAS)?,
             position_embedding: bind(POSITION)?,
+            encoder: projector
+                .names()
+                .filter(|name| !matches!(*name, PATCH_0 | PATCH_1 | PATCH_BIAS | POSITION))
+                .map(|name| Ok((name.to_owned(), bind(name)?)))
+                .collect::<Result<_>>()?,
             payload,
             largest,
         })
@@ -135,13 +144,13 @@ fn profile() -> BTreeMap<&'static str, Value> {
         ("clip.vision.patch_size", Value::U(PATCH as u64)),
         ("clip.vision.spatial_merge_size", Value::U(MERGE as u64)),
         ("clip.vision.block_count", Value::U(LAYERS as u64)),
-        ("clip.vision.attention.head_count", Value::U(16)),
+        ("clip.vision.attention.head_count", Value::U(HEADS as u64)),
         ("clip.vision.feed_forward_length", Value::U(FFN as u64)),
         ("clip.vision.image_mean", channels(MEAN)),
         ("clip.vision.image_std", channels(STD)),
         (
             "clip.vision.attention.layer_norm_epsilon",
-            Value::F(f64::from(1e-6f32)),
+            Value::F(f64::from(EPSILON)),
         ),
         ("clip.vision.is_deepstack_layers", Value::Arr(selected)),
     ])
