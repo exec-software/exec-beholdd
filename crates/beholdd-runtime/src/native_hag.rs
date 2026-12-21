@@ -189,18 +189,25 @@ fn verify_token_accounting(
     before: NativeExecutionStats,
     after: NativeExecutionStats,
     visible: usize,
+    with_logits: bool,
 ) -> Result<()> {
     ensure!(
         visible <= capacity,
         "HAG visible positions exceed resident capacity"
     );
     let peak = before.auxiliary_peak_bytes.max(auxiliary_bytes(visible)?);
+    // A lookup and one attention/FFN pair per layer are always fenced. The
+    // persistent head adds two weighted RMSNorm dispatches and 38 output tiles
+    // in one submission. Skipping it changes neither recording nor residency.
+    let dispatches = 1 + LAYERS * (127 + 7) + if with_logits { 40 } else { 0 };
+    let submissions = 1 + LAYERS * 2 + u64::from(with_logits);
     ensure!(
         !before.poisoned
             && !after.poisoned
-            && before.dispatch_count.checked_add(3793) == Some(after.dispatch_count)
-            && before.dispatch_attempts.checked_add(3793) == Some(after.dispatch_attempts)
-            && before.logical_submissions.checked_add(58) == Some(after.logical_submissions)
+            && before.dispatch_count.checked_add(dispatches) == Some(after.dispatch_count)
+            && before.dispatch_attempts.checked_add(dispatches) == Some(after.dispatch_attempts)
+            && before.logical_submissions.checked_add(submissions)
+                == Some(after.logical_submissions)
             && before
                 .host_write_bytes
                 .checked_add(recording_write_bytes(visible)?)
@@ -817,7 +824,11 @@ impl HagExecution {
             |token, select| {
                 let result = (|| {
                     let before = device.stats()?;
-                    session.resident.step(device, token)?;
+                    if select {
+                        session.resident.step(device, token)?;
+                    } else {
+                        session.resident.advance(device, token)?;
+                    }
                     evaluated_positions += 1;
                     phases.position_fenced(evaluated_positions);
                     let after = device.stats()?;
@@ -826,6 +837,7 @@ impl HagExecution {
                         before,
                         after,
                         session.resident.visible_positions(),
+                        select,
                     )?;
                     if select {
                         session.resident.read_logits(device, logits)?;
@@ -1708,19 +1720,19 @@ mod tests {
                 auxiliary_peak_bytes: peak,
                 ..before
             };
-            verify_token_accounting(capacity, before, after, capacity).unwrap();
-            assert!(verify_token_accounting(CAPACITY, before, after, capacity).is_err());
+            verify_token_accounting(capacity, before, after, capacity, true).unwrap();
+            assert!(verify_token_accounting(CAPACITY, before, after, capacity, true).is_err());
 
             // Reset changes logical visibility, but counters and allocation peaks
             // persist. The next first-position recording writes only its scratch.
             let replay = NativeExecutionStats {
-                dispatch_count: after.dispatch_count + 3793,
-                dispatch_attempts: after.dispatch_attempts + 3793,
-                logical_submissions: after.logical_submissions + 58,
+                dispatch_count: after.dispatch_count + 3753,
+                dispatch_attempts: after.dispatch_attempts + 3753,
+                logical_submissions: after.logical_submissions + 57,
                 host_write_bytes: after.host_write_bytes + 115_028,
                 ..after
             };
-            verify_token_accounting(capacity, after, replay, 1).unwrap();
+            verify_token_accounting(capacity, after, replay, 1, false).unwrap();
             assert!(verify_token_accounting(
                 capacity,
                 after,
@@ -1729,6 +1741,7 @@ mod tests {
                     ..replay
                 },
                 1,
+                false,
             )
             .is_err());
         }
@@ -1768,51 +1781,66 @@ mod tests {
             (2048, 688_580, 143_716),
         ] {
             assert_eq!(recording_write_bytes(visible).unwrap(), writes);
-            let after = after_for(visible, peak);
-            verify_token_accounting(CAPACITY, before, after, visible).unwrap();
-            for bad in [
-                NativeExecutionStats {
-                    host_write_bytes: after.host_write_bytes + 4,
-                    ..after
-                },
-                NativeExecutionStats {
-                    host_read_bytes: 4,
-                    ..after
-                },
-                NativeExecutionStats {
-                    auxiliary_live_bytes: PERSISTENT_AUXILIARY_BYTES + 4,
-                    ..after
-                },
-                NativeExecutionStats {
-                    auxiliary_peak_bytes: peak + 4,
-                    ..after
-                },
-                NativeExecutionStats {
-                    dispatch_count: 3792,
-                    ..after
-                },
-                NativeExecutionStats {
-                    dispatch_attempts: 3794,
-                    ..after
-                },
-                NativeExecutionStats {
-                    logical_submissions: 57,
-                    ..after
-                },
-                NativeExecutionStats {
-                    allocation_bytes: after.allocation_bytes + 4096,
-                    ..after
-                },
-                NativeExecutionStats {
-                    uploaded_weight_bytes: PACKED_BYTES + 4,
-                    ..after
-                },
-                NativeExecutionStats {
-                    poisoned: true,
-                    ..after
-                },
-            ] {
-                assert!(verify_token_accounting(CAPACITY, before, bad, visible).is_err());
+            let full = after_for(visible, peak);
+            let advance = NativeExecutionStats {
+                dispatch_count: 3753,
+                dispatch_attempts: 3753,
+                logical_submissions: 57,
+                ..full
+            };
+            for (with_logits, after) in [(false, advance), (true, full)] {
+                verify_token_accounting(CAPACITY, before, after, visible, with_logits).unwrap();
+                assert!(
+                    verify_token_accounting(CAPACITY, before, after, visible, !with_logits)
+                        .is_err()
+                );
+                for bad in [
+                    NativeExecutionStats {
+                        host_write_bytes: after.host_write_bytes + 4,
+                        ..after
+                    },
+                    NativeExecutionStats {
+                        host_read_bytes: 4,
+                        ..after
+                    },
+                    NativeExecutionStats {
+                        auxiliary_live_bytes: PERSISTENT_AUXILIARY_BYTES + 4,
+                        ..after
+                    },
+                    NativeExecutionStats {
+                        auxiliary_peak_bytes: peak + 4,
+                        ..after
+                    },
+                    NativeExecutionStats {
+                        dispatch_count: after.dispatch_count - 1,
+                        ..after
+                    },
+                    NativeExecutionStats {
+                        dispatch_attempts: after.dispatch_attempts + 1,
+                        ..after
+                    },
+                    NativeExecutionStats {
+                        logical_submissions: after.logical_submissions - 1,
+                        ..after
+                    },
+                    NativeExecutionStats {
+                        allocation_bytes: after.allocation_bytes + 4096,
+                        ..after
+                    },
+                    NativeExecutionStats {
+                        uploaded_weight_bytes: PACKED_BYTES + 4,
+                        ..after
+                    },
+                    NativeExecutionStats {
+                        poisoned: true,
+                        ..after
+                    },
+                ] {
+                    assert!(
+                        verify_token_accounting(CAPACITY, before, bad, visible, with_logits)
+                            .is_err()
+                    );
+                }
             }
         }
         let prior_request = NativeExecutionStats {
@@ -1820,13 +1848,14 @@ mod tests {
             ..before
         };
         let replay = after_for(1, 143_716);
-        verify_token_accounting(CAPACITY, prior_request, replay, 1).unwrap();
+        verify_token_accounting(CAPACITY, prior_request, replay, 1, true).unwrap();
         assert!(
-            verify_token_accounting(CAPACITY, prior_request, after_for(1, 123_232), 1).is_err()
+            verify_token_accounting(CAPACITY, prior_request, after_for(1, 123_232), 1, true)
+                .is_err()
         );
-        assert!(verify_token_accounting(CAPACITY, before, replay, 1).is_err());
-        assert!(verify_token_accounting(CAPACITY, before, replay, 0).is_err());
-        assert!(verify_token_accounting(CAPACITY, before, replay, 2049).is_err());
+        assert!(verify_token_accounting(CAPACITY, before, replay, 1, true).is_err());
+        assert!(verify_token_accounting(CAPACITY, before, replay, 0, true).is_err());
+        assert!(verify_token_accounting(CAPACITY, before, replay, 2049, true).is_err());
         assert!(verify_token_accounting(
             CAPACITY,
             NativeExecutionStats {
@@ -1835,6 +1864,7 @@ mod tests {
             },
             replay,
             1,
+            true,
         )
         .is_err());
     }

@@ -3,8 +3,9 @@
 //! Metadata and aggregate logical limits are checked before payload I/O. Preparation
 //! stages one component weight at a time; all source tensors are then retained by
 //! device resources. A position becomes visible only after embedding, every layer
-//! and the final head have completed. Any execution error or unwind poisons the
-//! entire preparation, even if an individual layer already advanced its private KV.
+//! and any requested head have completed. Only a full step publishes logits.
+//! Any execution error or unwind poisons the entire preparation, even if an
+//! individual layer already advanced its private KV.
 
 use super::{
     CheckpointId, DenseAttentionLimits, DenseAttentionPlan, DenseFfnBlockLimits, DenseFfnBlockPlan,
@@ -208,7 +209,7 @@ impl DenseModelPlan {
     pub fn dim(&self) -> usize {
         self.vocabulary.dim()
     }
-    /// Number of complete logits produced by every step.
+    /// Number of logits produced by a full step.
     pub fn vocab(&self) -> usize {
         self.vocabulary.vocab()
     }
@@ -380,6 +381,7 @@ impl DenseModelPlan {
             layers,
             capacity: self.capacity,
             visible: 0,
+            logits_ready: false,
             poisoned: Cell::new(false),
         })
     }
@@ -403,6 +405,7 @@ pub struct ResidentDenseModel {
     layers: Vec<ResidentLayer>,
     capacity: usize,
     visible: usize,
+    logits_ready: bool,
     poisoned: Cell<bool>,
 }
 
@@ -422,7 +425,7 @@ impl ResidentDenseModel {
             .all(|layer| layer.attention.records_on_demand())
     }
 
-    /// Positions whose complete model execution, including logits, has finished.
+    /// Committed KV positions, including advances without a vocabulary projection.
     pub fn visible_positions(&self) -> usize {
         self.visible
     }
@@ -458,7 +461,16 @@ impl ResidentDenseModel {
     /// leave a healthy owner reusable. Execution errors and unwinds never publish
     /// a global position, and permanently prohibit reads, further steps and reset.
     pub fn step(&mut self, device: &dyn ExecutionDevice, token: u32) -> Result<()> {
-        self.step_with(device, token, |_| Ok(()))
+        self.step_with(device, token, true, |_| Ok(()))
+    }
+
+    /// Consume one prompt token whose logits will not be used. This fences all
+    /// layers and commits their KV exactly as [`Self::step`] does. The final
+    /// norm and projection write only vocabulary scratch and logits, so skipping
+    /// them leaves subsequent positions unchanged. A successful advance makes
+    /// any prior logits unreadable. Refusal and poisoning follow the step rules.
+    pub fn advance(&mut self, device: &dyn ExecutionDevice, token: u32) -> Result<()> {
+        self.step_with(device, token, false, |_| Ok(()))
     }
 
     // Tests inject errors/unwinds after real CPU submissions using the same state
@@ -467,6 +479,7 @@ impl ResidentDenseModel {
         &mut self,
         device: &dyn ExecutionDevice,
         token: u32,
+        with_logits: bool,
         mut completed: impl FnMut(CompletedStage) -> Result<()>,
     ) -> Result<()> {
         self.validate_state()?;
@@ -477,6 +490,7 @@ impl ResidentDenseModel {
         );
         ensure!(self.visible < self.capacity, "resident model cache is full");
         self.poisoned.set(true);
+        self.logits_ready = false;
         {
             let embedding =
                 self.vocabulary
@@ -492,9 +506,11 @@ impl ResidentDenseModel {
             device.wait(&submission)?;
             completed(CompletedStage::Ffn(index))?;
         }
-        let submission = device.submit(&self.head)?;
-        device.wait(&submission)?;
-        completed(CompletedStage::Head)?;
+        if with_logits {
+            let submission = device.submit(&self.head)?;
+            device.wait(&submission)?;
+            completed(CompletedStage::Head)?;
+        }
         let next = self
             .visible
             .checked_add(1)
@@ -507,16 +523,20 @@ impl ResidentDenseModel {
             "model caches did not complete the same position"
         );
         self.visible = next;
+        self.logits_ready = with_logits;
         self.poisoned.set(false);
         Ok(())
     }
 
-    /// Read the most recently completed full logits into an exact-length buffer.
-    /// Refuses stale output before the first step, after reset, or after poison.
+    /// Read full logits for the current position into an exact-length buffer.
+    /// Refuses stale output before the first step, after advance, reset or poison.
     /// A device read failure/unwind poisons the owner; a shape refusal does not.
     pub fn read_logits(&self, device: &dyn ExecutionDevice, output: &mut [f32]) -> Result<()> {
         self.validate_state()?;
-        ensure!(self.visible > 0, "resident model has no completed logits");
+        ensure!(
+            self.visible > 0 && self.logits_ready,
+            "resident model has no completed logits for the current position"
+        );
         ensure!(
             output.len() == self.logits.len(),
             "logits output length differs from vocabulary"
@@ -537,6 +557,7 @@ impl ResidentDenseModel {
             layer.attention.reset()?;
         }
         self.visible = 0;
+        self.logits_ready = false;
         self.poisoned.set(false);
         Ok(())
     }
@@ -888,6 +909,97 @@ mod tests {
     }
 
     #[test]
+    fn advance_skips_the_head_and_preserves_exact_prefill_and_decode_logits() {
+        let fixture = fixture(8);
+        let model = QwenModel::load(&fixture.checkpoint).unwrap();
+        let tokens = [1, 2, 8, 4];
+        for on_demand in [false, true] {
+            let source = CountingSource::new(&fixture.checkpoint);
+            let device = CpuExecutionDevice::new();
+            let plan = if on_demand {
+                model.dense_model_plan_on_demand(tokens.len(), 4).unwrap()
+            } else {
+                model.dense_model_plan(tokens.len(), 4).unwrap()
+            };
+            let mut resident = plan
+                .prepare_with_attention_recording(&device, &source, limits(&plan), on_demand)
+                .unwrap();
+            let mut expected = [[0.0; 9]; 4];
+            for (index, &token) in tokens.iter().enumerate() {
+                resident.step(&device, token).unwrap();
+                resident.read_logits(&device, &mut expected[index]).unwrap();
+                assert!(expected[index].iter().all(|value| value.is_finite()));
+            }
+
+            // Simulate cancelling during prefill. Reset below must discard
+            // this unrelated prefix before a fresh request can reuse the KV.
+            resident.reset().unwrap();
+            resident.advance(&device, 7).unwrap();
+            assert_eq!(resident.visible_positions(), 1);
+
+            // First exercise consecutive advances, then advance after a step
+            // whose completed logits must not leak into the following position.
+            for first_full in [false, true] {
+                resident.reset().unwrap();
+                assert_eq!(resident.visible_positions(), 0);
+                let mut actual = [0.0; 9];
+                assert!(resident.read_logits(&device, &mut actual).is_err());
+                if first_full {
+                    resident.step(&device, tokens[0]).unwrap();
+                    assert!(resident.advance(&device, 9).is_err());
+                    resident.read_logits(&device, &mut actual).unwrap();
+                    assert_eq!(actual.map(f32::to_bits), expected[0].map(f32::to_bits));
+                } else {
+                    // A submitted head would overwrite every sentinel, even
+                    // if its result were subsequently hidden from read_logits.
+                    device
+                        .write_f32(&resident.logits.full_view(), &[f32::MAX; 9])
+                        .unwrap();
+                    resident.advance(&device, tokens[0]).unwrap();
+                    assert!(resident.read_logits(&device, &mut actual).is_err());
+                }
+                resident.advance(&device, tokens[1]).unwrap();
+                assert_eq!(resident.visible_positions(), 2);
+                assert!(resident
+                    .layers
+                    .iter()
+                    .all(|layer| layer.attention.visible_positions() == 2));
+                assert!(resident.advance(&device, u32::MAX).is_err());
+                assert!(resident.read_logits(&device, &mut actual).is_err());
+                // Refuse before touching a foreign device, without poisoning.
+                assert!(resident
+                    .read_logits(&CpuExecutionDevice::new(), &mut actual)
+                    .is_err());
+                assert!(!resident.is_poisoned());
+                device
+                    .read_f32(&resident.logits.full_view(), &mut actual)
+                    .unwrap();
+                assert_eq!(
+                    actual,
+                    if first_full {
+                        expected[0]
+                    } else {
+                        [f32::MAX; 9]
+                    }
+                );
+
+                // The final prompt position and a following decode position
+                // must exactly match a replay that computed every head.
+                for index in 2..tokens.len() {
+                    resident.step(&device, tokens[index]).unwrap();
+                    resident.read_logits(&device, &mut actual).unwrap();
+                    assert_eq!(actual.map(f32::to_bits), expected[index].map(f32::to_bits));
+                }
+                assert!(resident.advance(&device, 0).is_err());
+                assert_eq!(resident.visible_positions(), tokens.len());
+                resident.read_logits(&device, &mut actual).unwrap();
+                assert_eq!(actual.map(f32::to_bits), expected[3].map(f32::to_bits));
+            }
+            assert_eq!(source.reads.lock().unwrap().len(), 26);
+        }
+    }
+
+    #[test]
     fn aggregate_limits_and_foreign_source_refuse_before_any_reads() {
         let fixture = fixture(8);
         let model = QwenModel::load(&fixture.checkpoint).unwrap();
@@ -1152,10 +1264,12 @@ mod tests {
             let plan = model.dense_model_plan(3, 4).unwrap();
             let device = CpuExecutionDevice::new();
             let source = ResidentSource::new(&fixture.checkpoint);
-            for (fail_at, unwind) in [
-                (CompletedStage::Ffn(1), false),
-                (CompletedStage::Head, false),
-                (CompletedStage::Head, true),
+            for (with_logits, fail_at, unwind) in [
+                (false, CompletedStage::Ffn(1), false),
+                (false, CompletedStage::Ffn(1), true),
+                (true, CompletedStage::Ffn(1), false),
+                (true, CompletedStage::Head, false),
+                (true, CompletedStage::Head, true),
             ] {
                 let mut resident = if on_demand {
                     plan.prepare_on_demand_attention(&device, &source, limits(&plan))
@@ -1165,10 +1279,10 @@ mod tests {
                 };
                 resident.step(&device, 1).unwrap();
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    resident.step_with(&device, 2, |stage| {
+                    resident.step_with(&device, 2, with_logits, |stage| {
                         if stage == fail_at {
                             if unwind {
-                                panic!("injected error after full head execution");
+                                panic!("injected unwind after completed stage {stage:?}");
                             }
                             anyhow::bail!("injected error after completed stage {stage:?}");
                         }
@@ -1188,6 +1302,7 @@ mod tests {
                     .all(|layer| layer.attention.visible_positions() == 2));
                 assert!(resident.reset().is_err());
                 assert!(resident.step(&device, 3).is_err());
+                assert!(resident.advance(&device, 3).is_err());
                 assert!(resident.read_logits(&device, &mut [0.0; 9]).is_err());
             }
         }
