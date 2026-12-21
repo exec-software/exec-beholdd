@@ -16,6 +16,8 @@
 //! The explicit Qwen35 probe profile replaces only its private library/admission:
 //! Q4_K/Q6_K linear and row decode, plus full-width RMS up to 5120 elements whose
 //! pointwise weight stage is sliced to the existing 4096-element multiply limit.
+//! The separate Qwen3-VL probe uses Q4_K/Q5_K/Q6_K/IQ4_XS linear programs
+//! and Q4_K row lookup. Its vector operations retain the dense 4096-element cap.
 //! Dispatches contain descriptors only; a deduplicated batch table retains ownership.
 //! Empty SwiGLU/RoPE are retained no-ops with no physical submission. Intermediate tensors stay
 //! resident: submit performs no adapter host data transfers. This is not an optimized
@@ -76,8 +78,8 @@ static F32_INIT_ZEROES: [u8; F32_INIT_CHUNK_BYTES] = [0; F32_INIT_CHUNK_BYTES];
 
 /// Explicit immutable kernel library and its matching admission rules.
 ///
-/// The probe profile is not selected automatically by model metadata, and does
-/// not advertise a complete Qwen35 runtime or a production serving capability.
+/// Callers must explicitly choose either probe. Both describe individual
+/// operators. Model metadata alone never selects a probe or enables serving.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NativeExecutionProfile {
     /// Existing BF16/Q8_0 dense runtime, with its unchanged 4096-element limits.
@@ -85,6 +87,9 @@ pub enum NativeExecutionProfile {
     DenseQwen3,
     /// Isolated Q4_K/Q6_K operator probes, including 5120-wide RMS/row lookup.
     Qwen35Probe,
+    /// Development-only Qwen3-VL language matvecs and Q4_K token lookup.
+    /// The Q5_K and IQ4_XS programs await independent hardware qualification.
+    Qwen3VlProbe,
 }
 
 impl NativeExecutionProfile {
@@ -119,6 +124,7 @@ impl NativeExecutionProfile {
         match self {
             Self::DenseQwen3 => kernels::program_bytes().into(),
             Self::Qwen35Probe => kernels::qwen35_program_bytes().into(),
+            Self::Qwen3VlProbe => kernels::qwen3vl_program_bytes().into(),
         }
     }
 
@@ -126,6 +132,7 @@ impl NativeExecutionProfile {
         match self {
             Self::DenseQwen3 => packed_kind(kind).is_some(),
             Self::Qwen35Probe => kquant_kind(kind).is_some(),
+            Self::Qwen3VlProbe => qwen3vl_matvec(kind).is_some(),
         }
     }
 
@@ -148,6 +155,10 @@ impl NativeExecutionProfile {
             Self::Qwen35Probe => kquant_kind(kind)
                 .ok_or_else(unsupported)?
                 .packed_bytes(rows, cols),
+            Self::Qwen3VlProbe => {
+                let (_, block_bytes) = qwen3vl_matvec(kind).ok_or_else(unsupported)?;
+                kernels::kquant::packed_matrix_bytes(rows, cols, block_bytes)
+            }
         };
         bytes.map_err(|message| ExecutionError::Shape(message.into()))
     }
@@ -156,6 +167,9 @@ impl NativeExecutionProfile {
         match (self, kind.0) {
             (Self::DenseQwen3, 30) | (Self::Qwen35Probe, 12) => Ok(0),
             (Self::DenseQwen3, 8) | (Self::Qwen35Probe, 14) => Ok(1),
+            (Self::Qwen3VlProbe, _) => qwen3vl_matvec(kind)
+                .map(|(program, _)| program)
+                .ok_or_else(|| backend("unsupported Qwen3-VL projection format")),
             _ => Err(backend(
                 "packed format does not belong to native execution profile",
             )),
@@ -174,6 +188,16 @@ impl NativeExecutionProfile {
                 kernels::dispatch_groups(cols)
                     .map_err(|message| ExecutionError::Shape(message.into()))?,
             )),
+            Self::Qwen3VlProbe => {
+                if kind.0 != 12 {
+                    return Err(backend("native Qwen3-VL embedding requires Q4_K"));
+                }
+                Ok((
+                    10,
+                    self.packed_size(kind, 1, cols)?,
+                    self.wide_groups(cols)?,
+                ))
+            }
             Self::Qwen35Probe => {
                 let kernel = kquant_kind(kind).ok_or_else(|| {
                     backend("native Qwen35 probe embedding requires Q4_K or Q6_K; no CPU fallback")
@@ -195,7 +219,7 @@ impl NativeExecutionProfile {
 
     fn rms_limit(self) -> usize {
         match self {
-            Self::DenseQwen3 => kernels::MAX_ELEMENTS,
+            Self::DenseQwen3 | Self::Qwen3VlProbe => kernels::MAX_ELEMENTS,
             Self::Qwen35Probe => 5120,
         }
     }
@@ -889,6 +913,18 @@ fn kquant_kind(kind: GgmlType) -> Option<KQuantKind> {
     match kind.0 {
         12 => Some(KQuantKind::Q4K),
         14 => Some(KQuantKind::Q6K),
+        _ => None,
+    }
+}
+
+/// Pair the VL library's matvec slot with its ISA stride per 256 columns.
+/// One allowlist governs support, byte accounting and recorded dispatches.
+fn qwen3vl_matvec(kind: GgmlType) -> Option<(usize, usize)> {
+    match kind.0 {
+        12 => Some((0, KQuantKind::Q4K.block_bytes())),
+        14 => Some((1, KQuantKind::Q6K.block_bytes())),
+        13 => Some((11, 176)),
+        23 => Some((12, 136)),
         _ => None,
     }
 }
@@ -1991,6 +2027,10 @@ mod profile_tests {
     #[test]
     fn finite_profile_metadata_uses_real_library_without_opening_a_device() {
         assert_eq!(NativeExecutionProfile::DenseQwen3.finite_check_spec(), None);
+        assert_eq!(
+            NativeExecutionProfile::Qwen3VlProbe.finite_check_spec(),
+            None
+        );
         let actual = NativeExecutionProfile::Qwen35Probe.finite_check_spec();
         assert_eq!(actual.is_some(), kernels::QWEN35_PROGRAM_COUNT > 17);
         if kernels::QWEN35_PROGRAM_COUNT > 17 {
@@ -2017,6 +2057,7 @@ mod profile_tests {
         for profile in [
             NativeExecutionProfile::DenseQwen3,
             NativeExecutionProfile::Qwen35Probe,
+            NativeExecutionProfile::Qwen3VlProbe,
         ] {
             // Only the existing hardware-free recorder is constructed. No fake
             // program count/support override is supplied to either query.
@@ -2139,19 +2180,187 @@ mod profile_tests {
             config.allocation_bytes_for_profile(Qwen35Probe).unwrap(),
             charge
         );
-        for profile in [DenseQwen3, Qwen35Probe] {
+        for profile in [DenseQwen3, Qwen35Probe, Qwen3VlProbe] {
             let device = recorder(profile);
             assert_eq!(device.profile(), profile);
-            for kind in [0, 8, 12, 14, 30] {
+            for kind in [0, 8, 12, 13, 14, 20, 23, 30] {
                 assert_eq!(
                     device.supports(GgmlType(kind)),
                     match profile {
                         DenseQwen3 => matches!(kind, 8 | 30),
                         Qwen35Probe => matches!(kind, 12 | 14),
+                        Qwen3VlProbe => matches!(kind, 12 | 13 | 14 | 23),
                     }
                 );
             }
         }
+    }
+
+    #[test]
+    fn vl_library_charges_only_its_own_programs_and_never_widens_other_profiles() {
+        use NativeExecutionProfile::*;
+        let programs = Qwen3VlProbe.programs();
+        let probe = Qwen35Probe.programs();
+        let dense = DenseQwen3.programs();
+        assert_eq!(programs.len(), 13);
+        assert_eq!(&programs[0..2], &probe[0..2]);
+        assert_eq!(&programs[2..10], &dense[2..10]);
+        assert_eq!(programs[10], probe[10]);
+        assert_eq!(programs[11].len(), 904);
+        assert_eq!(programs[12].len(), 864);
+        for program in &programs[11..] {
+            assert!(!dense.contains(program));
+            assert!(!probe.contains(program));
+        }
+        let refs: Vec<_> = programs.iter().map(Vec::as_slice).collect();
+        assert_eq!(shader_library_bytes(&refs).unwrap(), 12_288);
+        let config = NativeExecutionConfig {
+            weight_capacity_bytes: 4097,
+            tensor_capacity_bytes: 1,
+            auxiliary_capacity_bytes: 1,
+        };
+        // Three shader pages, command page, four data and six guard pages.
+        assert_eq!(
+            config.allocation_bytes_for_profile(Qwen3VlProbe).unwrap(),
+            14 * 4096
+        );
+        for kind in [GgmlType(13), GgmlType(23)] {
+            for other in [DenseQwen3, Qwen35Probe] {
+                assert!(other.packed_size(kind, 1, 256).is_err());
+                assert!(other.linear_program(kind).is_err());
+                assert!(other.embedding_layout(kind, 256).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn vl_linear_records_exact_packed_extents_partial_wave_and_nonzero_views() {
+        let profile = NativeExecutionProfile::Qwen3VlProbe;
+        let device = recorder(profile);
+        for (kind, program, stride) in [(12, 0, 144), (14, 1, 210), (13, 11, 176), (23, 12, 136)] {
+            let kind = GgmlType(kind);
+            assert_eq!(
+                beholdd_core::ggml_block_geometry(kind.0),
+                Some((256, stride))
+            );
+            assert_eq!(
+                profile.packed_size(kind, 4096, 17408).unwrap(),
+                4096 * 68 * stride
+            );
+            for (rows, cols) in [
+                (0, 256),
+                (4097, 256),
+                (1, 0),
+                (1, 255),
+                (1, 257),
+                (1, 17664),
+                (usize::MAX, usize::MAX),
+            ] {
+                assert!(profile.packed_size(kind, rows, cols).is_err());
+            }
+            // Exercise the final active lane of a second wave and the FFN
+            // down-projection width, independently of the small test arena.
+            for (rows, cols) in [(65, 4096), (3, 12288)] {
+                let weight = prepared(&device, kind.0, rows, cols);
+                let input = device.allocate_f32(cols + 2).unwrap();
+                let output = device.allocate_f32(rows + 2).unwrap();
+                let mut list = CommandList::new();
+                list.linear(
+                    &output.view(1, rows).unwrap(),
+                    &input.view(1, cols).unwrap(),
+                    &weight,
+                    LinearMode::Overwrite,
+                )
+                .unwrap();
+                let recorded = device.record(&list).unwrap();
+                let batch = recorded.payload::<NativeBatch>().unwrap();
+                assert_eq!(batch.commands.len(), 1);
+                let command = &batch.commands[0];
+                assert_eq!(command.program, program);
+                assert_eq!(command.scalars, [cols as u32, rows as u32]);
+                assert_eq!(command.groups, rows.div_ceil(64) as u32);
+                assert_eq!(
+                    command.bindings[0].length as usize,
+                    rows * (cols / 256) * stride
+                );
+                for (region, tensor) in [
+                    (command.bindings[1], &input),
+                    (command.bindings[2], &output),
+                ] {
+                    let (_, full) = device.tensor_region(&tensor.full_view(), "test").unwrap();
+                    assert_eq!(region.offset, full.offset + 4);
+                    assert_eq!(region.length, full.length - 8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vl_rejects_bad_lengths_and_unsupported_operations_before_side_effects() {
+        let device = recorder(NativeExecutionProfile::Qwen3VlProbe);
+        for (kind, bytes) in [
+            (13, 175),
+            (13, 177),
+            (23, 135),
+            (23, 137),
+            (8, 272),
+            (30, 512),
+        ] {
+            let before = device.stats().unwrap();
+            assert!(device
+                .upload_weight(&Weight {
+                    bytes: &vec![0; bytes],
+                    kind: GgmlType(kind),
+                    rows: 1,
+                    cols: 256
+                })
+                .is_err());
+            assert_eq!(device.stats().unwrap(), before);
+        }
+        let output = device.allocate_f32(4096).unwrap();
+        for kind in [12, 13, 14, 23] {
+            let weight = prepared(&device, kind, 3, 4096);
+            let mut list = CommandList::new();
+            list.embedding_row(&output.full_view(), &weight, 2).unwrap();
+            let before = device.stats().unwrap();
+            if kind == 12 {
+                let recorded = device.record(&list).unwrap();
+                let batch = recorded.payload::<NativeBatch>().unwrap();
+                assert_eq!(batch.commands.len(), 1);
+                let command = &batch.commands[0];
+                assert_eq!(command.program, 10);
+                assert_eq!(command.groups, 64);
+                let base = weight
+                    .payload::<NativeWeight>()
+                    .unwrap()
+                    .allocation
+                    .span
+                    .offset;
+                assert_eq!(command.bindings[0].offset, u64::from(base) + 2 * 16 * 144);
+                assert_eq!(
+                    command.bindings.map(|region| region.length),
+                    [16 * 144, 4, 4096 * 4]
+                );
+            } else {
+                assert!(device.record(&list).is_err());
+                assert_eq!(device.stats().unwrap(), before);
+            }
+        }
+        assert!(device
+            .profile()
+            .embedding_layout(GgmlType(12), 4352)
+            .is_err());
+        let mut list = CommandList::new();
+        list.sigmoid_gate(
+            &output.view(0, 1).unwrap(),
+            &output.view(1, 1).unwrap(),
+            &output.view(2, 1).unwrap(),
+        )
+        .unwrap();
+        let before = device.stats().unwrap();
+        assert!(device.record(&list).is_err());
+        assert!(device.prepare_finite_check().is_err());
+        assert_eq!(device.stats().unwrap(), before);
     }
 
     #[test]
@@ -2397,6 +2606,7 @@ mod profile_tests {
         for (profile, len) in [
             (NativeExecutionProfile::DenseQwen3, 4097),
             (NativeExecutionProfile::Qwen35Probe, 5121),
+            (NativeExecutionProfile::Qwen3VlProbe, 4097),
         ] {
             let device = recorder(profile);
             let input = device.allocate_f32(len).unwrap();

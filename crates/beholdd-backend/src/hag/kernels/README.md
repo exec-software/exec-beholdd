@@ -1,9 +1,9 @@
 # Native GFX1151 packed matvec and elementwise proof kernels
 
-These are original, Apache-2.0-licensed, bounded serial correctness kernels, not
-production throughput kernels. They retain packed BF16 or GGML Q8_0 weights and
-widen only the current element inside the shader. No expanded checkpoint, Vulkan,
-HIP, ROCm runtime, or runtime shader compiler is involved.
+These bounded serial kernels target correctness. They retain packed weights and
+widen only the current element inside the shader. The original programs use
+Apache-2.0. The IQ4_XS nonlinear table also carries the [GGML MIT notice](../../../../beholdd-kernel/src/iquant_tables.rs).
+No expanded checkpoint, Vulkan, HIP, ROCm runtime or runtime shader compiler is involved.
 
 ## Shared ABI
 
@@ -11,14 +11,14 @@ Most dispatches use `ceil(rows / 64)` or `ceil(elements / 64)` workgroups, each 
 64 threads in wave64 mode. Attention softmax uses one group and striped output
 positions, as specified below. `s_version 0x2006` matches GFX11 wave64; the host must
 select wave64 as well. Each lane handles global index `group_x * 64 + local_x`.
-Matvec admission requires `1 <= rows <= 4096`, `1 <= cols <= 4096`, exact buffer
+Dense matvec admission requires `1 <= rows <= 4096`, `1 <= cols <= 4096`, exact buffer
 lengths, and complete 32-element blocks for Q8_0. The shader refuses invalid
 geometry and group IDs above 63 before accessing memory. The final group's
 inactive lanes are masked by the global row/element count before any load/store.
 `dispatch_groups()` refuses zero and out-of-range counts; an empty semantic
 operation must remain an adapter no-op rather than dispatching a zero-sized grid.
 
-The immutable program library has eleven entries: BF16 (adapter ID 0), Q8_0 (1),
+The default dense program library contains BF16 (adapter ID 0), Q8_0 (1),
 SwiGLU (2), scaled-add (3), unweighted RMSNorm (4), pointwise multiply (5),
 RoPE (6), attention scores (7), attention softmax (8), attention values (9),
 and Q8_0 row decode (10).
@@ -43,8 +43,8 @@ Full-model C2048 remains unqualified. Dated evidence below keeps its original
 frozen shader identities and limits; raising the backend ceiling does not extend
 those results or change the C512 serving default.
 HAG's `shader_library_bytes()` admits
-1..16 programs, each at most 4096 bytes, with total page-rounded storage at most
-16 KiB; it reports the actual charge without reserving memory or validating ISA.
+1..32 programs, each at most 4096 bytes, with total page-rounded storage at most
+32 KiB. It reports the actual charge without reserving memory or validating ISA.
 The RMSNorm qualification below used the six-program, 4096-byte shader allocation.
 Each dated result retains its frozen payloads and allocation charge. The isolated
 RoPE gate executed across the first page boundary in the expanded allocation.
@@ -58,6 +58,29 @@ backend tests, two embedding-diagnostic tests, and the explicit LLVM assembly,
 extraction and disassembly comparison for all eleven embedded payloads. These
 checks require neither a model nor GPU execution; live evidence remains scoped
 to the recorded fixtures.
+
+### Qwen3-VL language probe
+
+The explicit `Qwen3VlProbe` profile has its own 13-program library on Linux
+with `hag-native`. It has no serving registration. Slots 2 through 9 match
+the default dense library and keep its 4,096-element vector limit. The other
+slots are listed below. The shader library takes three pages (12,288 bytes).
+The queue cost also includes a command page, three rounded arenas and guards.
+
+| Slot | Input | Operation | Bytes per 256 columns |
+| ---: | --- | --- | ---: |
+| 0 | Q4_K | Matvec | 144 |
+| 1 | Q6_K | Matvec | 210 |
+| 10 | Q4_K | One selected embedding row | 144 |
+| 11 | Q5_K | Matvec | 176 |
+| 12 | IQ4_XS | Matvec | 136 |
+
+Matvecs accept 1 through 4,096 rows. Width must be a multiple of 256
+between 256 and 17,408. Embedding lookup accepts only Q4_K through width
+4,096. No other profile can dispatch slots 11 or 12 with these meanings.
+The [development procedure](../../../../../docs/qwen3vl-hag-coverage.md)
+describes the pending numerical and hardware gates. Earlier results for
+the default profile leave the VL programs unqualified.
 
 ### Packed matvec bindings
 
