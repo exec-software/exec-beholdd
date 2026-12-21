@@ -1,6 +1,7 @@
 //! Compare the existing 64×64 still-image fixture end to end. The immediate
-//! CPU reference completes before either queue opens. Recorded visual features
-//! must pass elementwise comparison before they may enter the language graph.
+//! CPU reference completes before opening a queue. Split mode verifies every
+//! feature on the host. Unified mode keeps features resident and checks scores.
+mod unified;
 use super::*;
 use beholdd_backend::execution::CpuExecutionDevice;
 use beholdd_model::{
@@ -146,8 +147,21 @@ fn completed() -> ResidentStats {
     }
 }
 
+fn inputs(args: &[OsString], trace: Option<&OsStr>) -> Result<(resident::Inputs, bool)> {
+    let unified = matches!(
+        args.first().and_then(|s| s.to_str()),
+        Some("--cpu-unified" | "--native-unified")
+    );
+    let opts = if unified {
+        parse_modes(args, trace, "--cpu-unified", "--native-unified")?
+    } else {
+        parse_modes(args, trace, "--cpu-vision", "--native-vision")?
+    };
+    Ok((opts, unified))
+}
+
 pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
-    let opts = parse_modes(args, trace, "--cpu-vision", "--native-vision")?;
+    let (opts, unified) = inputs(args, trace)?;
     let start = Instant::now();
     let mut check = || -> Result<()> {
         ensure!(
@@ -215,8 +229,29 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
         "unexpected vision schedule: {retired:?}"
     );
 
-    // One queue exists at a time. The CPU baseline features remain live
-    // through the visual comparison, then give way to the recorded features.
+    let unified = unified
+        .then(|| unified::Plan::new(&decoder, &vision))
+        .transpose()?;
+    let pixels = (SIDE * SIDE * 3) as u64;
+    // Split mode retains the CPU features for comparison, then keeps the
+    // recorded features through decode. Unified mode retains only the RGB.
+    let (peak_charge, peak_recording, encoder_memory, reference_bytes, decoder_extra) =
+        match &unified {
+            Some(plan) => (
+                plan.charge,
+                plan.recording,
+                vision.resident_memory(),
+                0,
+                pixels,
+            ),
+            None => (
+                vcharge.max(charge),
+                vrecording.max(recording),
+                memory,
+                FEATURE_BYTES,
+                FEATURE_BYTES,
+            ),
+        };
     let ordinary = model
         .greedy_decode_buffer_bytes(IDS.len(), STEPS)?
         .checked_add(model.weight_memory()?.largest_request_bytes())
@@ -225,22 +260,21 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
         .context("image reference memory overflow")?
         .max(immediate.working_set_bytes());
     let working = decoder.working_bytes(&model, IDS.len(), STEPS)?;
-    let pixels = (SIDE * SIDE * 3) as u64;
-    let encoder_host = memory
+    let encoder_host = encoder_memory
         .host_bytes
-        .checked_add(memory.source_tile_bytes)
-        .and_then(|n| n.checked_add(FEATURE_BYTES + pixels))
+        .checked_add(encoder_memory.source_tile_bytes)
+        .and_then(|n| n.checked_add(reference_bytes + pixels))
         .context("image encoder working set overflows")?;
     ensure!(
         ordinary <= 512 * MIB && encoder_host <= 32 * MIB && working <= 32 * MIB,
         "unexpected image working set"
     );
     let required = check_available(
-        vcharge.max(charge),
-        vrecording.max(recording),
+        peak_charge,
+        peak_recording,
         (ordinary + pixels)
             .max(encoder_host)
-            .max(working + FEATURE_BYTES),
+            .max(working + decoder_extra),
     )?;
     let tokenizer = Qwen2Tokenizer::from_gguf(&language)?;
     ensure!(
@@ -278,37 +312,6 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
         pair == identify()?,
         "checkpoint changed during CPU image reference"
     );
-    check_available(vcharge, vrecording, encoder_host)?;
-    let encode_start = Instant::now();
-    let (features, counters) = match &opts.native {
-        Some(target) => with_queue(target, VISION, vconfig, CEILING, retired, |device, _| {
-            vision.encode(device, &projector_source, &rgb, memory, &mut check)
-        })?,
-        None => (
-            vision.encode(
-                &CpuExecutionDevice::new(),
-                &projector_source,
-                &rgb,
-                memory,
-                &mut check,
-            )?,
-            Value::Null,
-        ),
-    };
-    let encode_us = encode_start.elapsed().as_micros();
-    drop(rgb);
-    check()?;
-    let feature_report = compare_features(
-        &features,
-        &reference,
-        opts.native.as_ref().map(|t| t.tolerance),
-    )?;
-    drop(reference);
-    ensure!(
-        pair == identify()?,
-        "checkpoint changed during recorded image encoding"
-    );
-    check_available(charge, recording, working + FEATURE_BYTES)?;
     let comparison = Comparison {
         model: &model,
         source: &source,
@@ -317,18 +320,94 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
         stop,
         working,
         prompt: &IDS,
-        features: Some(&features),
         expected: completed(),
     };
-    let mut report =
-        comparison.compare(opts.native.as_ref(), config, &stages, CEILING, &mut check)?;
+    let (mut report, vision_report, report_recording, scope) = if let Some(plan) = unified {
+        drop(reference);
+        check_available(
+            plan.charge,
+            plan.recording,
+            encoder_host.max(working + pixels),
+        )?;
+        let (report, encode_us) = plan.run(
+            opts.native.as_ref(),
+            &vision,
+            &projector_source,
+            &rgb,
+            &comparison,
+            || {
+                ensure!(
+                    pair == identify()?,
+                    "checkpoint changed during resident image encoding"
+                );
+                // The queue is already open. Recheck the remaining host headroom.
+                check_available(0, plan.recording, working + pixels)?;
+                Ok(())
+            },
+            &mut check,
+        )?;
+        let vision_report = json!({
+            "fixture":"qwen3vl_multimodal pattern", "width":SIDE,"height":SIDE,"patches":16,
+            "feature_bytes":FEATURE_BYTES, "handoff":"resident", "feature_readback_bytes":0,
+            "comparison":null, "encoding_us":encode_us,"peak_host_bytes":encoder_host,
+        });
+        (report, vision_report, plan.recording, "Qwen3-VL-8B single still, one queue with resident image features and final score comparison")
+    } else {
+        check_available(vcharge, vrecording, encoder_host)?;
+        let encode_start = Instant::now();
+        let (features, counters) = match &opts.native {
+            Some(target) => with_queue(target, VISION, vconfig, CEILING, retired, |device, _| {
+                vision.encode(device, &projector_source, &rgb, memory, &mut check)
+            })?,
+            None => (
+                vision.encode(
+                    &CpuExecutionDevice::new(),
+                    &projector_source,
+                    &rgb,
+                    memory,
+                    &mut check,
+                )?,
+                Value::Null,
+            ),
+        };
+        let encode_us = encode_start.elapsed().as_micros();
+        drop(rgb);
+        check()?;
+        let feature_report = compare_features(
+            &features,
+            &reference,
+            opts.native.as_ref().map(|t| t.tolerance),
+        )?;
+        drop(reference);
+        ensure!(
+            pair == identify()?,
+            "checkpoint changed during recorded image encoding"
+        );
+        check_available(charge, recording, working + FEATURE_BYTES)?;
+        let report = comparison.compare(
+            opts.native.as_ref(),
+            Some(&features),
+            config,
+            &stages,
+            CEILING,
+            &mut check,
+        )?;
+        let vision_report = json!({
+            "fixture":"qwen3vl_multimodal pattern", "width":SIDE,"height":SIDE,"patches":16,
+            "feature_bytes":FEATURE_BYTES,"comparison":feature_report,"native":counters,
+            "encoding_us":encode_us, "recording_estimate_bytes":vrecording,
+            "peak_host_bytes_including_reference_features":encoder_host,
+        });
+
+        (report, vision_report, recording, "Qwen3-VL-8B single still, recorded image encoder then resident language decoder with host feature handoff")
+    };
     ensure!(
         pair == identify()?,
         "checkpoint changed during image decoding"
     );
     check()?;
     report["schema"] = json!(1);
-    report["scope"] = json!("Qwen3-VL-8B single still, recorded image encoder then resident language decoder with host feature handoff");
+    report["scope"] = json!(scope);
     report["gpu_opened"] = json!(opts.native.is_some());
     report["gpu_qualified"] = json!(false);
     report["full_graph_available"] = json!(false);
@@ -341,13 +420,8 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
     report["cpu_working_bytes"] = json!(ordinary + pixels);
     report["resident_working_bytes"] = json!(working);
     report["required_available_bytes"] = json!(required);
-    report["recording_estimate_bytes"] = json!(recording);
-    report["vision"] = json!({
-        "fixture":"qwen3vl_multimodal pattern", "width":SIDE,"height":SIDE,"patches":16,
-        "feature_bytes":FEATURE_BYTES,"comparison":feature_report,"native":counters,
-        "encoding_us":encode_us, "recording_estimate_bytes":vrecording,
-        "peak_host_bytes_including_reference_features":encoder_host,
-    });
+    report["recording_estimate_bytes"] = json!(report_recording);
+    report["vision"] = vision_report;
     report["total_us"] = json!(start.elapsed().as_micros());
     Ok(report)
 }
@@ -390,6 +464,46 @@ mod tests {
             bad[i] = value.into();
             assert!(parse(&bad, disabled).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn unified_requires_explicit_mode_and_native_tolerances() -> Result<()> {
+        let mut cpu = ["--cpu-unified", "/text", "/projector"].map(OsString::from);
+        let mut gpu = [
+            "--native-unified",
+            "/dev/dri/renderD128",
+            "/text",
+            "/projector",
+            "--atol",
+            "0.01",
+            "--rtol",
+            "0",
+        ]
+        .map(OsString::from);
+        let disabled = Some(OsStr::new("0"));
+        let (opts, unified) = inputs(&cpu, None)?;
+        assert!(unified && opts.native.is_none());
+        let (opts, unified) = inputs(&gpu, disabled)?;
+        assert!(unified && opts.native.is_some());
+        assert!(inputs(&gpu, None).is_err());
+        assert!(inputs(&gpu[..4], disabled).is_err());
+        assert!(inputs(&[&cpu[..], &gpu[4..]].concat(), disabled).is_err());
+        for (i, value) in [
+            (0, "--cpu-unified"),
+            (1, "auto"),
+            (2, "relative"),
+            (5, "NaN"),
+            (7, "-1"),
+        ] {
+            let mut bad = gpu.clone();
+            bad[i] = value.into();
+            assert!(inputs(&bad, disabled).is_err());
+        }
+        cpu[0] = "--cpu-vision".into();
+        gpu[0] = "--native-vision".into();
+        assert!(!inputs(&cpu, None)?.1);
+        assert!(!inputs(&gpu, disabled)?.1);
         Ok(())
     }
 

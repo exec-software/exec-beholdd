@@ -6,7 +6,7 @@ use super::*;
 use beholdd_backend::{
     execution::CpuExecutionDevice, hag::native_execution::NativeExecutionConfig,
 };
-use beholdd_model::qwen3vl_vision::encoder::VisionFeatures;
+use beholdd_model::qwen3vl_vision::{encoder::VisionFeatures, ResidentVisionFeatures};
 use beholdd_model::{
     qwen3vl_body::{ResidentPlan, ResidentStats, TextMemory, TextPlan},
     DecodeOutput, GenerationFinishReason,
@@ -146,6 +146,12 @@ fn completed() -> ResidentStats {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Image<'a> {
+    Host(&'a VisionFeatures),
+    Resident(&'a ResidentVisionFeatures),
+}
+
 pub(super) struct Comparison<'a> {
     pub(super) model: &'a QwenModel,
     pub(super) source: &'a dyn beholdd_memory::WeightSource,
@@ -154,14 +160,14 @@ pub(super) struct Comparison<'a> {
     pub(super) stop: u32,
     pub(super) working: u64,
     pub(super) prompt: &'a [u32],
-    pub(super) features: Option<&'a VisionFeatures>,
     pub(super) expected: ResidentStats,
 }
 
 impl Comparison<'_> {
-    fn execute(
+    pub(super) fn execute(
         &self,
         device: &dyn ExecutionDevice,
+        features: Option<Image<'_>>,
         tolerance: Option<Tolerance>,
         mut check_queue: impl FnMut(usize) -> Result<()>,
         check: &mut dyn FnMut() -> Result<()>,
@@ -211,8 +217,8 @@ impl Comparison<'_> {
             timings.push(start.elapsed().as_micros());
             Ok(())
         };
-        let result = if let Some(features) = self.features {
-            prepared.generate_image_with_scores(
+        let result = match features {
+            Some(Image::Host(features)) => prepared.generate_image_with_scores(
                 self.model,
                 self.prompt,
                 features,
@@ -222,9 +228,19 @@ impl Comparison<'_> {
                 check,
                 emit,
                 observe,
-            )?
-        } else {
-            prepared.generate_with_scores(
+            )?,
+            Some(Image::Resident(features)) => prepared.generate_resident_image_with_scores(
+                self.model,
+                self.prompt,
+                features,
+                STEPS,
+                &[self.stop],
+                self.working,
+                check,
+                emit,
+                observe,
+            )?,
+            None => prepared.generate_with_scores(
                 self.model,
                 self.prompt,
                 STEPS,
@@ -233,7 +249,7 @@ impl Comparison<'_> {
                 check,
                 emit,
                 observe,
-            )?
+            )?,
         };
         let stats = prepared.stats();
         drop(prepared);
@@ -267,7 +283,7 @@ impl Comparison<'_> {
             "resident_generation_us":start.elapsed().as_micros(), "compared_score_rows":stats.score_rows,
             "evaluated_positions":stats.evaluated_positions, "completed_chunks":stats.completed_chunks,
             "finite_checks":stats.finite_checks, "kv_positions_after_generation":stats.kv_positions,
-            "kv_capacity":self.plan.capacity(), "kv_bytes":self.plan.kv_bytes(), "prefill_width":if self.features.is_some() { 4 } else { 2 },
+            "kv_capacity":self.plan.capacity(), "kv_bytes":self.plan.kv_bytes(), "prefill_width":if features.is_some() { 4 } else { 2 },
             "packed_read_bytes":stats.body.returned_read_bytes + stats.head.returned_read_bytes,
             "peak_packed_read_bytes":stats.body.peak_read_bytes.max(stats.head.peak_read_bytes),
             "body_distinct_tiles":stats.body.completed_tiles, "body_packed_submissions":stats.body.submission_attempts,
@@ -280,13 +296,21 @@ impl Comparison<'_> {
     pub(super) fn compare(
         &self,
         target: Option<&Target>,
+        features: Option<&VisionFeatures>,
         config: NativeExecutionConfig,
         stages: &[NativeExecutionStats; STEPS + 1],
         ceiling: u64,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Value> {
+        let features = features.map(Image::Host);
         let Some(target) = target else {
-            return self.execute(&CpuExecutionDevice::new(), None, |_| Ok(()), check);
+            return self.execute(
+                &CpuExecutionDevice::new(),
+                features,
+                None,
+                |_| Ok(()),
+                check,
+            );
         };
         check()?;
         let mut retired = stages[STEPS];
@@ -295,6 +319,7 @@ impl Comparison<'_> {
             with_queue(target, VL, config, ceiling, retired, |device, budget| {
                 self.execute(
                     device,
+                    features,
                     Some(target.tolerance),
                     |n| {
                         ensure!(
@@ -312,8 +337,8 @@ impl Comparison<'_> {
     }
 }
 
-// A queue is private to one stage. Its device must drop, including on error,
-// before the next stage may open the same render node.
+// A queue is private to one probe invocation or split stage. Its device must
+// drop, including on error, before another queue may open the same render node.
 pub(super) fn with_queue<T>(
     target: &Target,
     profile: NativeExecutionProfile,
@@ -480,11 +505,16 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
         stop,
         working,
         prompt: &PROMPT_IDS,
-        features: None,
         expected: completed(),
     };
-    let mut report =
-        comparison.compare(opts.native.as_ref(), config, &stages, CEILING, &mut check)?;
+    let mut report = comparison.compare(
+        opts.native.as_ref(),
+        None,
+        config,
+        &stages,
+        CEILING,
+        &mut check,
+    )?;
     ensure!(
         pair == identify()?,
         "checkpoint changed during resident comparison"
