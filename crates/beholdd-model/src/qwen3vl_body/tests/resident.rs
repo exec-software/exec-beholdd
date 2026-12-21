@@ -3,6 +3,9 @@
 use super::*;
 use std::cell::Cell;
 
+#[cfg(all(target_os = "linux", feature = "hag-native"))]
+mod visual;
+
 // A host layer fallback would request the norms again, even if it happened
 // to produce identical scores. Keep the packed access checks in Source too.
 struct CheckedSource<'a> {

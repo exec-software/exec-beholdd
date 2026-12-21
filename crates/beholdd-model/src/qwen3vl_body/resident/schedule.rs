@@ -56,6 +56,37 @@ impl ResidentPlan {
         prompt: usize,
         samples: usize,
     ) -> Result<NativeExecutionStats> {
+        self.expected(charge, prompt, 0, samples)
+    }
+
+    /// Cumulative decoder counters for a fresh single-image request. Prompt
+    /// length includes both delimiters and every placeholder. Image tokens
+    /// count only the merged cells. This excludes the separate encoder.
+    pub fn hag_expected_image(
+        &self,
+        charge: u64,
+        prompt: usize,
+        image_tokens: usize,
+        samples: usize,
+    ) -> Result<NativeExecutionStats> {
+        use crate::qwen3vl_vision::MAX_MERGED_AXIS;
+        ensure!(
+            image_tokens > 0
+                && image_tokens <= prompt.saturating_sub(2)
+                && (1..=MAX_MERGED_AXIS).any(|width| image_tokens.is_multiple_of(width)
+                    && image_tokens / width <= MAX_MERGED_AXIS),
+            "invalid image grid or missing image delimiters"
+        );
+        self.expected(charge, prompt, image_tokens, samples)
+    }
+
+    fn expected(
+        &self,
+        charge: u64,
+        prompt: usize,
+        image_tokens: usize,
+        samples: usize,
+    ) -> Result<NativeExecutionStats> {
         let (config, _) = self.hag_requirements()?;
         ensure!(
             charge == config.allocation_bytes_for_profile(PROFILE)?,
@@ -100,6 +131,9 @@ impl ResidentPlan {
         let n = evaluated as u64;
         let samples = samples as u64;
         let layers = self.text.layers.len() as u64;
+        let cells = image_tokens as u64;
+        let embeddings = n - cells;
+        let additions = cells * layers.min(3);
         let d = s.dim as u64;
         let h = s.head_dim as u64;
         let heads = (s.heads + s.kv_heads) as u64;
@@ -107,9 +141,9 @@ impl ResidentPlan {
         let head = self.text.head.geometry();
         let body = self.text.body_cost();
         let packed = (body.packed_bytes - embed) * chunks
-            + n * embed
+            + embeddings * embed
             + samples * head.row_range(0..head.rows())?.nbytes();
-        let packed_commands = n * body.tiles + samples * self.text.head.tiles() as u64;
+        let packed_commands = n * body.tiles - cells + samples * self.text.head.tiles() as u64;
         let residual_tiles = self
             .text
             .layers
@@ -123,9 +157,10 @@ impl ResidentPlan {
         let rotate = n * layers * heads;
         let swiglu = n * layers * s.ff.div_ceil(SWIGLU_SLICE) as u64;
         // One embedding check per chunk, eight attention and five FFN
-        // validations per layer and one final normalization per sampled row.
-        let checks = chunks * (1 + 13 * layers) + samples;
-        let single = packed_commands + rms + rotate + swiglu;
+        // validations per layer, one check per DeepStack addition and one
+        // final normalization per sampled row.
+        let checks = chunks * (1 + 13 * layers) + samples + additions;
+        let single = packed_commands + rms + rotate + swiglu + additions;
         receipt.logical_submissions = single + chunks * layers + checks * spec.logical_submissions;
         receipt.dispatch_count = single
             + rms
@@ -144,9 +179,13 @@ impl ResidentPlan {
                 + samples * (d + s.vocab as u64));
         let rms_workspace = 4 * (n * layers * (2 * d + heads * h) + samples * d + rms);
         let residual_workspace = 4 * n * (2 * d * layers + residual_tiles);
+        // Visual cells replace an embedding upload and its dummy scalar
+        // with a merged row. Each tap uploads a residual and a unit scale.
+        let visual_writes = 4 * ((cells + additions) * d + additions);
         receipt.host_write_bytes += packed
             + poison
-            + n * (4 * h + 4)
+            + 4 * (n * h + embeddings)
+            + visual_writes
             + rms_workspace
             + residual_workspace
             + attention_bytes * layers

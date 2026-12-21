@@ -1,10 +1,11 @@
-//! Text-only device graph. The cache is private to a serialized binding.
+//! Text and single-image decoder graph. The cache is private to a serialized binding.
 //! Each request starts with an empty visible prefix. No query can access a
 //! suffix from a previous request, including after an interrupted append.
 use super::*;
 use crate::{
     qwen35::weights::f32_tensor,
-    qwen3moe::{greedy_token, rope_at, rope_frequencies},
+    qwen3moe::{greedy_token, rope_at, rope_frequencies, VisualPrompt},
+    qwen3vl_vision::encoder::VisionFeatures,
     GenerateOutput, GenerationFinishReason, Qwen3Moe,
 };
 use beholdd_backend::{
@@ -16,6 +17,7 @@ use beholdd_format::GgufTensor;
 mod attention;
 #[cfg(all(target_os = "linux", feature = "hag-native"))]
 mod schedule;
+mod visual;
 
 const MAX_POSITIONS: usize = 2048;
 #[cfg(all(target_os = "linux", feature = "hag-native"))]
@@ -52,7 +54,7 @@ impl Shape {
 
 /// Header-only description of the complete streamed-weight device graph.
 /// Enabling this plan always includes device SwiGLU, both residual additions,
-/// grouped attention, RMSNorm, text RoPE and a bounded on-device KV cache.
+/// grouped attention, RMSNorm, text or multimodal RoPE and a bounded KV cache.
 #[derive(Debug)]
 pub struct ResidentPlan {
     text: TextPlan,
@@ -416,6 +418,7 @@ struct Run<'a> {
     stats: &'a mut ResidentStats,
     host: Vec<f32>,
     frequencies: Vec<f64>,
+    visual: Option<&'a VisualPrompt<'a>>,
 }
 
 impl Run<'_> {
@@ -550,6 +553,31 @@ impl Run<'_> {
         self.check(&hidden)
     }
 
+    // The physical row belongs to this chunk. Its rotary coordinates are
+    // absolute and keep the image compression offset through cached decode.
+    fn rotary_tables(
+        &mut self,
+        index: usize,
+        position: usize,
+    ) -> Result<(F32TensorView, F32TensorView)> {
+        let dim = self.shape.head_dim;
+        let row = self.scratch.rope.view(index * dim, dim)?;
+        let coeff = &mut self.host[..dim];
+        let (cos, sin) = coeff.split_at_mut(dim / 2);
+        if let Some(visual) = self.visual {
+            visual.rope_at(&self.frequencies, position, cos, sin)?;
+        } else {
+            rope_at(&self.frequencies, position, cos, sin)?;
+        }
+        ensure!(
+            coeff.iter().all(|v| v.is_finite()),
+            "nonfinite rotary coefficients"
+        );
+        (self.poll)()?;
+        self.device.write_f32(&row, coeff)?;
+        Ok((row.view(0, dim / 2)?, row.view(dim / 2, dim / 2)?))
+    }
+
     fn chunk(
         &mut self,
         plan: &ResidentPlan,
@@ -571,28 +599,19 @@ impl Run<'_> {
         // A rotary pair is shared by every layer at the same absolute position.
         let mut rope = Vec::with_capacity(b);
         for (i, &id) in ids.iter().enumerate() {
-            plan.text.embedding.embedding_row(
-                self.device,
-                self.source,
-                id as usize,
-                &hidden.view(i * s.dim, s.dim)?,
-                &mut self.stats.body,
-                self.poll,
-            )?;
-            let row = t.rope.view(i * s.head_dim, s.head_dim)?;
-            let coeff = &mut self.host[..s.head_dim];
-            let (cos, sin) = coeff.split_at_mut(s.head_dim / 2);
-            rope_at(&self.frequencies, start + i, cos, sin)?;
-            ensure!(
-                coeff.iter().all(|v| v.is_finite()),
-                "nonfinite rotary coefficients"
-            );
-            (self.poll)()?;
-            self.device.write_f32(&row, coeff)?;
-            rope.push((
-                row.view(0, s.head_dim / 2)?,
-                row.view(s.head_dim / 2, s.head_dim / 2)?,
-            ));
+            let position = start + i;
+            let destination = hidden.view(i * s.dim, s.dim)?;
+            if !self.upload_image_row(position, &destination)? {
+                plan.text.embedding.embedding_row(
+                    self.device,
+                    self.source,
+                    id as usize,
+                    &destination,
+                    &mut self.stats.body,
+                    self.poll,
+                )?;
+            }
+            rope.push(self.rotary_tables(i, position)?);
         }
         self.check(&hidden)?;
         let span = plan.capacity * s.kv();
@@ -604,6 +623,8 @@ impl Run<'_> {
                 .with_context(|| format!("resident layer {i} attention"))?;
             self.feed_forward(layer, weights, b)
                 .with_context(|| format!("resident layer {i} FFN"))?;
+            self.deepstack(i, start, b)
+                .with_context(|| format!("resident layer {i} DeepStack"))?;
         }
         (self.poll)()?;
         self.stats.completed_chunks = self
@@ -677,6 +698,62 @@ impl PreparedResident<'_> {
         steps: usize,
         stops: &[u32],
         working_limit_bytes: u64,
+        control: impl FnMut() -> Result<()>,
+        emit: impl FnMut(u32) -> Result<()>,
+        observe: impl FnMut(&[f32]) -> Result<()>,
+    ) -> Result<GenerateOutput> {
+        self.generate(
+            model,
+            prompt,
+            None,
+            steps,
+            stops,
+            working_limit_bytes,
+            control,
+            emit,
+            observe,
+        )
+    }
+
+    /// Generate from a single validated image span, reusing the normal KV and
+    /// scratch arenas. The caller owns the encoder features and budgets them
+    /// separately. Each placeholder replaces a packed embedding lookup. Three
+    /// residual rows per cell are added on the selected execution device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_image_with_scores(
+        &mut self,
+        model: &QwenModel,
+        prompt: &[u32],
+        features: &VisionFeatures,
+        steps: usize,
+        stops: &[u32],
+        working_limit_bytes: u64,
+        control: impl FnMut() -> Result<()>,
+        emit: impl FnMut(u32) -> Result<()>,
+        observe: impl FnMut(&[f32]) -> Result<()>,
+    ) -> Result<GenerateOutput> {
+        self.generate(
+            model,
+            prompt,
+            Some(features),
+            steps,
+            stops,
+            working_limit_bytes,
+            control,
+            emit,
+            observe,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate(
+        &mut self,
+        model: &QwenModel,
+        prompt: &[u32],
+        features: Option<&VisionFeatures>,
+        steps: usize,
+        stops: &[u32],
+        working_limit_bytes: u64,
         mut control: impl FnMut() -> Result<()>,
         mut emit: impl FnMut(u32) -> Result<()>,
         mut observe: impl FnMut(&[f32]) -> Result<()>,
@@ -690,13 +767,22 @@ impl PreparedResident<'_> {
                 plan.working_bytes(model, prompt.len(), steps)? <= working_limit_bytes,
                 "resident working set exceeds budget"
             );
-            for ids in [prompt, stops] {
-                model.validate_text_tokens(ids)?;
-                ensure!(
-                    ids.iter().all(|&id| (id as usize) < shape.vocab),
-                    "invalid resident token ID"
-                );
-            }
+            ensure!(
+                prompt
+                    .iter()
+                    .chain(stops)
+                    .all(|&id| (id as usize) < shape.vocab),
+                "invalid resident token ID"
+            );
+            model.validate_text_tokens(stops)?;
+            let visual = if let Some(features) = features {
+                // Check cancellation before scanning the borrowed feature matrices.
+                control()?;
+                Some(model.image_prompt(prompt, features)?)
+            } else {
+                model.validate_text_tokens(prompt)?;
+                None
+            };
             let mut result = GenerateOutput {
                 generated: Vec::new(),
                 stop_token: None,
@@ -721,6 +807,7 @@ impl PreparedResident<'_> {
                 stats: &mut self.stats,
                 host,
                 frequencies: rope_frequencies(shape.base, shape.head_dim)?,
+                visual: visual.as_ref(),
             };
             let mut remaining = prompt;
             let mut last = 0;

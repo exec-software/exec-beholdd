@@ -14,11 +14,12 @@ const IMAGE_PAD: u32 = VISION_START + 3;
 /// A validated image span and the corresponding features borrowed from one
 /// encoder pass. Construct once for the prompt and retain through cached decode.
 #[derive(Debug)]
-pub(super) struct VisualPrompt<'a> {
+pub(crate) struct VisualPrompt<'a> {
     first: usize,
     end: usize,
     width: usize,
     compression: usize,
+    dim: usize,
     hidden_len: usize,
     feature_span: Range<usize>,
     merged: &'a [f32],
@@ -37,7 +38,7 @@ impl<'a> VisualPrompt<'a> {
         )
     }
 
-    fn from_rows(
+    pub(crate) fn from_rows(
         tokens: &[u32],
         width: usize,
         height: usize,
@@ -89,6 +90,7 @@ impl<'a> VisualPrompt<'a> {
             end,
             width,
             compression: count - width.max(height),
+            dim,
             hidden_len,
             feature_span,
             merged,
@@ -106,6 +108,23 @@ impl<'a> VisualPrompt<'a> {
 
     pub(super) fn contains(&self, position: usize) -> bool {
         (self.first..self.end).contains(&position)
+    }
+
+    // The whole prompt was checked before any device work. Chunk boundaries
+    // never reset these offsets and cached decode positions have no image row.
+    fn row_range(&self, absolute: usize) -> Option<Range<usize>> {
+        self.contains(absolute).then(|| {
+            let start = (absolute - self.first) * self.dim;
+            start..start + self.dim
+        })
+    }
+
+    pub(crate) fn merged_row(&self, absolute: usize) -> Option<&[f32]> {
+        Some(&self.merged[self.row_range(absolute)?])
+    }
+
+    pub(crate) fn residual_row(&self, layer: usize, absolute: usize) -> Option<&[f32]> {
+        Some(&self.deepstack.get(layer)?[self.row_range(absolute)?])
     }
 
     pub(super) fn embed(&self, hidden: &mut [f32]) -> Result<()> {
@@ -146,7 +165,7 @@ impl<'a> VisualPrompt<'a> {
         }
     }
 
-    pub(super) fn rope_at(
+    pub(crate) fn rope_at(
         &self,
         frequencies: &[f64],
         absolute: usize,

@@ -2008,7 +2008,7 @@ impl PreparedText<'_> {
 }
 
 impl QwenModel {
-    fn image_prompt<'a>(
+    pub(crate) fn image_prompt<'a>(
         &self,
         prompt: &[u32],
         features: &'a VisionFeatures,
