@@ -53,8 +53,29 @@ curl http://127.0.0.1:6768/v1/beholdd/info
 curl http://127.0.0.1:6768/v1/models
 ```
 
-See [Native serving](docs/serving.md) for chat completions, SSE, tool-call
+See [Native serving](docs/serving.md) for raw and chat completions, SSE, tool-call
 translation, model unloading, and the `beholdd-embed` API.
+
+## Moving off the legacy server
+
+Run this executable with its own config on port 6768. The older supervisor on
+6767 uses a different schema and may launch external backends. Move one model
+at a time by pointing its client at the new listener and checking
+`/v1/models`. The per-model `execution_backend` names the configured route.
+Verify a completion and the observed `loaded` state before retiring a deployment.
+
+The GGUF text path uses Beholdd's tokenizer, forward pass and native kernels.
+It needs neither a llama.cpp executable nor a linked llama library. GGUF is the
+input format. Reference comparisons in the source tree remain useful for
+testing. The optional [byte](docs/demiurge.md), [image](docs/image-generation.md),
+[video](docs/wan-video.md) and [audio](docs/audio-generation.md) workers have
+separate dependencies. A native text build does not replace those workers,
+a vision-language model, or an embeddings service.
+
+For a reproducible [CPU smoke test](docs/development.md#standalone-cpu-smoke-test),
+use the pinned small checkpoint with an empty executable search path. For
+GPU work follow the [HAG qualification procedure](docs/hag-qualification.md)
+before moving traffic. A legacy backend name alone cannot select native HAG.
 
 ## Current capabilities and limits
 
@@ -63,7 +84,7 @@ translation, model unloading, and the `beholdd-embed` API.
 | Native CPU serving | Dense `qwen3` and routed `qwen3moe` GGUF checkpoints |
 | Storage formats | Checked GGUF and Safetensors readers; serving currently requires GGUF |
 | Memory policy | Explicit budgets, resident or streamed weights, cgroup-aware admission, storage checks |
-| HTTP API | Health, capability discovery, model list/unload, chat completions and SSE |
+| HTTP API | Health, capability discovery, model list/unload, raw and chat completions, SSE |
 | Embedded API | The same native runtime without an HTTP listener |
 | Vulkan | Experimental packed operators and bounded routed-MoE qualification |
 | HAG | Explicit experimental Linux AMDGPU serving; model/device/context-specific qualification |

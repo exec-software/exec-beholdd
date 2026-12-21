@@ -500,3 +500,20 @@ block with synthetic boundary inputs, including its per-head width-128 norms and
 split-half RoPE. Full-model embedding/head residency, logits/token parity, GPU
 serving, broader inputs and performance were separate gates at this stage. Serving
 was then CPU-only; the later complete-model and serving records retain separate scopes.
+
+## Standalone CPU smoke test
+
+Use an existing local copy of the Qwen3-0.6B Q8_0 checkpoint identified in
+[HAG qualification](hag-qualification.md). This test checks the SHA-256 before
+launching a temporary loopback server with an empty PATH and its own home and
+config. It checks the known greedy answer to `Hello`, raw and chat JSON/SSE
+agreement, lazy residency, two unloads, reload and graceful SIGTERM. It selects
+CPU explicitly, even for a binary that includes HAG.
+
+```sh
+python3 tools/run_dev_guarded.py -- python3 tools/native_cpu_smoke.py \
+    /absolute/path/to/beholdd /absolute/path/to/Qwen3-0.6B-Q8_0.gguf
+```
+
+The test needs local solid-state storage and uses a 2 GiB execution budget
+inside the development supervisor's 3 GiB limit. It does not exercise the GPU.

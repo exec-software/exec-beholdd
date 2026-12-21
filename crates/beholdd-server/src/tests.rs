@@ -22,6 +22,7 @@ use super::{router, DEFAULT_MAX_TOKENS, MAX_TOKENS};
 
 #[path = "tests/openmythos.rs"]
 mod openmythos;
+mod completions;
 
 struct FakeRuntime {
     model: ModelInfo,

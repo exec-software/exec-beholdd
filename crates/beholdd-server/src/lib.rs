@@ -8,6 +8,7 @@
 #![warn(missing_docs)]
 
 mod audio;
+mod completions;
 mod image;
 mod inference_metrics;
 mod protocol;
@@ -46,7 +47,7 @@ use tokio_stream::StreamExt;
 use inference_metrics::InferenceMetrics;
 use protocol::{
     normalize_message_content, prepare_chat, render_byte_prompt, translate_output_for_dialect,
-    ChatMessage, ChatRequest, OutputDialect, ProtocolError, Role, ToolDefinition, TranslatedOutput,
+    ChatRequest, OutputDialect, ProtocolError, Role, ToolDefinition, TranslatedOutput,
     DEFAULT_MAX_TOKENS, MAX_TOKENS,
 };
 
@@ -116,6 +117,7 @@ fn router_with_state(state: AppState) -> Router {
         .route("/v1/beholdd/info", get(runtime_info))
         .route("/v1/models", get(models))
         .route("/v1/models/:id/unload", post(unload_model))
+        .route("/v1/completions", post(completions::complete))
         .route("/v1/chat/completions", post(chat_completions))
         .merge(video::routes())
         .merge(image::routes())
@@ -158,8 +160,15 @@ pub async fn serve_with_audio(
     image: Option<Arc<ImageJobs>>,
     audio: Option<Arc<AudioJobs>>,
 ) -> anyhow::Result<()> {
-    serve_with_audio_and_shutdown(listener, runtime, video, image, audio, std::future::pending())
-        .await
+    serve_with_audio_and_shutdown(
+        listener,
+        runtime,
+        video,
+        image,
+        audio,
+        std::future::pending(),
+    )
+    .await
 }
 
 /// Serve until `shutdown` resolves, then finish admitted requests before returning.
@@ -283,6 +292,9 @@ async fn models(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
                 "capabilities": capabilities,
                 "execution_limits": execution_limits,
             });
+            if let Some(backend) = state.runtime.configured_backend(&model.id) {
+                entry["execution_backend"] = json!(backend);
+            }
             if let Some(profile) = state.runtime.model_profile(&model.id) {
                 entry["display_name"] = json!(profile.display_name);
                 entry["context_length"] = json!(profile.context_bytes);
@@ -301,7 +313,12 @@ async fn chat_completions(
     payload: Result<Json<ChatRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let mut request = payload.map_err(ApiError::json)?.0;
-    validate_request(&state, &request)?;
+    validate_request(
+        &state,
+        &request.model,
+        request.temperature,
+        request.max_tokens,
+    )?;
     normalize_message_content(&mut request.messages, &request.model)
         .map_err(ApiError::request_protocol)?;
     let tools = request.tools.unwrap_or_default();
@@ -311,17 +328,47 @@ async fn chat_completions(
         .iter()
         .filter(|message| message.role == Role::Tool)
         .count();
-    let (generation_request, permit) = plan_admitted_request(
+    let prompt_tools = tools.clone();
+    let (generation, output_dialect, permit) = plan_admitted_request(
         Arc::clone(&state.runtime),
         state.admission,
         request.model.clone(),
-        request.messages,
-        tools.clone(),
         request.max_tokens,
-        request.enable_thinking,
-        request.preserve_thinking,
+        move |runtime, model, control| {
+            if runtime.model_profile(model).is_some() {
+                if request.enable_thinking.is_some() || request.preserve_thinking.is_some() {
+                    return Err(ApiError::invalid(
+                        "thinking options are unsupported for byte models",
+                        None,
+                        "unsupported_value",
+                    ));
+                }
+                Ok((
+                    render_byte_prompt(&request.messages, &prompt_tools)
+                        .map_err(ApiError::request_protocol)?,
+                    OutputDialect::CoderXml,
+                ))
+            } else {
+                let template = runtime
+                    .chat_template_controlled(model, control)
+                    .map_err(ApiError::runtime)?;
+                control().map_err(ApiError::runtime)?;
+                prepare_chat(
+                    &request.messages,
+                    &prompt_tools,
+                    &template,
+                    request.enable_thinking,
+                    request.preserve_thinking,
+                )
+                .map_err(ApiError::request_protocol)
+            }
+        },
     )
     .await?;
+    let generation_request = PreparedRequest {
+        generation,
+        output_dialect,
+    };
     let response_id = next_response_id();
     let created = unix_timestamp();
     let metrics = profile.and_then(|profile| {
@@ -369,16 +416,21 @@ struct PreparedRequest {
     output_dialect: OutputDialect,
 }
 
-async fn plan_admitted_request(
+// Both routes hold the same permit from preflight through the last native
+// callback. Only Chat resolves a checkpoint template and output dialect.
+async fn plan_admitted_request<D: Send + 'static>(
     runtime: Arc<dyn InferenceRuntime>,
     admission: Arc<Semaphore>,
     model: String,
-    messages: Vec<ChatMessage>,
-    tools: Vec<ToolDefinition>,
     max_new_tokens: Option<usize>,
-    enable_thinking: Option<bool>,
-    preserve_thinking: Option<bool>,
-) -> Result<(PreparedRequest, OwnedSemaphorePermit), ApiError> {
+    prepare_prompt: impl FnOnce(
+            &dyn InferenceRuntime,
+            &str,
+            &mut (dyn FnMut() -> anyhow::Result<()> + Send),
+        ) -> Result<(String, D), ApiError>
+        + Send
+        + 'static,
+) -> Result<(GenerateRequest, D, OwnedSemaphorePermit), ApiError> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let mut cancel_on_drop = CancelOnDrop::new(Arc::clone(&cancelled));
     // Queue without occupying a blocking worker. Once admitted, the same permit
@@ -407,32 +459,7 @@ async fn plan_admitted_request(
                 .resolve(1, Some(explicit), DEFAULT_MAX_TOKENS)
                 .map_err(|error| ApiError::runtime(error.into()))?;
         }
-        let (prompt, output_dialect) = if runtime.model_profile(&model).is_some() {
-            if enable_thinking.is_some() || preserve_thinking.is_some() {
-                return Err(ApiError::invalid(
-                    "thinking options are unsupported for byte models",
-                    None,
-                    "unsupported_value",
-                ));
-            }
-            (
-                render_byte_prompt(&messages, &tools).map_err(ApiError::request_protocol)?,
-                OutputDialect::CoderXml,
-            )
-        } else {
-            let template = runtime
-                .chat_template_controlled(&model, &mut control)
-                .map_err(ApiError::runtime)?;
-            control().map_err(ApiError::runtime)?;
-            prepare_chat(
-                &messages,
-                &tools,
-                &template,
-                enable_thinking,
-                preserve_thinking,
-            )
-            .map_err(ApiError::request_protocol)?
-        };
+        let (prompt, dialect) = prepare_prompt(runtime.as_ref(), &model, &mut control)?;
         control().map_err(ApiError::runtime)?;
         let request = runtime
             .plan_request_controlled(
@@ -444,38 +471,34 @@ async fn plan_admitted_request(
             )
             .map_err(ApiError::runtime)?;
         control().map_err(ApiError::runtime)?;
-        Ok::<_, ApiError>((
-            PreparedRequest {
-                generation: request,
-                output_dialect,
-            },
-            permit,
-        ))
+        Ok::<_, ApiError>((request, dialect, permit))
     })
     .await;
     cancel_on_drop.disarm();
     worker.map_err(ApiError::join)?
 }
 
-fn validate_request(state: &AppState, request: &ChatRequest) -> Result<(), ApiError> {
-    if request.model.trim().is_empty() {
+fn validate_request(
+    state: &AppState,
+    model: &str,
+    temperature: Option<f64>,
+    max_tokens: Option<usize>,
+) -> Result<(), ApiError> {
+    if model.trim().is_empty() {
         return Err(ApiError::invalid(
             "model must not be empty",
             Some("model"),
             "invalid_model",
         ));
     }
-    if request
-        .temperature
-        .is_some_and(|temperature| temperature != 0.0)
-    {
+    if temperature.is_some_and(|temperature| temperature != 0.0) {
         return Err(ApiError::invalid(
             "temperature is unsupported; omit it or set it to 0",
             Some("temperature"),
             "unsupported_value",
         ));
     }
-    if let Some(max_tokens) = request.max_tokens {
+    if let Some(max_tokens) = max_tokens {
         if max_tokens == 0 || max_tokens > MAX_TOKENS {
             return Err(ApiError::invalid(
                 format!("max_tokens must be between 1 and {MAX_TOKENS}"),
@@ -485,10 +508,10 @@ fn validate_request(state: &AppState, request: &ChatRequest) -> Result<(), ApiEr
         }
     }
     let models = state.runtime.models().map_err(ApiError::runtime)?;
-    if !models.into_iter().any(|model| model.id == request.model) {
+    if !models.into_iter().any(|entry| entry.id == model) {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
-            format!("model {:?} was not found", request.model),
+            format!("model {:?} was not found", model),
             "invalid_request_error",
             Some("model"),
             "model_not_found",
@@ -511,33 +534,7 @@ async fn nonstream_response(
         generation: request,
         output_dialect,
     } = request;
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let mut cancel_on_drop = CancelOnDrop::new(cancelled.clone());
-    let worker = tokio::task::spawn_blocking(move || {
-        // Keep admission with the detached blocking work if the HTTP handler is dropped.
-        // Releasing it with the handler would allow a replacement request to overlap the
-        // still-running native call.
-        let _permit = permit;
-        let control_cancelled = cancelled.clone();
-        let mut control = move || -> anyhow::Result<()> {
-            if control_cancelled.load(Ordering::Acquire) {
-                Err(anyhow!("request was cancelled by the client"))
-            } else {
-                Ok(())
-            }
-        };
-        let mut discard = move |_piece: &str| -> anyhow::Result<()> {
-            if cancelled.load(Ordering::Acquire) {
-                Err(anyhow!("request was cancelled by the client"))
-            } else {
-                Ok(())
-            }
-        };
-        runtime.generate_controlled(request, &mut control, &mut discard)
-    })
-    .await;
-    cancel_on_drop.disarm();
-    let generation = worker.map_err(ApiError::join)?.map_err(ApiError::runtime)?;
+    let generation = generate_admitted(runtime, permit, request).await?;
     let translated = translate_output_for_dialect(&generation.text, &tools, output_dialect)
         .map_err(ApiError::generated_protocol)?;
     let finish_reason = finish_reason(&generation, &translated);
@@ -591,6 +588,40 @@ async fn nonstream_response(
     .into_response())
 }
 
+async fn generate_admitted(
+    runtime: Arc<dyn InferenceRuntime>,
+    permit: OwnedSemaphorePermit,
+    request: GenerateRequest,
+) -> Result<Generation, ApiError> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut cancel_on_drop = CancelOnDrop::new(cancelled.clone());
+    let worker = tokio::task::spawn_blocking(move || {
+        // Keep admission with the detached blocking work if the HTTP handler is dropped.
+        // Releasing it with the handler would allow a replacement request to overlap the
+        // still-running native call.
+        let _permit = permit;
+        let control_cancelled = cancelled.clone();
+        let mut control = move || -> anyhow::Result<()> {
+            if control_cancelled.load(Ordering::Acquire) {
+                Err(anyhow!("request was cancelled by the client"))
+            } else {
+                Ok(())
+            }
+        };
+        let mut discard = move |_piece: &str| -> anyhow::Result<()> {
+            if cancelled.load(Ordering::Acquire) {
+                Err(anyhow!("request was cancelled by the client"))
+            } else {
+                Ok(())
+            }
+        };
+        runtime.generate_controlled(request, &mut control, &mut discard)
+    })
+    .await;
+    cancel_on_drop.disarm();
+    worker.map_err(ApiError::join)?.map_err(ApiError::runtime)
+}
+
 struct CancelOnDrop {
     cancelled: Arc<AtomicBool>,
     armed: bool,
@@ -627,7 +658,6 @@ fn streaming_response(
     created: u64,
     mut metrics: Option<InferenceMetrics>,
 ) -> Response {
-    let (sender, receiver) = mpsc::channel::<Event>(STREAM_QUEUE);
     let role = chunk_event(
         &response_id,
         created,
@@ -635,12 +665,54 @@ fn streaming_response(
         json!({"role": "assistant"}),
         None,
     );
-    // A fresh bounded queue always has room. Should that invariant change, the worker
-    // still emits a terminal error rather than making the handler wait on generation.
-    let _ = sender.try_send(role);
+    stream_admitted(permit, Some(role), move |worker_sender| {
+        if matches!(request.output_dialect, OutputDialect::OpenMythos { .. }) {
+            stream_openmythos_generation(
+                runtime,
+                request,
+                &tools,
+                worker_sender,
+                &response_id,
+                created,
+                &model,
+            );
+        } else if tools.is_empty() {
+            stream_text_generation(
+                runtime,
+                request,
+                worker_sender,
+                &response_id,
+                created,
+                &model,
+                metrics.as_mut(),
+            );
+        } else {
+            stream_tool_generation(
+                runtime,
+                request,
+                &tools,
+                worker_sender,
+                &response_id,
+                created,
+                &model,
+                metrics.as_mut(),
+            );
+        }
+    })
+}
 
-    // Planning has completed before response headers, with admission retained. The
-    // receiver now owns cancellation; disconnected streams never enter generation.
+fn stream_admitted(
+    permit: OwnedSemaphorePermit,
+    initial: Option<Event>,
+    generate: impl FnOnce(&mpsc::Sender<Event>) + Send + 'static,
+) -> Response {
+    let (sender, receiver) = mpsc::channel::<Event>(STREAM_QUEUE);
+    if let Some(initial) = initial {
+        // A fresh bounded queue always has room for the Chat role.
+        let _ = sender.try_send(initial);
+    }
+
+    // Planning has completed before response headers, with admission retained.
     tokio::spawn(async move {
         if sender.is_closed() {
             return;
@@ -648,37 +720,8 @@ fn streaming_response(
         let worker_sender = sender.clone();
         let worker = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            if matches!(request.output_dialect, OutputDialect::OpenMythos { .. }) {
-                stream_openmythos_generation(
-                    runtime,
-                    request,
-                    &tools,
-                    &worker_sender,
-                    &response_id,
-                    created,
-                    &model,
-                );
-            } else if tools.is_empty() {
-                stream_text_generation(
-                    runtime,
-                    request,
-                    &worker_sender,
-                    &response_id,
-                    created,
-                    &model,
-                    metrics.as_mut(),
-                );
-            } else {
-                stream_tool_generation(
-                    runtime,
-                    request,
-                    &tools,
-                    &worker_sender,
-                    &response_id,
-                    created,
-                    &model,
-                    metrics.as_mut(),
-                );
+            if !worker_sender.is_closed() {
+                generate(&worker_sender);
             }
         });
         if let Err(error) = worker.await {
@@ -1066,9 +1109,15 @@ fn runtime_finish_reason(reason: RuntimeFinishReason) -> &'static str {
 }
 
 fn next_response_id() -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    response_id("chatcmpl")
+}
+
+fn response_id(prefix: &str) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
     format!(
-        "chatcmpl-beholdd-{:x}-{}-{}",
+        "{prefix}-beholdd-{:x}-{}-{}",
         now.as_nanos(),
         std::process::id(),
         REQUEST_ID.fetch_add(1, Ordering::Relaxed)

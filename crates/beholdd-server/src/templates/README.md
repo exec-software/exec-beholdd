@@ -17,7 +17,9 @@ Both upstream license files retain the notice: Copyright 2024 Alibaba Cloud.
   `$BEHOLDD_MODEL_DIR/qwen3-0.6b-draft/` on 2026-10-08 using only GGUF
   metadata. Length 4,905 bytes; SHA-256
   `5da44855ab7e0641774d5ed0ff0b4f89671d01df7d316e54d06557a962211cb4`.
-  Text and function-tool messages are implemented, with unspecified thinking mode.
+  Text and function-tool messages support `enable_thinking`. Omitting it or
+  setting it to true keeps the default generation prefix. False appends the
+  template's empty thinking block before generation.
   Tool definitions use the Transformers v4.51.3 `tojson` filter semantics
   (insertion order, Unicode, and spaces after commas/colons); historical argument
   strings are inserted verbatim after validation. Generated calls use JSON,
@@ -48,8 +50,8 @@ Both upstream license files retain the notice: Copyright 2024 Alibaba Cloud.
   Its text-only protocol retains separate `reasoning_content`, default thinking
   and history preservation from the pinned alternate-host llama deployment. It uses XML
   tool calls, ordered arguments, ASCII whitespace trimming and the pinned C++
-  JSON numeric spelling. Explicit `enable_thinking` and `preserve_thinking` request
-  options, developer instructions and assistant `reasoning_content` are scoped
+  JSON numeric spelling. It also accepts `enable_thinking`. The `preserve_thinking` request
+  option, developer instructions and assistant `reasoning_content` are scoped
   to this exact template. Image/audio/video input remains unsupported. Recognition
   does not qualify a checkpoint for native execution or establish its vocabulary
   stop IDs; those are separate runtime admission requirements.
