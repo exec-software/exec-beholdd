@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use beholdd_runtime::ChatTemplate;
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 #[path = "protocol/openmythos.rs"]
 pub(crate) mod openmythos;
@@ -15,6 +16,14 @@ mod qwen3_output;
 pub(crate) const QWEN3_CHAT_TEMPLATE: &str = include_str!("templates/qwen3-0.6b.jinja");
 pub(crate) const QWEN3_CODER_CHAT_TEMPLATE: &str = include_str!("templates/qwen3-coder-30b.jinja");
 pub(crate) const OPENMYTHOS_CHAT_TEMPLATE: &str = include_str!("templates/openmythos-27b.jinja");
+
+// Pin the complete GGUF template, including whitespace. No Jinja code is
+// executed and a model name alone cannot enable this text-only protocol.
+fn is_qwen3_vl_template(template: &str) -> bool {
+    template.len() == 5292
+        && format!("{:x}", Sha256::digest(template.as_bytes()))
+            == "3636d0f0bd6bef02654cdffdc447b79cb2cef8ab02cc75267345946291a489e4"
+}
 
 pub(crate) const DEFAULT_MAX_TOKENS: usize = 512;
 pub(crate) const MAX_TOKENS: usize = 8_192;
@@ -49,6 +58,10 @@ pub(crate) struct ChatMessage {
     pub(crate) role: Role,
     #[serde(default)]
     pub(crate) content: Option<Value>,
+    // Qwen3-VL tests the original array's truthiness when separating calls,
+    // even when its text parts concatenate to an empty string.
+    #[serde(skip)]
+    nonempty_content_parts: bool,
     #[serde(default)]
     pub(crate) name: Option<String>,
     #[serde(default)]
@@ -234,6 +247,7 @@ pub(crate) fn normalize_message_content(
                 }
             }
         }
+        message.nonempty_content_parts = !parts.is_empty();
         message.content = Some(Value::String(text));
     }
     Ok(())
@@ -289,7 +303,10 @@ pub(crate) fn render_prompt_for_template(
     match template {
         ChatTemplate::Legacy => render_prompt(messages, tools),
         ChatTemplate::Checkpoint(Some(template)) if template == QWEN3_CHAT_TEMPLATE => {
-            render_qwen3(messages, tools)
+            render_qwen3(messages, tools, QwenHistory::Thinking)
+        }
+        ChatTemplate::Checkpoint(Some(template)) if is_qwen3_vl_template(template) => {
+            render_qwen3(messages, tools, QwenHistory::Literal)
         }
         ChatTemplate::Checkpoint(Some(template)) if template == QWEN3_CODER_CHAT_TEMPLATE => {
             render_prompt(messages, tools)
@@ -302,11 +319,18 @@ pub(crate) fn render_prompt_for_template(
     }
 }
 
-/// The exact Qwen3 template's supported text/tool subset, with thinking mode left
-/// unspecified. Preserve wire messages; normalization applies only to rendering.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QwenHistory {
+    Thinking,
+    Literal,
+}
+
+/// Both templates share the JSON tool grammar. Only the original Qwen3
+/// template rewrites assistant thinking blocks.
 fn render_qwen3(
     messages: &[ChatMessage],
     tools: &[ToolDefinition],
+    history: QwenHistory,
 ) -> Result<String, ProtocolError> {
     reject_openmythos_metadata(messages)?;
     if messages.is_empty() {
@@ -426,7 +450,9 @@ fn render_qwen3(
                 prompt.push_str(raw);
             }
             Role::Assistant => {
-                let (content, reasoning) = if let Some((before, _)) = raw.split_once("</think>") {
+                let (content, reasoning) = if history == QwenHistory::Literal {
+                    (raw, "")
+                } else if let Some((before, _)) = raw.split_once("</think>") {
                     let content = raw
                         .rsplit_once("</think>")
                         .expect("closing tag exists")
@@ -442,7 +468,8 @@ fn render_qwen3(
                     (raw, "")
                 };
                 prompt.push_str("<|im_start|>assistant\n");
-                if index > last_query
+                if history == QwenHistory::Thinking
+                    && index > last_query
                     && (index + 1 == messages.len()
                         || !reasoning
                             .trim_matches(|c: char| {
@@ -464,7 +491,10 @@ fn render_qwen3(
                     .iter()
                     .enumerate()
                 {
-                    if call_index > 0 || !content.is_empty() {
+                    if call_index > 0
+                        || !content.is_empty()
+                        || (history == QwenHistory::Literal && message.nonempty_content_parts)
+                    {
                         prompt.push('\n');
                     }
                     prompt.push_str("<tool_call>\n{\"name\": \"");
@@ -491,6 +521,23 @@ fn render_qwen3(
         }
         prompt.push_str("<|im_end|>\n");
     }
+    // Check the rendered text too, since markers can span normalized parts
+    // or arrive in a tool definition, argument string or historical result.
+    if history == QwenHistory::Literal
+        && [
+            "<|vision_start|>",
+            "<|vision_end|>",
+            "<|vision_pad|>",
+            "<|image_pad|>",
+            "<|video_pad|>",
+        ]
+        .iter()
+        .any(|marker| prompt.contains(marker))
+    {
+        return Err(ProtocolError::unsupported_message_content(
+            "Qwen3-VL text completion does not accept vision placeholders",
+        ));
+    }
     // /no_think remains ordinary user text. Only prepare_chat applies the
     // explicit enable_thinking option to this generation prompt.
     prompt.push_str("<|im_start|>assistant\n");
@@ -515,7 +562,9 @@ pub(crate) fn output_dialect_for_template(
         ChatTemplate::Checkpoint(Some(template)) if template == QWEN3_CODER_CHAT_TEMPLATE => {
             Ok(OutputDialect::CoderXml)
         }
-        ChatTemplate::Checkpoint(Some(template)) if template == QWEN3_CHAT_TEMPLATE => {
+        ChatTemplate::Checkpoint(Some(template))
+            if template == QWEN3_CHAT_TEMPLATE || is_qwen3_vl_template(template) =>
+        {
             Ok(OutputDialect::Qwen3Json)
         }
         ChatTemplate::Checkpoint(_) => Err(ProtocolError {
@@ -1500,6 +1549,10 @@ fn value_matches_type(value: &Value, kind: &str) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+#[path = "protocol/qwen3_vl_tests.rs"]
+mod qwen3_vl_tests;
 
 #[cfg(test)]
 mod tests {

@@ -1,8 +1,9 @@
 # Supported checkpoint chat templates
 
 These files are exact `tokenizer.chat_template` metadata bytes, including their
-original final-newline state. Runtime selection compares complete strings; a
-model name or architecture tag is not a template identity. The two original Qwen
+original final-newline state. Runtime selection matches the full template or its
+pinned length and digest. Model names and architecture tags do not select a
+renderer. The two original Qwen
 template files are from Qwen models distributed under Apache-2.0. See the included
 [license text](LICENSE-APACHE-2.0), copied from the local system's standard
 Apache-2.0 license, and the official upstream licenses for
@@ -25,6 +26,14 @@ Both upstream license files retain the notice: Copyright 2024 Alibaba Cloud.
   strings are inserted verbatim after validation. Generated calls use JSON,
   separately from the Coder XML dialect. The independent Jinja
   [oracle fixtures](../../tests/fixtures/qwen3-tools/README.md) pin that contract.
+- Qwen3-VL-8B-Instruct text Chat uses the 5,292-byte template from the local
+  `Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf`. Only its SHA-256 is stored here,
+  `3636d0f0bd6bef02654cdffdc447b79cb2cef8ab02cc75267345946291a489e4`.
+  The text renderer shares the Qwen3 JSON tool grammar and preserves assistant
+  text literally, including any `<think>` tags. It rejects thinking overrides,
+  separate reasoning fields, developer messages, vision placeholders and
+  non-text content. The ignored `real_qwen3_vl_template_selects_literal_history_and_json_only`
+  test reads metadata from the file named by `BEHOLDD_QWEN3_VL_MODEL`.
 - `qwen3-coder-30b.jinja`: [the qualified Qwen3-Coder-30B-A3B-Instruct-Q8_0 artifact](https://huggingface.co/lmstudio-community/Qwen3-Coder-30B-A3B-Instruct-GGUF/resolve/1f4ceb1041258b3fbfe59e1175d1321c6b41863b/Qwen3-Coder-30B-A3B-Instruct-Q8_0.gguf).
   An 8-MiB metadata-prefix request recovered the exact 6,722-byte template;
   SHA-256 `672e747c77e990320152343b0a4951222e40de5645297905d89afba05586d827`.
@@ -63,8 +72,8 @@ is preserved; this does not extend its supported tool-schema subset.
 Tool definitions and Qwen3 JSON arguments reject duplicate keys and integer
 literals outside the exact i64/u64 range. Floating-point numbers must be finite;
 integer `-0` follows Python JSON normalization to `0`, while `-0.0` stays a float.
-Explicit `reasoning_content` and thinking request options remain unsupported by
-the original Qwen3 and Coder protocols. OpenMythos admits signed-i64 integers and
+Only OpenMythos accepts explicit `reasoning_content`. The original Qwen3 template
+accepts `enable_thinking` and the Coder and VL templates reject both thinking options. OpenMythos admits signed-i64 integers and
 finite floats in `[-2^63,2^63)` for its pinned renderer's numeric conversion domain.
 Its six-significant-digit prompt formatting does not modify the request JSON or
 the actual values returned in generated tool calls.
