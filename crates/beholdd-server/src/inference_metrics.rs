@@ -7,8 +7,6 @@ use std::time::Instant;
 use beholdd_runtime::{Generation, ModelProfile};
 use serde_json::{json, Value};
 
-use crate::protocol::{ChatMessage, Role};
-
 static APPEND_LOCK: Mutex<()> = Mutex::new(());
 
 pub(crate) struct InferenceMetrics {
@@ -26,7 +24,7 @@ impl InferenceMetrics {
         model: &str,
         prompt_bytes: usize,
         streaming: bool,
-        messages: &[ChatMessage],
+        tool_results: usize,
         offered_tools: usize,
     ) -> Option<Self> {
         Some(Self {
@@ -39,7 +37,7 @@ impl InferenceMetrics {
                 "checkpoint_sha256": profile.checkpoint_sha256,
                 "rendered_prompt_bytes": prompt_bytes,
                 "offered_tools": offered_tools,
-                "tool_results": messages.iter().filter(|message| message.role == Role::Tool).count(),
+                "tool_results": tool_results,
                 "streaming": streaming,
             }),
             finished: false,

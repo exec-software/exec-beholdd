@@ -1,8 +1,8 @@
 //! OpenAI-compatible HTTP for the beholdd runtime.
 //!
-//! This crate owns HTTP and the Qwen3-Coder chat/tool wire translation. Inference stays
-//! behind [`beholdd_runtime::InferenceRuntime`], which also makes every route testable
-//! without loading a model.
+//! This crate owns HTTP and checkpoint-selected chat and tool translation.
+//! Inference stays behind [`beholdd_runtime::InferenceRuntime`], which also makes
+//! every route testable without loading a model.
 
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
@@ -34,19 +34,20 @@ use beholdd_runtime::image::ImageJobs;
 use beholdd_runtime::video::VideoJobs;
 use beholdd_runtime::{
     FinishReason as RuntimeFinishReason, GenerateRequest, Generation, InferenceRuntime,
-    ModelCapabilities, ModelCompatibility, UnloadError,
+    ModelCapabilities, ModelCompatibility, RequestError, UnloadError,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 
 use inference_metrics::InferenceMetrics;
 use protocol::{
-    normalize_message_content, render_byte_prompt, render_prompt, translate_output, ChatRequest, ProtocolError,
-    ToolDefinition, TranslatedOutput, DEFAULT_MAX_TOKENS, MAX_TOKENS,
+    normalize_message_content, prepare_chat, render_byte_prompt, translate_output_for_dialect,
+    ChatMessage, ChatRequest, OutputDialect, ProtocolError, Role, ToolDefinition, TranslatedOutput,
+    DEFAULT_MAX_TOKENS, MAX_TOKENS,
 };
 
 static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -100,6 +101,16 @@ pub fn router_with_audio(
     image: Option<Arc<ImageJobs>>,
     audio: Option<Arc<AudioJobs>>,
 ) -> Router {
+    router_with_state(AppState {
+        runtime,
+        admission: Arc::new(Semaphore::new(1)),
+        video,
+        image,
+        audio,
+    })
+}
+
+fn router_with_state(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/v1/beholdd/info", get(runtime_info))
@@ -109,13 +120,7 @@ pub fn router_with_audio(
         .merge(video::routes())
         .merge(image::routes())
         .merge(audio::routes())
-        .with_state(AppState {
-            runtime,
-            admission: Arc::new(Semaphore::new(1)),
-            video,
-            image,
-            audio,
-        })
+        .with_state(state)
 }
 
 /// Serve the OpenAI-compatible application on an already-bound listener.
@@ -142,9 +147,7 @@ pub async fn serve_with_media(
     video: Option<Arc<VideoJobs>>,
     image: Option<Arc<ImageJobs>>,
 ) -> anyhow::Result<()> {
-    axum::serve(listener, router_with_media(runtime, video, image))
-        .await
-        .context("beholdd HTTP server stopped unexpectedly")
+    serve_with_audio(listener, runtime, video, image, None).await
 }
 
 /// Serve all configured media architectures.
@@ -155,9 +158,47 @@ pub async fn serve_with_audio(
     image: Option<Arc<ImageJobs>>,
     audio: Option<Arc<AudioJobs>>,
 ) -> anyhow::Result<()> {
-    axum::serve(listener, router_with_audio(runtime, video, image, audio))
+    serve_with_audio_and_shutdown(listener, runtime, video, image, audio, std::future::pending())
         .await
-        .context("beholdd HTTP server stopped unexpectedly")
+}
+
+/// Serve until `shutdown` resolves, then finish admitted requests before returning.
+pub async fn serve_with_shutdown(
+    listener: TcpListener,
+    runtime: Arc<dyn InferenceRuntime>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    serve_with_audio_and_shutdown(listener, runtime, None, None, None, shutdown).await
+}
+
+/// Drain admitted HTTP work before the caller shuts down its media workers.
+pub async fn serve_with_audio_and_shutdown(
+    listener: TcpListener,
+    runtime: Arc<dyn InferenceRuntime>,
+    video: Option<Arc<VideoJobs>>,
+    image: Option<Arc<ImageJobs>>,
+    audio: Option<Arc<AudioJobs>>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let admission = Arc::new(Semaphore::new(1));
+    let app = router_with_state(AppState {
+        runtime,
+        admission: Arc::clone(&admission),
+        video,
+        image,
+        audio,
+    });
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
+        .context("beholdd HTTP server stopped unexpectedly");
+    // A disconnected handler can leave detached planning/generation work. Its
+    // permit stays in that blocking worker; wait for it even when Axum failed.
+    let _finished = admission
+        .acquire_owned()
+        .await
+        .context("waiting for admitted HTTP work during shutdown")?;
+    result
 }
 
 async fn health() -> Json<Value> {
@@ -222,6 +263,10 @@ async fn models(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
     let data = models
         .into_iter()
         .map(|model| {
+            let execution_limits = state
+                .runtime
+                .execution_limits(&model.id)
+                .map_err(ApiError::runtime)?;
             let (compatibility, capabilities) = match model.compatibility {
                 ModelCompatibility::Unverified => ("unverified", Vec::new()),
                 ModelCompatibility::Compatible(ModelCapabilities::CompletionOnly) => {
@@ -236,6 +281,7 @@ async fn models(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
                 "loaded": model.loaded,
                 "compatibility": compatibility,
                 "capabilities": capabilities,
+                "execution_limits": execution_limits,
             });
             if let Some(profile) = state.runtime.model_profile(&model.id) {
                 entry["display_name"] = json!(profile.display_name);
@@ -244,9 +290,9 @@ async fn models(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
                 entry["max_output_bytes"] = json!(profile.max_output_bytes);
                 entry["checkpoint_sha256"] = json!(profile.checkpoint_sha256);
             }
-            entry
+            Ok(entry)
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, ApiError>>()?;
     Ok(Json(json!({"object": "list", "data": data})))
 }
 
@@ -260,31 +306,41 @@ async fn chat_completions(
         .map_err(ApiError::request_protocol)?;
     let tools = request.tools.unwrap_or_default();
     let profile = state.runtime.model_profile(&request.model);
-    let prompt = if profile.is_some() {
-        render_byte_prompt(&request.messages, &tools)
-    } else {
-        render_prompt(&request.messages, &tools)
-    }
-    .map_err(ApiError::request_protocol)?;
-    let max_new_tokens = request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+    let tool_results = request
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::Tool)
+        .count();
+    let (generation_request, permit) = plan_admitted_request(
+        Arc::clone(&state.runtime),
+        state.admission,
+        request.model.clone(),
+        request.messages,
+        tools.clone(),
+        request.max_tokens,
+        request.enable_thinking,
+        request.preserve_thinking,
+    )
+    .await?;
     let response_id = next_response_id();
     let created = unix_timestamp();
     let metrics = profile.and_then(|profile| {
         InferenceMetrics::new(
-            profile, &response_id, created, &request.model, prompt.len(),
-            request.stream, &request.messages, tools.len(),
+            profile,
+            &response_id,
+            created,
+            &request.model,
+            generation_request.generation.prompt.len(),
+            request.stream,
+            tool_results,
+            tools.len(),
         )
     });
-    let generation_request = GenerateRequest {
-        model: request.model.clone(),
-        prompt,
-        max_new_tokens,
-    };
 
     if request.stream {
         Ok(streaming_response(
             state.runtime,
-            state.admission,
+            permit,
             generation_request,
             request.model,
             tools,
@@ -295,7 +351,7 @@ async fn chat_completions(
     } else {
         nonstream_response(
             state.runtime,
-            state.admission,
+            permit,
             generation_request,
             request.model,
             tools,
@@ -305,6 +361,100 @@ async fn chat_completions(
         )
         .await
     }
+}
+
+struct PreparedRequest {
+    generation: GenerateRequest,
+    // Keep parsing bound to the exact template used for this admitted prompt.
+    output_dialect: OutputDialect,
+}
+
+async fn plan_admitted_request(
+    runtime: Arc<dyn InferenceRuntime>,
+    admission: Arc<Semaphore>,
+    model: String,
+    messages: Vec<ChatMessage>,
+    tools: Vec<ToolDefinition>,
+    max_new_tokens: Option<usize>,
+    enable_thinking: Option<bool>,
+    preserve_thinking: Option<bool>,
+) -> Result<(PreparedRequest, OwnedSemaphorePermit), ApiError> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut cancel_on_drop = CancelOnDrop::new(Arc::clone(&cancelled));
+    // Queue without occupying a blocking worker. Once admitted, the same permit
+    // belongs to planning and generation, even if the HTTP future disappears.
+    let permit = admission
+        .acquire_owned()
+        .await
+        .map_err(ApiError::admission)?;
+    let worker = tokio::task::spawn_blocking(move || {
+        let mut control = || -> anyhow::Result<()> {
+            if cancelled.load(Ordering::Acquire) {
+                Err(anyhow!(
+                    "request was cancelled by the client during planning"
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        control().map_err(ApiError::runtime)?;
+        // Preserve refusal of an impossible explicit output limit before any
+        // checkpoint metadata. Only the actual rendered prompt can resolve omission.
+        if let Some(explicit) = max_new_tokens {
+            runtime
+                .execution_limits(&model)
+                .map_err(ApiError::runtime)?
+                .resolve(1, Some(explicit), DEFAULT_MAX_TOKENS)
+                .map_err(|error| ApiError::runtime(error.into()))?;
+        }
+        let (prompt, output_dialect) = if runtime.model_profile(&model).is_some() {
+            if enable_thinking.is_some() || preserve_thinking.is_some() {
+                return Err(ApiError::invalid(
+                    "thinking options are unsupported for byte models",
+                    None,
+                    "unsupported_value",
+                ));
+            }
+            (
+                render_byte_prompt(&messages, &tools).map_err(ApiError::request_protocol)?,
+                OutputDialect::CoderXml,
+            )
+        } else {
+            let template = runtime
+                .chat_template_controlled(&model, &mut control)
+                .map_err(ApiError::runtime)?;
+            control().map_err(ApiError::runtime)?;
+            prepare_chat(
+                &messages,
+                &tools,
+                &template,
+                enable_thinking,
+                preserve_thinking,
+            )
+            .map_err(ApiError::request_protocol)?
+        };
+        control().map_err(ApiError::runtime)?;
+        let request = runtime
+            .plan_request_controlled(
+                &model,
+                &prompt,
+                max_new_tokens,
+                DEFAULT_MAX_TOKENS,
+                &mut control,
+            )
+            .map_err(ApiError::runtime)?;
+        control().map_err(ApiError::runtime)?;
+        Ok::<_, ApiError>((
+            PreparedRequest {
+                generation: request,
+                output_dialect,
+            },
+            permit,
+        ))
+    })
+    .await;
+    cancel_on_drop.disarm();
+    worker.map_err(ApiError::join)?
 }
 
 fn validate_request(state: &AppState, request: &ChatRequest) -> Result<(), ApiError> {
@@ -349,23 +499,20 @@ fn validate_request(state: &AppState, request: &ChatRequest) -> Result<(), ApiEr
 
 async fn nonstream_response(
     runtime: Arc<dyn InferenceRuntime>,
-    admission: Arc<Semaphore>,
-    request: GenerateRequest,
+    permit: OwnedSemaphorePermit,
+    request: PreparedRequest,
     model: String,
     tools: Vec<ToolDefinition>,
     response_id: String,
     created: u64,
     mut metrics: Option<InferenceMetrics>,
 ) -> Result<Response, ApiError> {
+    let PreparedRequest {
+        generation: request,
+        output_dialect,
+    } = request;
     let cancelled = Arc::new(AtomicBool::new(false));
     let mut cancel_on_drop = CancelOnDrop::new(cancelled.clone());
-    // Wait asynchronously before occupying a blocking-pool thread. Dropping the HTTP
-    // handler while it is queued drops this acquire future and removes the request without
-    // ever entering native inference.
-    let permit = admission
-        .acquire_owned()
-        .await
-        .map_err(ApiError::admission)?;
     let worker = tokio::task::spawn_blocking(move || {
         // Keep admission with the detached blocking work if the HTTP handler is dropped.
         // Releasing it with the handler would allow a replacement request to overlap the
@@ -391,8 +538,8 @@ async fn nonstream_response(
     .await;
     cancel_on_drop.disarm();
     let generation = worker.map_err(ApiError::join)?.map_err(ApiError::runtime)?;
-    let translated =
-        translate_output(&generation.text, &tools).map_err(ApiError::generated_protocol)?;
+    let translated = translate_output_for_dialect(&generation.text, &tools, output_dialect)
+        .map_err(ApiError::generated_protocol)?;
     let finish_reason = finish_reason(&generation, &translated);
     if let Some(metrics) = &mut metrics {
         metrics.finish(&generation, finish_reason, translated.tool_calls.len());
@@ -412,6 +559,12 @@ async fn nonstream_response(
         "role": "assistant",
         "content": translated.content,
     });
+    if let Some(reasoning) = translated.reasoning_content {
+        message
+            .as_object_mut()
+            .expect("object")
+            .insert("reasoning_content".into(), Value::String(reasoning));
+    }
     if !tool_calls.is_empty() {
         message
             .as_object_mut()
@@ -466,8 +619,8 @@ impl Drop for CancelOnDrop {
 
 fn streaming_response(
     runtime: Arc<dyn InferenceRuntime>,
-    admission: Arc<Semaphore>,
-    request: GenerateRequest,
+    permit: OwnedSemaphorePermit,
+    request: PreparedRequest,
     model: String,
     tools: Vec<ToolDefinition>,
     response_id: String,
@@ -486,32 +639,26 @@ fn streaming_response(
     // still emits a terminal error rather than making the handler wait on generation.
     let _ = sender.try_send(role);
 
-    // Coordinate admission on the async runtime. A queued stream therefore consumes no
-    // blocking-pool thread, and dropping its response resolves `closed()` so it leaves the
-    // queue before native inference starts.
+    // Planning has completed before response headers, with admission retained. The
+    // receiver now owns cancellation; disconnected streams never enter generation.
     tokio::spawn(async move {
-        let permit = tokio::select! {
-            biased;
-            _ = sender.closed() => return,
-            permit = admission.acquire_owned() => match permit {
-                Ok(permit) => permit,
-                Err(error) => {
-                    let _ = sender
-                        .send(Event::default().event("error").data(
-                            ApiError::admission(error).envelope_json(),
-                        ))
-                        .await;
-                    return;
-                }
-            },
-        };
         if sender.is_closed() {
             return;
         }
         let worker_sender = sender.clone();
         let worker = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            if tools.is_empty() {
+            if matches!(request.output_dialect, OutputDialect::OpenMythos { .. }) {
+                stream_openmythos_generation(
+                    runtime,
+                    request,
+                    &tools,
+                    &worker_sender,
+                    &response_id,
+                    created,
+                    &model,
+                );
+            } else if tools.is_empty() {
                 stream_text_generation(
                     runtime,
                     request,
@@ -555,15 +702,136 @@ fn streaming_response(
         .into_response()
 }
 
+fn stream_openmythos_generation(
+    runtime: Arc<dyn InferenceRuntime>,
+    request: PreparedRequest,
+    tools: &[ToolDefinition],
+    sender: &mpsc::Sender<Event>,
+    response_id: &str,
+    created: u64,
+    model: &str,
+) {
+    let PreparedRequest {
+        generation: request,
+        output_dialect,
+    } = request;
+    let OutputDialect::OpenMythos { thinking } = output_dialect else {
+        unreachable!("selected dialect")
+    };
+    let mut parser = protocol::openmythos::Stream::new(thinking);
+    let emit_fragments = |fragments: Vec<protocol::openmythos::Fragment>| -> anyhow::Result<()> {
+        for fragment in fragments {
+            let delta = match fragment {
+                protocol::openmythos::Fragment::Reasoning(value) => {
+                    json!({"reasoning_content": value})
+                }
+                protocol::openmythos::Fragment::Content(value) => json!({"content": value}),
+            };
+            sender
+                .blocking_send(chunk_event(response_id, created, model, delta, None))
+                .map_err(|_| anyhow!("stream receiver disconnected"))?;
+        }
+        Ok(())
+    };
+    let result = {
+        let mut control = || -> anyhow::Result<()> {
+            if sender.is_closed() {
+                Err(anyhow!("stream receiver disconnected"))
+            } else {
+                Ok(())
+            }
+        };
+        let mut emit = |piece: &str| -> anyhow::Result<()> {
+            let fragments = parser
+                .push(piece)
+                .map_err(|error| anyhow!("{}", error.message))?;
+            emit_fragments(fragments)
+        };
+        runtime.generate_controlled(request, &mut control, &mut emit)
+    };
+    let generation = match result {
+        Ok(value) => value,
+        Err(error) => {
+            send_stream_error(sender, ApiError::runtime(error));
+            return;
+        }
+    };
+    // Do not publish calls from callbacks that disagree with the runtime's final
+    // canonical text. Neither malformed nor incomplete payloads execute a tool.
+    let canonical = match translate_output_for_dialect(&generation.text, tools, output_dialect) {
+        Ok(value) => value,
+        Err(error) => {
+            send_stream_error(sender, ApiError::generated_protocol(error));
+            return;
+        }
+    };
+    let (translated, tail) = match parser.finish(tools) {
+        Ok(value) => value,
+        Err(error) => {
+            send_stream_error(sender, ApiError::generated_protocol(error));
+            return;
+        }
+    };
+    if translated != canonical {
+        send_stream_error(
+            sender,
+            ApiError::runtime(anyhow!(
+                "OpenMythos callback text disagrees with canonical completion"
+            )),
+        );
+        return;
+    }
+    if emit_fragments(tail).is_err() {
+        return;
+    }
+    if !translated.tool_calls.is_empty() {
+        let calls = translated
+            .tool_calls
+            .iter()
+            .enumerate()
+            .map(|(index, call)| {
+                json!({
+                    "index": index, "id": call.id, "type": "function",
+                    "function": { "name": call.name, "arguments": call.arguments },
+                })
+            })
+            .collect::<Vec<_>>();
+        if sender
+            .blocking_send(chunk_event(
+                response_id,
+                created,
+                model,
+                json!({"tool_calls": calls}),
+                None,
+            ))
+            .is_err()
+        {
+            return;
+        }
+    }
+    let _ = sender.blocking_send(terminal_chunk_event(
+        response_id,
+        created,
+        model,
+        finish_reason(&generation, &translated),
+        &generation,
+    ));
+    send_done(sender);
+}
+
 fn stream_text_generation(
     runtime: Arc<dyn InferenceRuntime>,
-    request: GenerateRequest,
+    request: PreparedRequest,
     sender: &mpsc::Sender<Event>,
     response_id: &str,
     created: u64,
     model: &str,
     metrics: Option<&mut InferenceMetrics>,
 ) {
+    let PreparedRequest {
+        generation: request,
+        output_dialect,
+    } = request;
     let callback_sender = sender.clone();
     let control_sender = sender.clone();
     let callback_id = response_id.to_owned();
@@ -598,7 +866,8 @@ fn stream_text_generation(
         Ok(generation) => {
             // Validate the canonical final text too: a runtime is allowed to combine
             // token bytes differently from its callback chunks.
-            if let Err(error) = translate_output(&generation.text, &[]) {
+            if let Err(error) = translate_output_for_dialect(&generation.text, &[], output_dialect)
+            {
                 send_stream_error(sender, ApiError::generated_protocol(error));
                 return;
             }
@@ -615,12 +884,12 @@ fn stream_text_generation(
             if let Some(metrics) = metrics {
                 metrics.finish(&generation, finish, 0);
             }
-            let _ = sender.blocking_send(chunk_event(
+            let _ = sender.blocking_send(terminal_chunk_event(
                 response_id,
                 created,
                 model,
-                json!({}),
-                Some(finish),
+                finish,
+                &generation,
             ));
             send_done(sender);
         }
@@ -632,7 +901,7 @@ fn stream_text_generation(
 
 fn stream_tool_generation(
     runtime: Arc<dyn InferenceRuntime>,
-    request: GenerateRequest,
+    request: PreparedRequest,
     tools: &[ToolDefinition],
     sender: &mpsc::Sender<Event>,
     response_id: &str,
@@ -640,6 +909,10 @@ fn stream_tool_generation(
     model: &str,
     metrics: Option<&mut InferenceMetrics>,
 ) {
+    let PreparedRequest {
+        generation: request,
+        output_dialect,
+    } = request;
     let cancellation = sender.clone();
     let control_cancellation = cancellation.clone();
     let mut control = move || -> anyhow::Result<()> {
@@ -657,61 +930,63 @@ fn stream_tool_generation(
         }
     };
     match runtime.generate_controlled(request, &mut control, &mut discard) {
-        Ok(generation) => match translate_output(&generation.text, tools) {
-            Ok(translated) => {
-                if let Some(content) = translated.content.as_deref() {
-                    if !content.is_empty() {
+        Ok(generation) => {
+            match translate_output_for_dialect(&generation.text, tools, output_dialect) {
+                Ok(translated) => {
+                    if let Some(content) = translated.content.as_deref() {
+                        if !content.is_empty() {
+                            let _ = sender.blocking_send(chunk_event(
+                                response_id,
+                                created,
+                                model,
+                                json!({"content": content}),
+                                None,
+                            ));
+                        }
+                    }
+                    if !translated.tool_calls.is_empty() {
+                        let calls = translated
+                            .tool_calls
+                            .iter()
+                            .enumerate()
+                            .map(|(index, call)| {
+                                json!({
+                                    "index": index,
+                                    "id": call.id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": call.name,
+                                        "arguments": call.arguments,
+                                    }
+                                })
+                            })
+                            .collect::<Vec<_>>();
                         let _ = sender.blocking_send(chunk_event(
                             response_id,
                             created,
                             model,
-                            json!({"content": content}),
+                            json!({"tool_calls": calls}),
                             None,
                         ));
                     }
-                }
-                if !translated.tool_calls.is_empty() {
-                    let calls = translated
-                        .tool_calls
-                        .iter()
-                        .enumerate()
-                        .map(|(index, call)| {
-                            json!({
-                                "index": index,
-                                "id": call.id,
-                                "type": "function",
-                                "function": {
-                                    "name": call.name,
-                                    "arguments": call.arguments,
-                                }
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    let _ = sender.blocking_send(chunk_event(
+                    let finish = finish_reason(&generation, &translated);
+                    if let Some(metrics) = metrics {
+                        metrics.finish(&generation, finish, translated.tool_calls.len());
+                    }
+                    let _ = sender.blocking_send(terminal_chunk_event(
                         response_id,
                         created,
                         model,
-                        json!({"tool_calls": calls}),
-                        None,
+                        finish,
+                        &generation,
                     ));
+                    send_done(sender);
                 }
-                let finish = finish_reason(&generation, &translated);
-                if let Some(metrics) = metrics {
-                    metrics.finish(&generation, finish, translated.tool_calls.len());
+                Err(error) => {
+                    send_stream_error(sender, ApiError::generated_protocol(error));
                 }
-                let _ = sender.blocking_send(chunk_event(
-                    response_id,
-                    created,
-                    model,
-                    json!({}),
-                    Some(finish),
-                ));
-                send_done(sender);
             }
-            Err(error) => {
-                send_stream_error(sender, ApiError::generated_protocol(error));
-            }
-        },
+        }
         Err(error) => {
             send_stream_error(sender, ApiError::runtime(error));
         }
@@ -745,11 +1020,37 @@ fn send_stream_error(sender: &mpsc::Sender<Event>, error: ApiError) {
     let _ = sender.blocking_send(Event::default().event("error").data(error.envelope_json()));
 }
 
+fn terminal_chunk_event(
+    response_id: &str,
+    created: u64,
+    model: &str,
+    finish_reason: &str,
+    generation: &Generation,
+) -> Event {
+    // Usage is authoritative only once generation succeeds. Keep it on the
+    // terminal choice so consumers can bind the text, finish reason and counts.
+    Event::default().data(
+        serde_json::to_string(&json!({
+            "id": response_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+            "usage": {
+                "prompt_tokens": generation.prompt_tokens,
+                "completion_tokens": generation.completion_tokens,
+                "total_tokens": generation.prompt_tokens.saturating_add(generation.completion_tokens),
+            }
+        }))
+        .expect("JSON response serialization is infallible"),
+    )
+}
+
 fn send_done(sender: &mpsc::Sender<Event>) {
     let _ = sender.blocking_send(Event::default().data("[DONE]"));
 }
 
-fn finish_reason<'a>(generation: &Generation, output: &'a TranslatedOutput) -> &'a str {
+fn finish_reason(generation: &Generation, output: &TranslatedOutput) -> &'static str {
     if output.tool_calls.is_empty() {
         runtime_finish_reason(generation.finish_reason)
     } else {
@@ -918,6 +1219,14 @@ impl ApiError {
     }
 
     fn runtime(error: anyhow::Error) -> Self {
+        if let Some(request) = error.downcast_ref::<RequestError>() {
+            let (param, code) = match request {
+                RequestError::EmptyPrompt => ("messages", "invalid_value"),
+                RequestError::InvalidOutputLimit => ("max_tokens", "invalid_value"),
+                RequestError::ContextCapacity { .. } => ("max_tokens", "context_length_exceeded"),
+            };
+            return Self::invalid(request.to_string(), Some(param), code);
+        }
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("inference failed: {error:#}"),

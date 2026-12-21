@@ -31,8 +31,8 @@ use axum::http::{header, Method, Request, StatusCode};
 use beholdd_embed::EmbeddedRuntime;
 use beholdd_format::Gguf;
 use beholdd_runtime::{
-    FinishReason, GenerateRequest, Generation, InferenceRuntime, ModelInfo, NativeRuntime,
-    RuntimeConfig,
+    ChatTemplate, ExecutionLimits, FinishReason, GenerateRequest, Generation, InferenceRuntime,
+    ModelConfig, ModelInfo, NativeRuntime, RuntimeConfig, RuntimeDescriptor, UnloadError,
 };
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -63,11 +63,75 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 struct RecordingRuntime {
     native: Arc<NativeRuntime>,
     completed: Mutex<Vec<(GenerateRequest, Generation)>>,
+    templates: Mutex<Vec<(String, ChatTemplate)>>,
+}
+
+impl RecordingRuntime {
+    fn new(native: Arc<NativeRuntime>) -> Self {
+        Self {
+            native,
+            completed: Mutex::new(Vec::new()),
+            templates: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl InferenceRuntime for RecordingRuntime {
+    fn descriptor(&self) -> RuntimeDescriptor {
+        self.native.descriptor()
+    }
+
+    fn unload(&self, model: &str) -> std::result::Result<(), UnloadError> {
+        self.native.unload(model)
+    }
+
     fn models(&self) -> Result<Vec<ModelInfo>> {
         self.native.models()
+    }
+
+    fn execution_limits(&self, model: &str) -> Result<ExecutionLimits> {
+        self.native.execution_limits(model)
+    }
+
+    fn chat_template_controlled(
+        &self,
+        model: &str,
+        control: &mut (dyn FnMut() -> Result<()> + Send),
+    ) -> Result<ChatTemplate> {
+        let template = self.native.chat_template_controlled(model, control)?;
+        self.templates
+            .lock()
+            .map_err(|_| anyhow!("real parity template recorder is poisoned"))?
+            .push((model.to_owned(), template.clone()));
+        Ok(template)
+    }
+
+    fn plan_request(
+        &self,
+        model: &str,
+        prompt: &str,
+        max_new_tokens: Option<usize>,
+        default_max_new_tokens: usize,
+    ) -> Result<GenerateRequest> {
+        self.native
+            .plan_request(model, prompt, max_new_tokens, default_max_new_tokens)
+    }
+
+    fn plan_request_controlled(
+        &self,
+        model: &str,
+        prompt: &str,
+        max_new_tokens: Option<usize>,
+        default_max_new_tokens: usize,
+        control: &mut (dyn FnMut() -> Result<()> + Send),
+    ) -> Result<GenerateRequest> {
+        self.native.plan_request_controlled(
+            model,
+            prompt,
+            max_new_tokens,
+            default_max_new_tokens,
+            control,
+        )
     }
 
     fn generate(
@@ -75,14 +139,51 @@ impl InferenceRuntime for RecordingRuntime {
         request: GenerateRequest,
         on_text: &mut (dyn FnMut(&str) -> Result<()> + Send),
     ) -> Result<Generation> {
+        self.generate_controlled(request, &mut || Ok(()), on_text)
+    }
+
+    fn generate_controlled(
+        &self,
+        request: GenerateRequest,
+        control: &mut (dyn FnMut() -> Result<()> + Send),
+        on_text: &mut (dyn FnMut(&str) -> Result<()> + Send),
+    ) -> Result<Generation> {
         let recorded_request = request.clone();
-        let generation = self.native.generate(request, on_text)?;
+        let generation = self.native.generate_controlled(request, control, on_text)?;
         self.completed
             .lock()
             .map_err(|_| anyhow!("real parity generation recorder is poisoned"))?
             .push((recorded_request, generation.clone()));
         Ok(generation)
     }
+}
+
+#[test]
+fn native_recorder_forwards_template_refusal_and_cancellation_without_loading() -> Result<()> {
+    let native = Arc::new(NativeRuntime::new(RuntimeConfig {
+        models: vec![ModelConfig::new(
+            "missing",
+            "/does/not/exist-real-parity-template.gguf",
+        )],
+        memory_budget_bytes: None,
+        runtime_headroom_bytes: 0,
+        ..RuntimeConfig::default()
+    })?);
+    let recorder = RecordingRuntime::new(Arc::clone(&native));
+    let error = recorder
+        .chat_template_controlled("unknown", &mut || Ok(()))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("unknown model"));
+    let error = recorder
+        .chat_template_controlled("missing", &mut || {
+            Err(anyhow!("cancel selector before metadata"))
+        })
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("cancel selector before metadata"));
+    assert!(recorder.templates.lock().unwrap().is_empty());
+    assert!(recorder.completed.lock().unwrap().is_empty());
+    assert!(!native.models()?[0].loaded);
+    Ok(())
 }
 
 fn explicit_real_config_path() -> Result<PathBuf> {
@@ -137,6 +238,15 @@ async fn real_qwen_embed_and_http_nonstream_are_identical() -> Result<()> {
         before.len() == 1 && !before[0].loaded,
         "fresh NativeRuntime must remain metadata-free and unloaded before generation: {before:?}"
     );
+    let selected_template = native.chat_template_controlled(&model, &mut || Ok(()))?;
+    assert_eq!(
+        selected_template,
+        ChatTemplate::Checkpoint(Some(chat_template.to_owned()))
+    );
+    ensure!(
+        !native.models()?[0].loaded,
+        "template metadata lookup published model residency"
+    );
 
     let expected_request = GenerateRequest {
         model: model.clone(),
@@ -157,10 +267,7 @@ async fn real_qwen_embed_and_http_nonstream_are_identical() -> Result<()> {
         "embedded generation did not publish a live native model: {after_embed:?}"
     );
 
-    let recorder = Arc::new(RecordingRuntime {
-        native: Arc::clone(&native),
-        completed: Mutex::new(Vec::new()),
-    });
+    let recorder = Arc::new(RecordingRuntime::new(Arc::clone(&native)));
     ensure!(
         Arc::ptr_eq(&native, &recorder.native),
         "HTTP recorder must delegate to the embedded caller's exact NativeRuntime"
@@ -193,6 +300,10 @@ async fn real_qwen_embed_and_http_nonstream_are_identical() -> Result<()> {
     ensure!(
         status == StatusCode::OK,
         "real HTTP generation returned {status}: {body}"
+    );
+    assert_eq!(
+        recorder.templates.lock().unwrap().as_slice(),
+        &[(model.clone(), selected_template)]
     );
 
     let completed = recorder

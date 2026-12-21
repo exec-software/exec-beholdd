@@ -218,6 +218,7 @@ async fn serve(arguments: ServeArgs) -> anyhow::Result<()> {
     let address = listener
         .local_addr()
         .context("failed to inspect the server listener")?;
+    let shutdown_signal = shutdown_signal()?;
     // Bind first: failure to claim the port must not leave a video worker running.
     let video = video_config
         .map(VideoJobs::new)
@@ -231,10 +232,26 @@ async fn serve(arguments: ServeArgs) -> anyhow::Result<()> {
         .map(AudioJobs::new)
         .transpose()
         .context("failed to initialize audio runtime")?;
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let serving = beholdd_server::serve_with_audio_and_shutdown(
+        listener,
+        runtime,
+        video.clone(),
+        image.clone(),
+        audio.clone(),
+        async {
+            let _ = stopped.await;
+        },
+    );
+    tokio::pin!(serving);
     eprintln!("beholdd v2 listening on http://{address}");
     let outcome = tokio::select! {
-        result = beholdd_server::serve_with_audio(listener, runtime, video.clone(), image.clone(), audio.clone()) => result,
-        result = shutdown_signal() => result,
+        result = &mut serving => result,
+        signal = shutdown_signal => {
+            let _ = stop.send(());
+            let drained = serving.await;
+            signal.and(drained)
+        }
     };
     if let Some(video) = video {
         tokio::task::spawn_blocking(move || video.shutdown())
@@ -254,21 +271,31 @@ async fn serve(arguments: ServeArgs) -> anyhow::Result<()> {
     outcome
 }
 
-async fn shutdown_signal() -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .context("could not register termination handler")?;
+// Register Unix handlers before announcing readiness. Graceful shutdown stops
+// admission and drains HTTP connections; active inference still owns its normal
+// runtime admission and resources until synchronous execution has completed.
+#[cfg(unix)]
+fn shutdown_signal() -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<()>>> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut interrupt = signal(SignalKind::interrupt()).context("registering SIGINT handler")?;
+    let mut terminate = signal(SignalKind::terminate()).context("registering SIGTERM handler")?;
+    Ok(async move {
         tokio::select! {
-            result = tokio::signal::ctrl_c() => result.context("could not receive Ctrl+C"),
-            _ = terminate.recv() => Ok(()),
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
         }
-    }
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c()
-        .await
-        .context("could not receive Ctrl+C")
+        Ok(())
+    })
+}
+
+#[cfg(not(unix))]
+fn shutdown_signal() -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<()>>> {
+    Ok(async {
+        tokio::signal::ctrl_c()
+            .await
+            .context("waiting for the shutdown signal")
+    })
 }
 
 fn default_config_path_with<F>(env_var: &F) -> Result<PathBuf, CliError>
