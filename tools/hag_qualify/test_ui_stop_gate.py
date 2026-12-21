@@ -306,10 +306,12 @@ class StopBrokerTests(unittest.TestCase):
         for raw in (b'', b'POST /v1/chat/completions HTTP/1.1\r\nX:'):
             with self.subTest(raw=raw), self.running(header_seconds=.1) as (root, document, backend, broker, outcome, done):
                 self.cancel(broker, document)
-                with socket.create_connection(('127.0.0.1', broker.server_port), timeout=2) as client:
-                    if raw:
-                        client.sendall(raw)
-                    self.assertTrue(done.wait(2))
+                with patch.object(broker, 'handle_error') as unhandled:
+                    with socket.create_connection(('127.0.0.1', broker.server_port), timeout=2) as client:
+                        if raw:
+                            client.sendall(raw)
+                        self.assertTrue(done.wait(2))
+                    unhandled.assert_not_called()
                 self.assertIn('incomplete UI HTTP request', str(outcome.get('error')))
                 self.assertEqual(broker.record['empty_connection_count'], 0)
                 self.assertEqual(broker.record['rejected_count'], 1)
