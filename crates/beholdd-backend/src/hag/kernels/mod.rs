@@ -4,6 +4,7 @@
 //! authority for these original little-endian instruction words. No shader compiler,
 //! Vulkan, HIP or ROCm runtime is required when using the embedded bytes.
 
+mod copy_f32;
 pub(crate) mod kquant;
 pub(crate) mod qwen35_state;
 pub(crate) mod vision_f16;
@@ -162,8 +163,8 @@ pub(crate) fn qwen35_program_bytes() -> [Vec<u8>; QWEN35_PROGRAM_COUNT] {
 }
 
 /// Qwen3-VL language projections. Slots 2..=9 retain dense operator semantics.
-/// Slot 10 decodes only Q4_K embeddings. Slots 11 and 12 are exclusive to
-/// this profile. Slot 13 shares only the Qwen35 finite-status scan.
+/// Slot 10 decodes only Q4_K embeddings. Slots 11 and 12 project Q5_K and
+/// IQ4_XS. Slot 13 shares the Qwen35 finite-status scan.
 pub(crate) const QWEN3VL_PROGRAM_COUNT: usize = 14;
 
 pub(crate) fn qwen3vl_program_bytes() -> [Vec<u8>; QWEN3VL_PROGRAM_COUNT] {
@@ -203,6 +204,22 @@ pub(crate) fn vision_program_bytes() -> [Vec<u8>; VISION_PROGRAM_COUNT] {
         attention_softmax_bytes(),
         attention_value_bytes(),
     ]
+}
+
+/// The multimodal probe reuses all language slots, including shared operators
+/// and the finite scan. Only the additional image and handoff programs follow.
+pub(crate) const MULTIMODAL_PROGRAM_COUNT: usize = QWEN3VL_PROGRAM_COUNT + 5;
+
+pub(crate) fn multimodal_program_bytes() -> [Vec<u8>; MULTIMODAL_PROGRAM_COUNT] {
+    let [norm, tanh, gaussian] = vision_ops::program_bytes();
+    let mut programs = qwen3vl_program_bytes().into_iter().chain([
+        vision_f16::program_bytes(),
+        norm,
+        tanh,
+        gaussian,
+        copy_f32::program_bytes(),
+    ]);
+    std::array::from_fn(|_| programs.next().expect("multimodal program count"))
 }
 
 fn padded_shader(code: &[u32]) -> Vec<u8> {
@@ -1358,6 +1375,7 @@ mod tests {
             (attention_softmax_bytes(), "attention_softmax_gfx1151"),
             (attention_value_bytes(), "attention_value_gfx1151"),
             (q8_0_row_bytes(), "q8_0_row_gfx1151"),
+            (copy_f32::program_bytes(), "copy_f32_gfx1151"),
         ] {
             let object = scratch.0.join(format!("{name}.o"));
             let binary = scratch.0.join(format!("{name}.bin"));
@@ -1410,6 +1428,14 @@ mod tests {
                 assert!(text.contains("s_cmp_gt_u32 s14, 3"));
                 assert!(text.contains("s_cmp_gt_u32 s12, 0x4000"));
                 assert!(text.contains("s_cmp_gt_u32 s10, 0x400"));
+            } else if name == "copy_f32_gfx1151" {
+                assert!(text.contains("s_cmp_gt_u32 s14, 63"));
+                assert!(text.contains("s_sub_u32 s15, s12, 1"));
+                assert!(text.contains("s_cmp_gt_u32 s15, 0xfff"));
+                assert!(text.contains("buffer_load_b32 v1, v0, s[4:7], 0 offen"));
+                assert!(text.contains("buffer_store_b32 v1, v0, s[8:11], 0 offen"));
+                assert!(!text.contains("s[0:3]"));
+                assert!(!text.contains("_f32_e"));
             } else if name == "rmsnorm_qwen35_gfx1151" {
                 assert!(text.contains("s_cmp_gt_u32 s14, 0x4f"));
                 assert!(text.contains("s_cmp_gt_u32 s12, 0x1400"));

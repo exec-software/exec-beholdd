@@ -179,3 +179,44 @@ fn malformed_and_foreign_views_leave_the_list_unchanged_and_cpu_aliases_snapshot
     execute(&device, &device.record(&list).unwrap());
     assert_eq!(read(&device, &x), [1., 4., 7., 10.]);
 }
+
+#[test]
+fn copy_snapshots_live_source_bits_and_preserves_neighbors() {
+    let device = CpuExecutionDevice::new();
+    let row = upload(&device, &[7.; 8]);
+    let src = row.view(1, 5).unwrap();
+    let dst = row.view(2, 5).unwrap();
+    let mut list = CommandList::new();
+    list.copy_f32(&dst, &src).unwrap();
+    let batch = device.record(&list).unwrap();
+    assert_eq!(batch.len(), 1);
+    let bits = [0x8000_0000, 1, 0xff80_0000, 0x7fc0_1357, 0xff81_2345];
+    device.write_f32(&src, &bits.map(f32::from_bits)).unwrap();
+    execute(&device.clone(), &batch);
+    let actual: Vec<_> = read(&device, &row).into_iter().map(f32::to_bits).collect();
+    assert_eq!(&actual[..2], &[7f32.to_bits(), bits[0]]);
+    assert_eq!(&actual[2..7], &bits);
+    assert_eq!(actual[7], 7f32.to_bits());
+}
+
+#[test]
+fn copy_rejects_mismatched_empty_oversized_and_foreign_views_before_binding() {
+    let device = CpuExecutionDevice::new();
+    let other = CpuExecutionDevice::new();
+    let row = device.allocate_f32(4097).unwrap().full_view();
+    let foreign = other.allocate_f32(4096).unwrap().full_view();
+    let full = row.view(1, 4096).unwrap();
+    let empty = row.view(1, 0).unwrap();
+    assert!(device.clone().owns_view(&full));
+    assert!(!other.owns_view(&full));
+    let mut list = CommandList::new();
+    assert!(list.copy_f32(&empty, &empty).is_err());
+    assert!(list.copy_f32(&row, &row).is_err());
+    assert!(list.copy_f32(&full, &row.view(0, 4095).unwrap()).is_err());
+    assert!(list.copy_f32(&full, &foreign).is_err());
+    assert!(list.is_empty());
+    assert!(list.owner().is_none());
+    list.copy_f32(&foreign, &foreign).unwrap();
+    assert!(device.record(&list).is_err());
+    execute(&other, &other.record(&list).unwrap());
+}

@@ -20,6 +20,8 @@
 //! and Q4_K row lookup. Its vector operations retain the dense 4096-element cap.
 //! The isolated Qwen3-VL vision library admits F16 projections, affine LayerNorm,
 //! two GELUs, scaled residuals, axial RoPE and bidirectional attention.
+//! The multimodal probe unifies those VL libraries and adds a bit-preserving
+//! device-local copy for handing a visual row to the language graph.
 //! All probe profiles can separately scan up to 65,536 resident F32 values for finiteness.
 //! Dispatches contain descriptors only; a deduplicated batch table retains ownership.
 //! Empty SwiGLU/RoPE are retained no-ops with no physical submission. Intermediate tensors stay
@@ -81,8 +83,8 @@ static F32_INIT_ZEROES: [u8; F32_INIT_CHUNK_BYTES] = [0; F32_INIT_CHUNK_BYTES];
 
 /// Explicit immutable kernel library and its matching admission rules.
 ///
-/// Callers must explicitly choose either probe. Both describe individual
-/// operators. Model metadata alone never selects a probe or enables serving.
+/// Callers must explicitly select a probe. Model metadata alone never
+/// selects a probe or enables serving.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NativeExecutionProfile {
     /// Existing BF16/Q8_0 dense runtime, with its unchanged 4096-element limits.
@@ -95,6 +97,8 @@ pub enum NativeExecutionProfile {
     Qwen3VlProbe,
     /// Isolated Qwen3-VL-8B F16 visual encoder, development only.
     Qwen3VlVisionProbe,
+    /// Development-only Qwen3-VL language and visual encoder on one device.
+    Qwen3VlMultimodalProbe,
 }
 
 impl NativeExecutionProfile {
@@ -106,6 +110,7 @@ impl NativeExecutionProfile {
             Self::Qwen35Probe => (17, kernels::QWEN35_PROGRAM_COUNT),
             Self::Qwen3VlProbe => (13, kernels::QWEN3VL_PROGRAM_COUNT),
             Self::Qwen3VlVisionProbe => (5, kernels::VISION_PROGRAM_COUNT),
+            Self::Qwen3VlMultimodalProbe => (13, kernels::MULTIMODAL_PROGRAM_COUNT),
         };
         (slot < count).then_some(slot)
     }
@@ -139,6 +144,7 @@ impl NativeExecutionProfile {
             Self::Qwen35Probe => kernels::qwen35_program_bytes().into(),
             Self::Qwen3VlProbe => kernels::qwen3vl_program_bytes().into(),
             Self::Qwen3VlVisionProbe => kernels::vision_program_bytes().into(),
+            Self::Qwen3VlMultimodalProbe => kernels::multimodal_program_bytes().into(),
         }
     }
 
@@ -148,6 +154,7 @@ impl NativeExecutionProfile {
             Self::Qwen35Probe => kquant_kind(kind).is_some(),
             Self::Qwen3VlProbe => qwen3vl_matvec(kind).is_some(),
             Self::Qwen3VlVisionProbe => kind.0 == 1,
+            Self::Qwen3VlMultimodalProbe => kind.0 == 1 || qwen3vl_matvec(kind).is_some(),
         }
     }
 
@@ -170,11 +177,11 @@ impl NativeExecutionProfile {
             Self::Qwen35Probe => kquant_kind(kind)
                 .ok_or_else(unsupported)?
                 .packed_bytes(rows, cols),
-            Self::Qwen3VlVisionProbe if kind.0 == 1 => {
+            Self::Qwen3VlVisionProbe | Self::Qwen3VlMultimodalProbe if kind.0 == 1 => {
                 kernels::vision_f16::packed_matrix_bytes(rows, cols)
             }
             Self::Qwen3VlVisionProbe => return Err(unsupported().into()),
-            Self::Qwen3VlProbe => {
+            Self::Qwen3VlProbe | Self::Qwen3VlMultimodalProbe => {
                 let (_, block_bytes) = qwen3vl_matvec(kind).ok_or_else(unsupported)?;
                 kernels::kquant::packed_matrix_bytes(rows, cols, block_bytes)
             }
@@ -188,7 +195,8 @@ impl NativeExecutionProfile {
                 Ok(0)
             }
             (Self::DenseQwen3, 8) | (Self::Qwen35Probe, 14) => Ok(1),
-            (Self::Qwen3VlProbe, _) => qwen3vl_matvec(kind)
+            (Self::Qwen3VlMultimodalProbe, 1) => Ok(14),
+            (Self::Qwen3VlProbe | Self::Qwen3VlMultimodalProbe, _) => qwen3vl_matvec(kind)
                 .map(|(program, _)| program)
                 .ok_or_else(|| backend("unsupported Qwen3-VL projection format")),
             _ => Err(backend(
@@ -209,7 +217,7 @@ impl NativeExecutionProfile {
                 kernels::dispatch_groups(cols)
                     .map_err(|message| ExecutionError::Shape(message.into()))?,
             )),
-            Self::Qwen3VlProbe => {
+            Self::Qwen3VlProbe | Self::Qwen3VlMultimodalProbe => {
                 if kind.0 != 12 {
                     return Err(backend("native Qwen3-VL embedding requires Q4_K"));
                 }
@@ -240,7 +248,9 @@ impl NativeExecutionProfile {
 
     fn rms_limit(self) -> usize {
         match self {
-            Self::DenseQwen3 | Self::Qwen3VlProbe => kernels::MAX_ELEMENTS,
+            Self::DenseQwen3 | Self::Qwen3VlProbe | Self::Qwen3VlMultimodalProbe => {
+                kernels::MAX_ELEMENTS
+            }
             Self::Qwen3VlVisionProbe => 0,
             Self::Qwen35Probe => 5120,
         }
@@ -736,6 +746,11 @@ struct NativeBatch {
 }
 
 enum PlannedCommand {
+    Copy {
+        output: BufferRegion,
+        input: BufferRegion,
+        allocations: [Arc<Allocation>; 2],
+    },
     Add {
         output: BufferRegion,
         input: BufferRegion,
@@ -826,7 +841,7 @@ impl PlannedCommand {
 
     fn retain_operands(&self, resources: &mut RecordingResources) {
         let allocations: &[Arc<Allocation>] = match self {
-            Self::Add { allocations, .. } => allocations,
+            Self::Copy { allocations, .. } | Self::Add { allocations, .. } => allocations,
             Self::LayerNorm { allocations, .. } => allocations,
             Self::Gelu { allocations, .. } => allocations,
             Self::EmbeddingRow { allocations, .. }
@@ -1259,10 +1274,13 @@ impl NativeExecutionDevice {
 
     fn plan_image(&self, op: &VisionOp) -> Result<PlannedCommand, ExecutionError> {
         op.validate()?;
-        if self.profile() != NativeExecutionProfile::Qwen3VlVisionProbe
-            && !(self.profile() == NativeExecutionProfile::Qwen3VlProbe
-                && matches!(op, VisionOp::Add { .. }))
-        {
+        let permitted = match self.profile() {
+            NativeExecutionProfile::Qwen3VlMultimodalProbe => true,
+            NativeExecutionProfile::Qwen3VlVisionProbe => !matches!(op, VisionOp::Copy { .. }),
+            NativeExecutionProfile::Qwen3VlProbe => matches!(op, VisionOp::Add { .. }),
+            _ => false,
+        };
+        if !permitted {
             return Err(backend("image command unavailable in this native profile"));
         }
         let (out, output) = self.tensor_region(op.dst(), "image output")?;
@@ -1270,6 +1288,17 @@ impl NativeExecutionDevice {
             return Err(backend("native image row exceeds 4608 elements"));
         }
         match op {
+            VisionOp::Copy { src, .. } => {
+                let (operand, input) = self.tensor_region(src, "row copy input")?;
+                if overlaps(output, input) {
+                    return Err(backend("native row copy requires disjoint views"));
+                }
+                Ok(PlannedCommand::Copy {
+                    output,
+                    input,
+                    allocations: [out.allocation.clone(), operand.allocation.clone()],
+                })
+            }
             VisionOp::Add { src, scale, .. } => {
                 let (operand, input) = self.tensor_region(src, "residual input")?;
                 if overlaps(output, input) || src.len() > kernels::MAX_ELEMENTS {
@@ -1674,13 +1703,12 @@ impl NativeExecutionDevice {
         };
         // The wider F16 shader may overwrite a 4,608-wide row. The
         // separate scaled residual shader still accepts at most 4,096.
-        let groups =
-            if self.profile() == NativeExecutionProfile::Qwen3VlVisionProbe && scale.is_none() {
-                kernels::vision_f16::dispatch_groups(packed.rows)
-            } else {
-                kernels::dispatch_groups(packed.rows)
-            }
-            .map_err(|message| ExecutionError::Shape(message.into()))?;
+        let groups = if weight.kind().0 == 1 && scale.is_none() {
+            kernels::vision_f16::dispatch_groups(packed.rows)
+        } else {
+            kernels::dispatch_groups(packed.rows)
+        }
+        .map_err(|message| ExecutionError::Shape(message.into()))?;
         Ok(PlannedCommand::Linear {
             command: NativeDispatch {
                 program: self.inner.profile.linear_program(weight.kind())?,
@@ -1717,6 +1745,18 @@ impl NativeExecutionDevice {
         // its workspace before reading it, and submit fences each dispatch before
         // the next operator may reuse that workspace. Parameters never overlap it.
         match plan {
+            PlannedCommand::Copy { output, input, .. } => {
+                // A single four-byte dummy descriptor is shared by all row copies
+                // in the batch. Only the shader touches the payload.
+                let dummy = resources.parameter(self, 0.)?;
+                commands.push(NativeDispatch {
+                    program: 18,
+                    bindings: [dummy, input, output],
+                    scalars: [output.length / 4, 1],
+                    groups: kernels::dispatch_groups(output.length as usize / 4)
+                        .map_err(backend)?,
+                });
+            }
             PlannedCommand::Add {
                 output,
                 input,
@@ -1734,7 +1774,11 @@ impl NativeExecutionDevice {
             }
             PlannedCommand::LayerNorm { bindings, .. } => {
                 commands.push(NativeDispatch {
-                    program: 1,
+                    program: if self.profile() == NativeExecutionProfile::Qwen3VlMultimodalProbe {
+                        15
+                    } else {
+                        1
+                    },
                     scalars: [bindings[2].length / 4, 1],
                     bindings,
                     groups: 1,
@@ -1746,9 +1790,11 @@ impl NativeExecutionDevice {
                 let a = resources.parameter(self, 0.)?;
                 let b = resources.parameter(self, 1.)?;
                 commands.push(NativeDispatch {
-                    program: match kind {
-                        Gelu::Tanh => 2,
-                        Gelu::Gaussian => 4,
+                    program: match (self.profile(), kind) {
+                        (NativeExecutionProfile::Qwen3VlMultimodalProbe, Gelu::Tanh) => 16,
+                        (NativeExecutionProfile::Qwen3VlMultimodalProbe, Gelu::Gaussian) => 17,
+                        (_, Gelu::Tanh) => 2,
+                        (_, Gelu::Gaussian) => 4,
                     },
                     bindings: [a, b, output],
                     scalars: [output.length / 4, 1],
@@ -1965,6 +2011,10 @@ impl ExecutionDevice for NativeExecutionDevice {
 
     fn supports(&self, kind: GgmlType) -> bool {
         self.inner.profile.supports(kind)
+    }
+
+    fn owns_view(&self, view: &F32TensorView) -> bool {
+        view.owner() == self.inner.owner
     }
 
     fn finite_check_spec(&self) -> Option<FiniteCheckSpec> {
@@ -2213,6 +2263,7 @@ mod profile_tests {
             (NativeExecutionProfile::Qwen35Probe, 17),
             (NativeExecutionProfile::Qwen3VlProbe, 13),
             (NativeExecutionProfile::Qwen3VlVisionProbe, 5),
+            (NativeExecutionProfile::Qwen3VlMultimodalProbe, 13),
         ] {
             assert_eq!(profile.finite_program(), Some(slot));
             assert_eq!(
@@ -2237,6 +2288,8 @@ mod profile_tests {
             NativeExecutionProfile::DenseQwen3,
             NativeExecutionProfile::Qwen35Probe,
             NativeExecutionProfile::Qwen3VlProbe,
+            NativeExecutionProfile::Qwen3VlVisionProbe,
+            NativeExecutionProfile::Qwen3VlMultimodalProbe,
         ] {
             // Only the existing hardware-free recorder is constructed. No fake
             // program count/support override is supplied to either query.
@@ -2359,7 +2412,13 @@ mod profile_tests {
             config.allocation_bytes_for_profile(Qwen35Probe).unwrap(),
             charge
         );
-        for profile in [DenseQwen3, Qwen35Probe, Qwen3VlProbe, Qwen3VlVisionProbe] {
+        for profile in [
+            DenseQwen3,
+            Qwen35Probe,
+            Qwen3VlProbe,
+            Qwen3VlVisionProbe,
+            Qwen3VlMultimodalProbe,
+        ] {
             let device = recorder(profile);
             assert_eq!(device.profile(), profile);
             for kind in [0, 1, 8, 12, 13, 14, 20, 23, 30] {
@@ -2370,6 +2429,7 @@ mod profile_tests {
                         Qwen35Probe => matches!(kind, 12 | 14),
                         Qwen3VlProbe => matches!(kind, 12 | 13 | 14 | 23),
                         Qwen3VlVisionProbe => kind == 1,
+                        Qwen3VlMultimodalProbe => matches!(kind, 1 | 12 | 13 | 14 | 23),
                     }
                 );
             }

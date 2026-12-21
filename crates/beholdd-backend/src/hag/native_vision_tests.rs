@@ -340,3 +340,159 @@ fn bad_image_views_and_unsupported_shapes_fail_before_any_parameter_upload() {
         refused(&other, &list);
     }
 }
+
+const MULTIMODAL: NativeExecutionProfile = NativeExecutionProfile::Qwen3VlMultimodalProbe;
+
+#[test]
+fn multimodal_library_preserves_text_slots_appends_only_new_programs_and_charges_four_pages() {
+    use NativeExecutionProfile::*;
+    let library = MULTIMODAL.programs();
+    let vision = VISION.programs();
+    assert_eq!(library.len(), 19);
+    assert_eq!(&library[..14], Qwen3VlProbe.programs().as_slice());
+    for (slot, original) in [(14, 0), (15, 1), (16, 2), (17, 4)] {
+        assert_eq!(library[slot], vision[original]);
+    }
+    assert_eq!(library[18].len(), 404);
+    let refs: Vec<_> = library.iter().map(Vec::as_slice).collect();
+    assert_eq!(shader_library_bytes(&refs).unwrap(), 16_384);
+    let config = NativeExecutionConfig {
+        weight_capacity_bytes: 4097,
+        tensor_capacity_bytes: 1,
+        auxiliary_capacity_bytes: 1,
+    };
+    // Four shader pages, one IB, four data pages and six guards.
+    assert_eq!(
+        config.allocation_bytes_for_profile(MULTIMODAL).unwrap(),
+        15 * 4096
+    );
+    for profile in [DenseQwen3, Qwen35Probe, Qwen3VlProbe, Qwen3VlVisionProbe] {
+        assert!(!profile.programs().contains(&library[18]));
+        let device = recorder(profile);
+        let x = device.allocate_f32(2).unwrap();
+        let mut list = CommandList::new();
+        list.copy_f32(&x.view(0, 1).unwrap(), &x.view(1, 1).unwrap())
+            .unwrap();
+        refused(&device, &list);
+    }
+    for kind in [12, 13, 14, 23].map(GgmlType) {
+        assert_eq!(
+            MULTIMODAL.linear_program(kind).unwrap(),
+            Qwen3VlProbe.linear_program(kind).unwrap()
+        );
+        assert_eq!(
+            MULTIMODAL.packed_size(kind, 65, 256).unwrap(),
+            Qwen3VlProbe.packed_size(kind, 65, 256).unwrap()
+        );
+    }
+    assert_eq!(
+        MULTIMODAL.embedding_layout(GgmlType(12), 4096).unwrap(),
+        (10, 16 * 144, 64)
+    );
+    assert!(MULTIMODAL.embedding_layout(GgmlType(1), 4096).is_err());
+}
+
+#[test]
+fn one_queue_records_wide_vision_output_then_handoff_and_language_ops() {
+    let device = recorder(MULTIMODAL);
+    let storage = device.allocate_f32(5 * 4608).unwrap();
+    let input = storage.view(0, 3).unwrap();
+    let projected = storage.view(4608, 4608).unwrap();
+    let normalized = storage.view(2 * 4608, 4608).unwrap();
+    let params = storage.view(3 * 4608, 2 * 4608).unwrap();
+    let weight = f16(&device, 4608, 3);
+    let mut list = CommandList::new();
+    list.linear(&projected, &input, &weight, LinearMode::Overwrite)
+        .unwrap();
+    list.vision_layer_norm(&normalized, &projected, &params)
+        .unwrap();
+    list.gelu(&normalized, Gelu::Tanh).unwrap();
+    list.gelu(&normalized, Gelu::Gaussian).unwrap();
+    let feature = normalized.view(0, 4096).unwrap();
+    let hidden = storage.view(0, 4096).unwrap();
+    list.copy_f32(&hidden, &feature).unwrap();
+    list.scaled_add(&hidden, &feature, 1.).unwrap();
+    list.rmsnorm(&projected.view(0, 4096).unwrap(), &hidden, None, 1e-6)
+        .unwrap();
+    let batch = device.record(&list).unwrap();
+    let ops = native(&batch);
+    assert_eq!(
+        ops.iter().map(|op| op.program).collect::<Vec<_>>(),
+        [14, 15, 16, 17, 18, 3, 4]
+    );
+    assert_eq!(ops[0].groups, 72);
+    assert_eq!(ops[4].bindings[0], ops[2].bindings[0]);
+    assert_eq!(ops[4].bindings[2], ops[5].bindings[2]);
+    assert_eq!(ops[5].bindings[2], ops[6].bindings[1]);
+    list.linear(
+        &projected,
+        &input,
+        &weight,
+        LinearMode::ScaledAdd { scale: 1. },
+    )
+    .unwrap();
+    refused(&device, &list);
+}
+
+#[test]
+fn resident_copy_records_exact_views_with_one_interned_dummy_and_no_payload_io() {
+    let device = recorder(MULTIMODAL);
+    let other = recorder(MULTIMODAL);
+    let rows = device.allocate_f32(8195).unwrap();
+    let src = rows.view(1, 4096).unwrap();
+    let dst = rows.view(4098, 4096).unwrap();
+    let before = device.stats().unwrap();
+    assert!(device.clone().owns_view(&src));
+    assert!(!other.owns_view(&src));
+    assert_eq!(device.stats().unwrap(), before);
+    let sizes = [1usize, 63, 64, 65, 4096];
+    let mut list = CommandList::new();
+    for n in sizes {
+        list.copy_f32(&dst.view(0, n).unwrap(), &src.view(0, n).unwrap())
+            .unwrap();
+    }
+    refused(&other, &list);
+    let batch = device.clone().record(&list).unwrap();
+    let ops = native(&batch);
+    assert_eq!((batch.len(), ops.len()), (sizes.len(), sizes.len()));
+    let dummy = ops[0].bindings[0];
+    assert_eq!((dummy.slot, dummy.length), (AUXILIARY, 4));
+    for (op, n) in ops.iter().zip(sizes) {
+        assert_eq!(
+            (op.program, op.scalars, op.groups),
+            (18, [n as u32, 1], n.div_ceil(64) as u32)
+        );
+        assert_eq!(
+            op.bindings,
+            [
+                dummy,
+                region(&device, &src.view(0, n).unwrap()),
+                region(&device, &dst.view(0, n).unwrap())
+            ]
+        );
+    }
+    let live = device.stats().unwrap();
+    assert_eq!(live.host_write_bytes - before.host_write_bytes, 4);
+    assert_eq!(
+        (
+            live.auxiliary_live_bytes,
+            live.host_read_bytes,
+            live.dispatch_attempts
+        ),
+        (4, 0, 0)
+    );
+    // The invalid final copy must prevent even the earlier dummy upload.
+    list.copy_f32(&rows.view(2, 4096).unwrap(), &src).unwrap();
+    refused(&device, &list);
+    drop((list, rows, src, dst));
+    assert_eq!(
+        device.stats().unwrap().tensor_live_bytes,
+        live.tensor_live_bytes
+    );
+    drop(batch);
+    let after = device.stats().unwrap();
+    assert_eq!(
+        (after.tensor_live_bytes, after.auxiliary_live_bytes),
+        (0, 0)
+    );
+}

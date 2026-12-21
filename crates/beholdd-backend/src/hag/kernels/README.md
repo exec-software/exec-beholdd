@@ -78,7 +78,7 @@ The queue cost also includes a command page, three rounded arenas and guards.
 
 Matvecs accept 1 through 4,096 rows. Width must be a multiple of 256
 between 256 and 17,408. Embedding lookup accepts only Q4_K through width
-4,096. No other profile can dispatch slots 11 or 12 with these meanings.
+4,096. The multimodal probe shares the complete language slot map.
 
 Slot 13 uses the same 540-byte status shader as slot 17 in `Qwen35Probe`.
 Its entry starts at byte 11,008, so the library still fits in three pages.
@@ -117,6 +117,28 @@ The two GELU programs allow up to 72 groups for a 4,608-wide row.
 Scaled add keeps its 4,096-element limit. The scheduler splits wider
 biases into bounded views. Read the [image qualification procedure](../../../../../docs/qwen3vl-hag-coverage.md#deferred-single-image-checks)
 before any native execution. All four new programs await hardware checks.
+
+### Qwen3-VL multimodal probe
+
+The development-only `Qwen3VlMultimodalProbe` keeps language slots 0 through
+13 unchanged, including the finite scan. Its four-page library (16,384 bytes)
+also contains these programs.
+
+| Slot | Operation | Source |
+| ---: | --- | --- |
+| 14 | F16 projection | Vision slot 0 |
+| 15 | LayerNorm | Vision slot 1 |
+| 16 | Tanh GELU | Vision slot 2 |
+| 17 | Gaussian GELU | Vision slot 4 |
+| 18 | Bitwise F32 row copy | `copy_f32_gfx1151.s` |
+
+The copy transfers 1 through 4,096 F32 elements between disjoint views on
+one device. Each active lane loads and stores one 32-bit word, preserving
+all bits. The first descriptor is an unused four-byte scalar shared by all
+copies in the recorded batch. The other two descriptors cover the exact
+source and destination extents. One copy records one dispatch, with no
+host staging of either row. The shader and combined profile await hardware
+qualification. Neither standalone VL profile admits this copy.
 
 ### Packed matvec bindings
 

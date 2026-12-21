@@ -1035,6 +1035,10 @@ pub trait ExecutionDevice: sealed::Sealed + Send + Sync {
     /// Whether the backend can execute a packed weight format.
     fn supports(&self, kind: GgmlType) -> bool;
 
+    /// Whether this view belongs to the same resource owner, including device
+    /// clones. This identity check neither accesses storage nor records work.
+    fn owns_view(&self, view: &F32TensorView) -> bool;
+
     /// Explicit finite-validation capability and bounded payload costs.
     ///
     /// This query performs no allocation or device I/O. Absence means unsupported;
@@ -1576,6 +1580,10 @@ impl ExecutionDevice for CpuExecutionDevice {
 
     fn supports(&self, kind: GgmlType) -> bool {
         self.cpu.supports(kind)
+    }
+
+    fn owns_view(&self, view: &F32TensorView) -> bool {
+        view.owner() == self.owner
     }
 
     fn finite_check_spec(&self) -> Option<FiniteCheckSpec> {

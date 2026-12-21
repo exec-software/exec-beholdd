@@ -349,7 +349,8 @@ mod tests {
             expected_program: match profile {
                 NativeExecutionProfile::DenseQwen3 => None,
                 NativeExecutionProfile::Qwen35Probe => Some(17),
-                NativeExecutionProfile::Qwen3VlProbe => Some(13),
+                NativeExecutionProfile::Qwen3VlProbe
+                | NativeExecutionProfile::Qwen3VlMultimodalProbe => Some(13),
                 NativeExecutionProfile::Qwen3VlVisionProbe => Some(5),
             },
             bytes: vec![0; capacity as usize],
@@ -387,6 +388,8 @@ mod tests {
         for profile in [
             NativeExecutionProfile::Qwen35Probe,
             NativeExecutionProfile::Qwen3VlProbe,
+            NativeExecutionProfile::Qwen3VlVisionProbe,
+            NativeExecutionProfile::Qwen3VlMultimodalProbe,
         ] {
             let (small, evidence) = mock(profile, NATIVE_FINITE_PACKET_BYTES - 4);
             assert!(small.prepare_finite_check().is_err());

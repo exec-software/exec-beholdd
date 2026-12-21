@@ -39,6 +39,10 @@ impl Gelu {
 
 #[derive(Clone, Debug)]
 pub(crate) enum VisionOp {
+    Copy {
+        dst: F32TensorView,
+        src: F32TensorView,
+    },
     Add {
         dst: F32TensorView,
         src: F32TensorView,
@@ -65,7 +69,8 @@ pub(crate) enum VisionOp {
 impl VisionOp {
     pub(crate) fn dst(&self) -> &F32TensorView {
         match self {
-            Self::Add { dst, .. }
+            Self::Copy { dst, .. }
+            | Self::Add { dst, .. }
             | Self::Norm { dst, .. }
             | Self::Activate { dst, .. }
             | Self::Attend { dst, .. } => dst,
@@ -73,7 +78,7 @@ impl VisionOp {
     }
     pub(super) fn operands(&self) -> impl Iterator<Item = &F32TensorView> {
         let other = match self {
-            Self::Add { src, .. } => [Some(src), None, None],
+            Self::Copy { src, .. } | Self::Add { src, .. } => [Some(src), None, None],
             Self::Norm { src, affine, .. } => [Some(src), Some(affine), None],
             Self::Activate { .. } => [None, None, None],
             Self::Attend { q, k, v, .. } => [Some(q), Some(k), Some(v)],
@@ -84,6 +89,7 @@ impl VisionOp {
         let n = self.dst().len();
         let valid = n > 0
             && match self {
+                Self::Copy { src, .. } => src.len() == n && n <= 4096,
                 Self::Add { src, scale, .. } => src.len() == n && scale.is_finite(),
                 Self::Norm { src, affine, .. } => {
                     src.len() == n && n.checked_mul(2) == Some(affine.len())
@@ -114,6 +120,19 @@ impl CommandList {
         self.accept_owners(&command)?;
         self.commands.push(command);
         Ok(())
+    }
+
+    /// Copy the exact bits of a row of 1..=4096 elements at execution time.
+    /// CPU copies snapshot overlapping inputs. Native copies require disjoint views.
+    pub fn copy_f32(
+        &mut self,
+        dst: &F32TensorView,
+        src: &F32TensorView,
+    ) -> Result<(), ExecutionError> {
+        self.image_op(VisionOp::Copy {
+            dst: dst.clone(),
+            src: src.clone(),
+        })
     }
 
     /// Add a scaled, equally sized source to a nonempty destination.
@@ -177,6 +196,7 @@ impl CpuExecutionDevice {
     pub(super) fn execute_vision(&self, op: &VisionOp) -> Result<(), ExecutionError> {
         let n = op.dst().len();
         let result = match op {
+            VisionOp::Copy { src, .. } => self.snapshot_view(src)?,
             VisionOp::Add { dst, src, scale } => {
                 let mut out = self.snapshot_view(dst)?;
                 for (x, y) in out.iter_mut().zip(self.snapshot_view(src)?) {
