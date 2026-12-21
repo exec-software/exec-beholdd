@@ -14,10 +14,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
-use beholdd_runtime::audio::AudioJobs;
-use beholdd_runtime::image::ImageJobs;
-use beholdd_runtime::video::VideoJobs;
-use beholdd_runtime::{ConfiguredRuntime, InferenceRuntime, RuntimeConfig};
+#[cfg(not(feature = "managed-workers"))]
+use beholdd_runtime::NativeRuntime;
+#[cfg(feature = "managed-workers")]
+use beholdd_runtime::{audio::AudioJobs, image::ImageJobs, video::VideoJobs, ConfiguredRuntime};
+use beholdd_runtime::{InferenceRuntime, RuntimeConfig};
 use tokio::net::TcpListener;
 
 /// Default loopback interface used by `beholdd serve`.
@@ -205,11 +206,22 @@ async fn serve(arguments: ServeArgs) -> anyhow::Result<()> {
             arguments.config.display()
         )
     })?;
-    let video_config = config.video.clone();
-    let image_config = config.image.clone();
-    let audio_config = config.audio.clone();
-    let runtime: Arc<dyn InferenceRuntime> =
-        Arc::new(ConfiguredRuntime::new(config).context("failed to initialize the inference runtime")?);
+    #[cfg(feature = "managed-workers")]
+    let (video_config, image_config, audio_config) = (
+        config.video.clone(),
+        config.image.clone(),
+        config.audio.clone(),
+    );
+    #[cfg(feature = "managed-workers")]
+    let runtime: Arc<dyn InferenceRuntime> = Arc::new(
+        ConfiguredRuntime::new(config).context("failed to initialize the inference runtime")?,
+    );
+    #[cfg(not(feature = "managed-workers"))]
+    let runtime: Arc<dyn InferenceRuntime> = {
+        // Cargo can unify features when the runtime is also built for a second caller.
+        config.validate_standalone()?;
+        Arc::new(NativeRuntime::new(config).context("failed to initialize the native runtime")?)
+    };
     let host = overridden_host(DEFAULT_HOST, &arguments.host);
     let port = overridden_port(DEFAULT_PORT, arguments.port);
     let listener = TcpListener::bind((host, port))
@@ -220,29 +232,37 @@ async fn serve(arguments: ServeArgs) -> anyhow::Result<()> {
         .context("failed to inspect the server listener")?;
     let shutdown_signal = shutdown_signal()?;
     // Bind first: failure to claim the port must not leave a video worker running.
-    let video = video_config
-        .map(VideoJobs::new)
-        .transpose()
-        .context("failed to initialize the video runtime")?;
-    let image = image_config
-        .map(ImageJobs::new)
-        .transpose()
-        .context("failed to initialize the image runtime")?;
-    let audio = audio_config
-        .map(AudioJobs::new)
-        .transpose()
-        .context("failed to initialize audio runtime")?;
+    #[cfg(feature = "managed-workers")]
+    let (video, image, audio) = {
+        let video = video_config
+            .map(VideoJobs::new)
+            .transpose()
+            .context("failed to initialize the video runtime")?;
+        let image = image_config
+            .map(ImageJobs::new)
+            .transpose()
+            .context("failed to initialize the image runtime")?;
+        let audio = audio_config
+            .map(AudioJobs::new)
+            .transpose()
+            .context("failed to initialize audio runtime")?;
+        (video, image, audio)
+    };
     let (stop, stopped) = tokio::sync::oneshot::channel();
+    let shutdown = async move {
+        let _ = stopped.await;
+    };
+    #[cfg(feature = "managed-workers")]
     let serving = beholdd_server::serve_with_audio_and_shutdown(
         listener,
         runtime,
         video.clone(),
         image.clone(),
         audio.clone(),
-        async {
-            let _ = stopped.await;
-        },
+        shutdown,
     );
+    #[cfg(not(feature = "managed-workers"))]
+    let serving = beholdd_server::serve_with_shutdown(listener, runtime, shutdown);
     tokio::pin!(serving);
     eprintln!("beholdd v2 listening on http://{address}");
     let outcome = tokio::select! {
@@ -253,20 +273,23 @@ async fn serve(arguments: ServeArgs) -> anyhow::Result<()> {
             signal.and(drained)
         }
     };
-    if let Some(video) = video {
-        tokio::task::spawn_blocking(move || video.shutdown())
-            .await
-            .context("video runtime shutdown failed")?;
-    }
-    if let Some(image) = image {
-        tokio::task::spawn_blocking(move || image.shutdown())
-            .await
-            .context("image runtime shutdown failed")?;
-    }
-    if let Some(audio) = audio {
-        tokio::task::spawn_blocking(move || audio.shutdown())
-            .await
-            .context("audio runtime shutdown failed")?;
+    #[cfg(feature = "managed-workers")]
+    {
+        if let Some(video) = video {
+            tokio::task::spawn_blocking(move || video.shutdown())
+                .await
+                .context("video runtime shutdown failed")?;
+        }
+        if let Some(image) = image {
+            tokio::task::spawn_blocking(move || image.shutdown())
+                .await
+                .context("image runtime shutdown failed")?;
+        }
+        if let Some(audio) = audio {
+            tokio::task::spawn_blocking(move || audio.shutdown())
+                .await
+                .context("audio runtime shutdown failed")?;
+        }
     }
     outcome
 }

@@ -6,9 +6,11 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+default = ["managed-workers"]
+managed-workers = ["beholdd-runtime/managed-workers"]
 hag-native = ["beholdd-runtime/hag-native"]
 
 [dependencies]
 anyhow.workspace = true
 thiserror.workspace = true
-beholdd-runtime = { path = "../beholdd-runtime" }
+beholdd-runtime = { path = "../beholdd-runtime", default-features = false }
