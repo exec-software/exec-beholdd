@@ -93,6 +93,31 @@ The [development procedure](../../../../../docs/qwen3vl-hag-coverage.md)
 describes the pending numerical and hardware gates. Earlier results for
 the default profile leave the VL programs unqualified.
 
+### Qwen3-VL vision probe
+
+The ten-program `Qwen3VlVisionProbe` uses two shader pages. It has its own
+immutable slot map. The language library retains the fourteen programs above.
+All visual kernels use the existing wave64 HAG descriptor ABI.
+
+| Slot | Operation | Input and output |
+| ---: | --- | --- |
+| 0 | F16 projection | Packed IEEE binary16 matrix, F32 vector, F32 output |
+| 1 | LayerNorm | One F32 row, concatenated scale and bias, separate output |
+| 2 | Tanh GELU | Two dummy descriptors, in-place F32 encoder row |
+| 3 | Scaled add | Scalar, input, read-write residual |
+| 4 | Gaussian GELU | Two dummy descriptors, in-place F32 merger row |
+| 5 | Finite classification | Same status packet as language slot 13 |
+| 6 | Split-half RoPE | Cosine, sine and one axial head |
+| 7–9 | Attention | Score, softmax and value passes over the entire frame |
+
+The F16 projection widens each input weight and performs separate F32
+multiplication and addition. Both matrix axes are bounded by 4,608.
+LayerNorm uses population variance and epsilon 1e-6 on one wave per row.
+The two GELU programs allow up to 72 groups for a 4,608-wide row.
+Scaled add keeps its 4,096-element limit. The scheduler splits wider
+biases into bounded views. Read the [image qualification procedure](../../../../../docs/qwen3vl-hag-coverage.md#deferred-single-image-checks)
+before any native execution. All four new programs await hardware checks.
+
 ### Packed matvec bindings
 
 | Registers | Meaning |

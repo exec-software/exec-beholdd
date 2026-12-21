@@ -1,4 +1,4 @@
-//! Only the native device-FFN experiment can request approximate scores.
+//! Native FFN, resident and image probes require explicit numerical limits.
 //! Greedy choices, termination and callback order are always exact.
 use super::*;
 

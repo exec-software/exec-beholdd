@@ -25,6 +25,8 @@ streams all 254 packed language matrices. An [optional device FFN](docs/qwen3vl-
 keeps gate and up activations on the device through the down projection.
 The [resident text schedule](docs/qwen3vl-hag-coverage.md#resident-text-graph)
 also keeps attention, normalization, residuals and KV on the device.
+A [single-image diagnostic](docs/qwen3vl-hag-coverage.md#single-image-hag-path)
+pairs the F16 vision encoder with the resident language decoder.
 Qwen3-VL serving stays on CPU. Vulkan and HIP
 operator benchmarks are separate from serving qualification.
 

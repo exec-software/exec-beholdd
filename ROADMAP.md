@@ -438,8 +438,11 @@ language matrices, with one-, two- and four-token prefill chunks.
 The optional device FFN keeps intermediate activations on the queue
 and uses status-only finite checks. The resident text schedule adds
 device attention, KV, residuals, normalization and rotary transforms.
-[Qualification](docs/qwen3vl-hag-coverage.md#deferred-resident-text-checks),
-multimodal positions, DeepStack injection and the vision encoder remain open.
+The [single-image development path](docs/qwen3vl-hag-coverage.md#single-image-hag-path)
+runs the 27-block F16 encoder and all four mergers, then hands features
+through host memory to the resident decoder for multimodal rotary positions
+and DeepStack injection. Numerical and hardware qualification, wide-grid
+performance measurements and serving integration remain open.
 Qwen3-VL serving stays on CPU.
 
 ---

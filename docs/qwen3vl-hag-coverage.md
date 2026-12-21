@@ -4,7 +4,8 @@ The [streamed text path](#stream-the-language-matrices) covers all 254 packed
 language matrices in development. The [device FFN option](#keep-feed-forward-activations-on-the-device)
 retains intermediate gate and up values through the down projection.
 The [resident text graph](#resident-text-graph) runs all decoder blocks
-and keeps the KV cache on the selected device.
+and keeps the KV cache on the selected device. The [single-image path](#single-image-hag-path)
+adds an F16 visual encoder, multimodal rotary positions and DeepStack.
 The isolated head path below can still
 exercise just the untied output projection after the final language
 RMSNorm. It takes one 4,096-element vector and produces 151,936 scores. It
@@ -416,6 +417,106 @@ check uses an 8 MiB queue ceiling and checks cumulative counts after
 preparation and each sampled row. This ceiling applies only to the fixed
 three-position diagnostic. Neither check enables GPU serving.
 
+## Single-image HAG path
+
+The development path accepts one tightly packed RGB8 still. Both dimensions
+must be multiples of 32 from 32 through 768. It uses the pinned Qwen3-VL-8B
+language file and F16 projector pair. Image decoding, resizing, chat formatting
+and serving remain separate. The default server still uses CPU.
+
+1. Bind the pair with `Qwen3VlProjector::bind`. Call
+   `device_plan(width, height)` and check the returned memory limits before
+   reading projector weights. The [recorded encoder](../crates/beholdd-model/src/qwen3vl_vision/recorded.rs)
+   needs an execution device with the F16 vision operators. On HAG use
+   `Qwen3VlVisionProbe` and its own `hag_requirements()`.
+2. Call `encode` with the matching projector source, pixels, approved
+   limits and a cancellation callback. The host provides planar normalized
+   pixels, position-table indices, interpolation weights and axial rotary
+   coefficients. The device applies both temporal filters to each patch,
+   adds the bias once and accumulates the learned position offset.
+3. All 27 image blocks keep activations on the device. Matrix tiles contain
+   up to 512 output rows. Each upload serves every spatial row. Q, K and V
+   use disjoint ranges of one packed projection. Each 72-wide query head
+   attends to every patch, including later ones. Encoder MLPs use tanh GELU.
+   The mergers after blocks 8, 16 and 24 normalize 2×2 patch groups together.
+   The final merger normalizes patches individually. All four use Gaussian GELU.
+4. The encoder returns the final embedding and three DeepStack matrices
+   through host memory. It releases all device allocations before the
+   diagnostic closes the vision queue. The decoder then opens a separate
+   `Qwen3VlProbe` queue. The two charges never overlap in this diagnostic.
+5. Call `generate_image_with_scores` on the resident decoder. The prompt
+   must contain exactly one delimited image span with one placeholder for
+   every merged cell. Each placeholder receives its own embedding. The
+   decoder adds the three corresponding residual rows after language blocks
+   0, 1 and 2. The rotary positions use the image's temporal, height and
+   width coordinates. Subsequent text advances by the longer grid axis,
+   while KV counts every token. Cached decode retains this offset.
+
+The header-only report lists independent encoder plans in
+`device_vision.alternatives` and the language-side comparison in
+`streamed_text.resident_image`. The encoder counts all 118 F16 matrices.
+The largest packed tile is 4,718,592 bytes. It also needs host space for
+one source tile, work buffers, the four feature matrices and the original
+pixels. Account for transfer staging, queue metadata, file caching and
+allocator or driver overhead separately. For recorded CPU execution, the
+logical device arenas use host RAM too.
+
+### Estimated single-image traffic
+
+These counts describe the existing [64×64 RGB fixture](development.md#qwen3-vl-image-conditioned-decoding).
+It produces 16 patches and four merged cells. The input sequence places
+two image cells in each four-token prompt chunk. One cached step follows.
+The vision encoder reads back 65,536 feature values and 369 status packets.
+The language decoder returns two complete rows of 151,936 scores and
+1,421 status packets. These are predicted transfers and dispatch counts.
+No timing or hardware accuracy claim follows from them.
+
+| Work including initialization | Vision encoder | Resident decoder |
+| --- | ---: | ---: |
+| Packed upload bytes | 1,146,544,128 | 13,863,849,216 |
+| Host writes in bytes | 1,173,784,684 | 13,962,517,024 |
+| Host reads in bytes | 356,608 | 1,579,264 |
+| Peak tensor bytes | 538,388 | 5,021,460 |
+| Logical submissions | 16,719 | 59,814 |
+| Physical dispatches | 50,463 | 115,112 |
+
+Large frames can require millions of synchronized dispatches. The maximum
+grid is a geometry limit. Practical latency, wide-grid numerical agreement
+and memory behavior still need measurement.
+
+### Deferred single-image checks
+
+Use the [packed language build and supervisor](#deferred-packed-language-checks),
+the [paired checkpoint prerequisites](#deferred-native-output-head-check)
+and the [resident text checks](#deferred-resident-text-checks) first.
+The [image diagnostic](../crates/beholdd-model/examples/hag_qwen3vl_head_probe/vision.rs)
+generates its RGB pattern internally. It verifies the pinned CPU winners
+50,994 and 2,428 before opening any native queue. The CPU-only mode
+requires bitwise agreement for all four feature matrices and both score rows.
+
+```sh
+python3 tools/run_dev_guarded.py -- "$examples/hag_qwen3vl_head_probe" --cpu-vision \
+  "${BEHOLDD_QWEN3_VL_MODEL:?}" "${BEHOLDD_QWEN3_VL_PROJECTOR:?}"
+```
+
+Review the CPU results before the supervised native comparison. Set the
+absolute and relative tolerances in advance. This invocation applies the
+same limits to each feature and score using the [elementwise acceptance
+rule](#deferred-device-ffn-checks). HAG attention uses F64 reductions
+where the immediate CPU image encoder accumulates in F32. Native GELU
+and normalization also have distinct rounding behavior. Greedy IDs,
+callback order, stop handling, queue counters and retirement must agree
+exactly. Both queues have separate 16 MiB ceilings for this fixture.
+A 240-second cooperative deadline covers the comparison. Keep the external
+supervisor in place and stop on any failure.
+
+```sh
+python3 tools/run_dev_guarded.py -- env HAG_TRACE_SUBMISSION=0 \
+  "$examples/hag_qwen3vl_head_probe" --native-vision "${BEHOLDD_HAG_RENDER_NODE:?}" \
+  "${BEHOLDD_QWEN3_VL_MODEL:?}" "${BEHOLDD_QWEN3_VL_PROJECTOR:?}" \
+  --atol "${VISION_ATOL:?}" --rtol "${VISION_RTOL:?}"
+```
+
 ## Operator inventory
 
 The language checkpoint contains 399 tensors totaling 5,142,740,992 encoded
@@ -442,10 +543,9 @@ Covering a large fraction of bytes does not imply the same fraction of
 execution time.
 
 The resident dense model planner requires `qwen3` with a tied Q8_0 vocabulary.
-It rejects this graph. DenseQwen3's BF16 shader cannot decode F16. The resident text path
-still needs multimodal rotary coordinates and DeepStack additions for image
-input. A GPU encoder needs F16 patch and linear operations,
-position interpolation, affine LayerNorm, GELU and noncausal attention.
+It rejects this graph. DenseQwen3's BF16 shader cannot decode F16. The separate
+vision profile supplies the F16 operators for the image diagnostic. The
+original eligibility table above applies only to Qwen35Probe.
 
 ## Isolated head costs
 
