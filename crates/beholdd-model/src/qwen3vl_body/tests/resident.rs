@@ -3,6 +3,7 @@
 use super::*;
 use std::cell::Cell;
 
+mod cache;
 #[cfg(all(target_os = "linux", feature = "hag-native"))]
 mod visual;
 

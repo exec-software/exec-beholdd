@@ -4,11 +4,12 @@
 //! hybrid schedules keep attention, KV, normalization and residuals on the
 //! host with optional device SwiGLU. The resident schedule keeps the entire
 //! transformer and KV on the device and can consume one encoded still.
+//! An optional weight cache holds complete packed tiles across requests.
 //! Sampling stays on the host in all cases.
 //! A device error is terminal for the current request.
 mod projection;
 mod resident;
-pub use resident::{PreparedResident, ResidentPlan, ResidentStats};
+pub use resident::{PreparedResident, ResidentPlan, ResidentStats, WeightCachePlan};
 
 use anyhow::{ensure, Context, Result};
 use beholdd_backend::execution::{ExecutionDevice, FiniteCheck};
@@ -29,13 +30,13 @@ use projection::Projection;
 /// allocator overhead and source caches are separate from these quantities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextMemory {
-    /// Peak packed weight arena, reusing one tile across operations.
+    /// Peak packed arena, including pinned weights and one streamed tile.
     pub packed_bytes: u64,
     /// Peak device tensors, including any resident KV, norms and checker.
     pub tensor_bytes: u64,
     /// One live returned weight slice.
     pub source_tile_bytes: u64,
-    /// Private row, poison and concurrent checker or attention scratch.
+    /// Private row, checker or attention scratch, and any pinned weight metadata.
     pub host_row_bytes: u64,
 }
 

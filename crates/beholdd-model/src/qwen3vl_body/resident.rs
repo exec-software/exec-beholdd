@@ -15,6 +15,9 @@ use beholdd_backend::{
 use beholdd_format::GgufTensor;
 
 mod attention;
+mod cache;
+pub use cache::WeightCachePlan;
+use cache::{CacheLayout, PreparedCache};
 #[cfg(all(target_os = "linux", feature = "hag-native"))]
 mod schedule;
 #[cfg(all(target_os = "linux", feature = "hag-native"))]
@@ -55,7 +58,7 @@ impl Shape {
     }
 }
 
-/// Header-only description of the complete streamed-weight device graph.
+/// Header-only description of the resident graph with optional packed weight reuse.
 /// Enabling this plan always includes device SwiGLU, both residual additions,
 /// grouped attention, RMSNorm, text or multimodal RoPE and a bounded KV cache.
 #[derive(Debug)]
@@ -64,15 +67,16 @@ pub struct ResidentPlan {
     shape: Shape,
     capacity: usize,
     norms: Vec<GgufTensor>,
+    cache: CacheLayout,
 }
 
 /// Cumulative work on a prepared graph, including successful prefixes of
 /// failed requests. The visible KV length resets when a generation returns.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ResidentStats {
-    /// Packed embeddings and block projections.
+    /// Packed embeddings and block projections, including any preparation uploads.
     pub body: StreamStats,
-    /// Streamed vocabulary projection.
+    /// Vocabulary projection, including any preparation uploads.
     pub head: StreamStats,
     /// Successful validation calls. HAG returns only lane status.
     pub finite_checks: u64,
@@ -184,6 +188,7 @@ impl TextPlan {
         let mut text = self;
         text.prefill = PrefillChunkSize::new(chunk_width(capacity, text.prefill.tokens()))?;
         Ok(ResidentPlan {
+            cache: CacheLayout::streamed(text.memory().packed_bytes),
             text,
             shape,
             capacity,
@@ -212,6 +217,7 @@ impl ResidentPlan {
     pub fn memory(&self) -> TextMemory {
         let width = self.text.prefill.tokens();
         let mut memory = self.text.memory();
+        memory.packed_bytes = self.cache.peak_packed_bytes;
         memory.tensor_bytes = self.kv_bytes()
             + self.norm_bytes()
             + 4 * self.shape.scratch_len(width) as u64
@@ -222,14 +228,16 @@ impl ResidentPlan {
         let snapshots = 4
             * (2 * width * self.shape.dim + 2 * self.capacity * self.shape.kv() + self.capacity)
                 as u64;
-        memory.host_row_bytes =
-            4 * self.shape.row_len(width) as u64 + CHECKER_HOST_BYTES.max(snapshots);
+        memory.host_row_bytes = 4 * self.shape.row_len(width) as u64
+            + CHECKER_HOST_BYTES.max(snapshots)
+            + self.weight_cache().host_bytes;
         memory
     }
 
     /// Host payload ceiling for direct weight reads, scores and coefficient
     /// generation. The execution device's storage, transfer staging, recorder,
-    /// source caches, driver, callback data and metadata are separate budgets.
+    /// source caches, driver and callback data are separate budgets. Pinned
+    /// tile handle metadata is included in the host row allowance.
     pub fn working_bytes(&self, model: &QwenModel, prompt: usize, steps: usize) -> Result<u64> {
         ensure!(
             self.text.checkpoint == model.checkpoint_id(),
@@ -250,8 +258,9 @@ impl ResidentPlan {
             + beholdd_backend::cpu::Cpu::MATVEC_SCRATCH_BYTES)
     }
 
-    /// Allocate a single reusable graph. Only the small F32 norms are read
-    /// at preparation. A refused budget or foreign checkpoint performs no reads.
+    /// Allocate a reusable graph. Read the small F32 norms, then eagerly pin
+    /// any selected packed tiles. A refused budget or foreign checkpoint
+    /// performs no reads. A failed preparation publishes no partial cache.
     pub fn prepare<'a>(
         &'a self,
         device: &'a dyn ExecutionDevice,
@@ -331,6 +340,10 @@ impl ResidentPlan {
         let final_norm = upload()?;
         ensure!(offset == buffer.len(), "incomplete resident norm upload");
         control()?;
+        let mut stats = ResidentStats::default();
+        let cache = self
+            .cache
+            .prepare(&self.text, device, source, &mut stats, control)?;
         Ok(PreparedResident {
             plan: self,
             device,
@@ -340,7 +353,8 @@ impl ResidentPlan {
             norms,
             final_norm,
             checker,
-            stats: ResidentStats::default(),
+            cache,
+            stats,
         })
     }
 
@@ -409,6 +423,7 @@ pub struct PreparedResident<'a> {
     final_norm: F32TensorView,
     checker: FiniteCheck,
     stats: ResidentStats,
+    cache: PreparedCache,
 }
 
 struct Run<'a> {
@@ -419,6 +434,8 @@ struct Run<'a> {
     checker: &'a mut FiniteCheck,
     poll: &'a mut dyn FnMut() -> Result<()>,
     stats: &'a mut ResidentStats,
+    cache: &'a PreparedCache,
+    next_body_matrix: usize,
     host: Vec<f32>,
     frequencies: Vec<f64>,
     visual: Option<&'a DecoderImage<'a>>,
@@ -496,17 +513,36 @@ impl Run<'_> {
             (0..rows).map(|i| Ok(flat.view(i * n, n)?)).collect()
         };
         let mut chunk = ChunkStreamStats::default();
-        matrix.plan.execute_rows_chunk(
-            self.device,
-            self.source,
-            0..matrix.rows(),
-            &views(input, matrix.cols())?,
-            &views(output, matrix.rows())?,
-            mode,
-            &mut self.stats.body,
-            &mut chunk,
-            self.poll,
-        )?;
+        let inputs = views(input, matrix.cols())?;
+        let outputs = views(output, matrix.rows())?;
+        if let Some(prefix) = self.cache.body.get(self.next_body_matrix) {
+            // The order matches LayerPlan::matrices. The packed plan also
+            // checks the exact tensor identity before accepting a cache hit.
+            matrix.plan.execute_with_prefix(
+                self.device,
+                self.source,
+                prefix,
+                &inputs,
+                &outputs,
+                mode,
+                &mut self.stats.body,
+                &mut chunk,
+                self.poll,
+            )?;
+            self.next_body_matrix += 1;
+        } else {
+            matrix.plan.execute_rows_chunk(
+                self.device,
+                self.source,
+                0..matrix.rows(),
+                &inputs,
+                &outputs,
+                mode,
+                &mut self.stats.body,
+                &mut chunk,
+                self.poll,
+            )?;
+        }
         ensure!(
             chunk.completed_applications
                 == (rows * matrix.rows().div_ceil(matrix.tile_rows())) as u64,
@@ -619,6 +655,7 @@ impl Run<'_> {
             rope.push(self.rotary_tables(i, position)?);
         }
         self.check(&hidden)?;
+        self.next_body_matrix = 0;
         let span = plan.capacity * s.kv();
         for (i, layer) in plan.text.layers.iter().enumerate() {
             let weights = norms.get(i).context("missing resident norm views")?;
@@ -631,6 +668,10 @@ impl Run<'_> {
             self.deepstack(i, start, b)
                 .with_context(|| format!("resident layer {i} DeepStack"))?;
         }
+        ensure!(
+            self.next_body_matrix == self.cache.body.len(),
+            "incomplete cached body traversal"
+        );
         (self.poll)()?;
         self.stats.completed_chunks = self
             .stats
@@ -663,16 +704,30 @@ impl Run<'_> {
         )?;
         self.check(&normalized)?;
         self.poison(&t.scores)?;
-        plan.text.head.geometry().execute_rows(
-            self.device,
-            self.source,
-            0..s.vocab,
-            &normalized,
-            &t.scores,
-            LinearMode::Overwrite,
-            &mut self.stats.head,
-            self.poll,
-        )?;
+        if let Some(prefix) = &self.cache.head {
+            plan.text.head.geometry().execute_with_prefix(
+                self.device,
+                self.source,
+                prefix,
+                std::slice::from_ref(&normalized),
+                std::slice::from_ref(&t.scores),
+                LinearMode::Overwrite,
+                &mut self.stats.head,
+                &mut ChunkStreamStats::default(),
+                self.poll,
+            )?;
+        } else {
+            plan.text.head.geometry().execute_rows(
+                self.device,
+                self.source,
+                0..s.vocab,
+                &normalized,
+                &t.scores,
+                LinearMode::Overwrite,
+                &mut self.stats.head,
+                self.poll,
+            )?;
+        }
         (self.poll)()?;
         let row = &mut self.host[..s.vocab];
         self.device.read_f32(&t.scores, row)?;
@@ -839,6 +894,8 @@ impl PreparedResident<'_> {
                 checker: &mut self.checker,
                 poll: &mut control,
                 stats: &mut self.stats,
+                cache: &self.cache,
+                next_body_matrix: 0,
                 host,
                 frequencies: rope_frequencies(shape.base, shape.head_dim)?,
                 visual: visual.as_ref(),

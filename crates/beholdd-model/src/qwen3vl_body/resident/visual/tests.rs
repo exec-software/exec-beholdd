@@ -55,6 +55,8 @@ fn with_run(
         checker: &mut checker,
         poll,
         stats: &mut stats,
+        cache: &PreparedCache::default(),
+        next_body_matrix: 0,
         host: vec![f32::NAN; shape.row_len(4)],
         frequencies: rope_frequencies(shape.base, shape.head_dim)?,
         visual: Some(image),

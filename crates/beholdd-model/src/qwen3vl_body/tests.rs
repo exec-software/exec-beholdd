@@ -145,7 +145,7 @@ fn checkpoint_with_context(context: u32) -> Result<Gguf> {
     result
 }
 
-fn fixture(gguf: &Gguf) -> Result<(QwenModel, TextPlan)> {
+pub(super) fn fixture(gguf: &Gguf) -> Result<(QwenModel, TextPlan)> {
     let model = QwenModel::load(gguf)?;
     assert!(TextPlan::bind(&model, gguf).is_err());
     let head = HeadPlan::from_tensor(gguf.get("output.weight").unwrap())?;
