@@ -59,7 +59,10 @@ the result in the conversation.
 Set `metrics_path` to a dedicated JSONL file to record a request ID,
 checkpoint hash, elapsed time, byte counts, tool counts and finish status.
 The test deployment uses `~/.local/state/beholdd/demiurge/requests.jsonl`.
-Omit the field to disable the journal. Prompts, completions,
+Omit the field to disable the journal. Use a regular file in an existing
+private directory. The writer refuses symlinks, hard links, unrecognized
+records and incomplete final lines. A journal error is reported to stderr
+and leaves inference available. Prompts, completions,
 arguments, and tool results stay out of this journal. Find the ID in the
 HTTP response or the journal. Record an outcome with a case label from
 the Beholdd repository.

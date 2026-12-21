@@ -6,8 +6,9 @@ text embeddings, and an in-process API. Unsupported models and execution modes a
 reported as errors; requests do not fall back to an external inference server.
 
 The project is under active development. Linux is the implemented platform.
-CPU serving supports `qwen3` and `qwen3moe` GGUF text generation and
-[Nomic Embed Text v1.5 F16](docs/serving.md#text-embeddings) vectors.
+CPU serving supports `qwen3` and `qwen3moe` GGUF text generation,
+[Nomic Embed Text v1.5 F16](docs/serving.md#text-embeddings) vectors and
+[Demiurge](docs/demiurge.md) byte completion from pinned local checkpoints.
 HAG is an explicitly selected experimental backend, including scoped dense-Qwen3
 qualification and ongoing OpenMythos development. CPU remains the default.
 Vulkan and HIP operator benchmarks are separate from serving qualification.
