@@ -282,12 +282,12 @@ fn orientation(tiff: Option<&[u8]>) -> Result<u16> {
     ensure!(tiff.len() >= 8, "truncated EXIF header");
     let (short, long) = match &tiff[..4] {
         b"II\x2a\0" => (
-            u16::from_le_bytes as fn(_) -> _,
-            u32::from_le_bytes as fn(_) -> _,
+            u16::from_le_bytes as fn([u8; 2]) -> u16,
+            u32::from_le_bytes as fn([u8; 4]) -> u32,
         ),
         b"MM\0\x2a" => (
-            u16::from_be_bytes as fn(_) -> _,
-            u32::from_be_bytes as fn(_) -> _,
+            u16::from_be_bytes as fn([u8; 2]) -> u16,
+            u32::from_be_bytes as fn([u8; 4]) -> u32,
         ),
         _ => bail!("invalid EXIF byte order or magic"),
     };
