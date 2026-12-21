@@ -5,6 +5,7 @@
 #[cfg(all(target_os = "linux", feature = "hag-native"))]
 mod hag_qwen3vl_head_probe {
     mod blocks;
+    mod scores;
     use std::{
         ffi::{OsStr, OsString},
         fs,
@@ -277,7 +278,7 @@ mod hag_qwen3vl_head_probe {
         let trace = std::env::var_os("HAG_TRACE_SUBMISSION");
         if matches!(
             args.first().and_then(|arg| arg.to_str()),
-            Some("--cpu-blocks" | "--native-blocks")
+            Some("--cpu-blocks" | "--native-blocks" | "--cpu-ffn" | "--native-ffn")
         ) {
             return blocks::run(&args, trace.as_deref());
         }
