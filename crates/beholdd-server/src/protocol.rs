@@ -1,10 +1,10 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
+use beholdd_runtime::vision::is_qwen3_vl_template;
 use beholdd_runtime::ChatTemplate;
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 
 #[path = "protocol/openmythos.rs"]
 pub(crate) mod openmythos;
@@ -16,14 +16,6 @@ mod qwen3_output;
 pub(crate) const QWEN3_CHAT_TEMPLATE: &str = include_str!("templates/qwen3-0.6b.jinja");
 pub(crate) const QWEN3_CODER_CHAT_TEMPLATE: &str = include_str!("templates/qwen3-coder-30b.jinja");
 pub(crate) const OPENMYTHOS_CHAT_TEMPLATE: &str = include_str!("templates/openmythos-27b.jinja");
-
-// Pin the complete GGUF template, including whitespace. No Jinja code is
-// executed and a model name alone cannot enable this text-only protocol.
-fn is_qwen3_vl_template(template: &str) -> bool {
-    template.len() == 5292
-        && format!("{:x}", Sha256::digest(template.as_bytes()))
-            == "3636d0f0bd6bef02654cdffdc447b79cb2cef8ab02cc75267345946291a489e4"
-}
 
 pub(crate) const DEFAULT_MAX_TOKENS: usize = 512;
 pub(crate) const MAX_TOKENS: usize = 8_192;

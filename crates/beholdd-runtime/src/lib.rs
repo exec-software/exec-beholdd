@@ -18,6 +18,7 @@ pub mod image;
 mod native;
 #[cfg(feature = "managed-workers")]
 pub mod video;
+pub mod vision;
 
 pub use beholdd_model::qwen3moe::contains_visual_control;
 #[cfg(feature = "managed-workers")]

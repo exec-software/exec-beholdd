@@ -8,13 +8,14 @@ repository.workspace = true
 [features]
 default = ["managed-workers"]
 managed-workers = ["dep:libc", "dep:serde_json"]
-hag-native = ["beholdd-backend/hag-native", "dep:sha2"]
+hag-native = ["beholdd-backend/hag-native"]
 # Explicitly isolated until the complete pinned graph and lifecycle gates pass.
 hag-openmythos = ["hag-native", "beholdd-model/hag-native"]
 test-fault-injection = ["beholdd-memory/test-fault-injection"]
 
 [dependencies]
 anyhow.workspace = true
+sha2 = "=0.10.9"
 thiserror.workspace = true
 serde.workspace = true
 serde_yaml.workspace = true
@@ -27,6 +28,3 @@ beholdd-backend = { path = "../beholdd-backend" }
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-sha2 = { version = "=0.10.9", optional = true }

@@ -2,11 +2,11 @@
 //! Read in file order and interpolate with two source rows, even for a
 //! bottom-up BMP. No decoded full-resolution intermediate is needed.
 
-use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
+use beholdd_format::gguf::open_regular_file;
 
 const MAX_FILE: u64 = 64 << 20;
 const MAX_HEADER: usize = 64 << 10;
@@ -23,12 +23,8 @@ pub(super) struct RgbImage {
 }
 
 pub(super) fn read_image(path: &Path) -> Result<RgbImage> {
-    // Check before open so an ordinary FIFO argument cannot block waiting
-    // for a writer. Verify the opened handle separately before reading.
-    ensure!(path.metadata()?.is_file(), "expected a regular image file");
-    let file = File::open(path).context("opening local image")?;
+    let file = open_regular_file(path).context("opening local image")?;
     let meta = file.metadata()?;
-    ensure!(meta.is_file(), "expected a regular image file");
     decode(file, meta.len()).with_context(|| format!("reading image {}", path.display()))
 }
 
