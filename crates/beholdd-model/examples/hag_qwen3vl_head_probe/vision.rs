@@ -100,6 +100,11 @@ fn decoder_schedule(plan: &ResidentPlan, charge: u64) -> Result<[NativeExecution
         charge,
         MEMORY.tensor_bytes,
         0,
+        if plan.row_batching() {
+            resident::IMAGE_DECODER_SAVED
+        } else {
+            0
+        },
         [
             (0, 0, 0, 6_254_628, 0),
             (52_601, 101_778, 9_072_399_360, 9_160_247_016, 851_200),
@@ -107,6 +112,16 @@ fn decoder_schedule(plan: &ResidentPlan, charge: u64) -> Result<[NativeExecution
         ],
         |n| plan.hag_expected_image(charge, IDS.len(), CELLS, n),
     )
+}
+
+// Sixteen patches form four B4 groups. Each of the four mergers
+// projects four rows. Only the first temporal filter overwrites.
+const VISION_SAVED: u64 = 12 * (3 + 27 * (3 * 3 + 3 + 9 + 3)) + 4 * 3 * (9 + 8);
+
+fn grouped(mut stats: NativeExecutionStats, savings: u64) -> NativeExecutionStats {
+    stats.shared_fence_savings += savings;
+    stats.logical_submissions -= savings;
+    stats
 }
 
 // Independent fixed-grid totals include all 36 nonzero interpolation taps,
@@ -189,11 +204,21 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
     let model = QwenModel::load(&language)?;
     let encoder = Qwen3VlProjector::bind(&projector, &model)?;
     let vision = encoder.device_plan(SIDE, SIDE)?;
+    let vision = if opts.batch_rows {
+        vision.with_row_batching()
+    } else {
+        vision
+    };
     let memory = vision.memory();
     let immediate = encoder.memory_plan(SIDE, SIDE)?;
     let decoder = TextPlan::bind(&model, &language)?
         .with_prefill_size(4)?
         .into_resident(&model, &language, CAPACITY)?;
+    let decoder = if opts.batch_rows {
+        decoder.with_row_batching()
+    } else {
+        decoder
+    };
     ensure!(
         identify()? == pair
             && projector.len() == 352
@@ -235,7 +260,11 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
     let stages = decoder_schedule(&decoder, charge)?;
     let retired = vision.hag_expected(vcharge)?;
     ensure!(
-        retired == encoder_retired(vcharge),
+        retired
+            == grouped(
+                encoder_retired(vcharge),
+                if opts.batch_rows { VISION_SAVED } else { 0 }
+            ),
         "unexpected vision schedule: {retired:?}"
     );
 

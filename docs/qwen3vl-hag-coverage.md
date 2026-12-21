@@ -8,7 +8,8 @@ and keeps the KV cache on the selected device. The [single-image path](#single-i
 adds an F16 visual encoder, multimodal rotary positions and DeepStack.
 The [unified queue](#unified-image-queue) passes the four feature matrices
 directly to the decoder on the same device. Both resident text and image
-graphs support [bounded weight reuse](#packed-weight-cache).
+graphs support [bounded weight reuse](#packed-weight-cache) and
+[optional row batching](#sharing-fences-across-independent-rows).
 The isolated head path below can still
 exercise just the untied output projection after the final language
 RMSNorm. It takes one 4,096-element vector and produces 151,936 scores. It
@@ -454,8 +455,8 @@ packed arena against its 1 GiB limit. A cache budget alone does not
 guarantee admission.
 
 Preparation uploads normalization weights and both packed prefixes once.
-Each application records the current activation views and waits for its
-own fence. Failed preparation drops every partial allocation. Cancelling
+Each application records the current activation views. By default each
+dispatch waits for its own fence. Failed preparation drops every partial allocation. Cancelling
 generation clears the visible KV prefix and leaves immutable weights
 available for a new request on a healthy device. Dropping the prepared
 graph releases the weights. In the unified image path prepare the decoder
@@ -516,6 +517,66 @@ python3 tools/run_dev_guarded.py -- env HAG_TRACE_SUBMISSION=0 \
   "$examples/hag_qwen3vl_head_probe" --native-unified-cached "${BEHOLDD_HAG_RENDER_NODE:?}" \
   "${BEHOLDD_QWEN3_VL_MODEL:?}" "${BEHOLDD_QWEN3_VL_PROJECTOR:?}" \
   --atol "${IMAGE_CACHE_ATOL:?}" --rtol "${IMAGE_CACHE_RTOL:?}"
+```
+
+### Sharing fences across independent rows
+
+Append `--batch-rows` once, at the end of a resident, cached, vision,
+unified or unified-cached probe command. The default schedule stays
+serial. In Rust, call `with_row_batching()` on the `ResidentPlan` and
+`DeviceVisionPlan` before querying requirements. Use the new recording
+estimate when budgeting host metadata. The packed cache and device
+arena sizes are unchanged.
+
+For one packed tile, two or four overwrite projections share one HAG
+command buffer, submission and completion fence. Every row still has
+its own dispatch. Inputs may overlap. Each destination must be disjoint
+from every input and every other destination. The queue checks the full
+group before submission. Cancellation takes effect between groups. A
+failed native submission poisons the queue and receives no completion
+credit. The CPU comparison executes the same overwrites in order.
+
+In the decoder only Q, K, V, gate and up projections participate.
+In the vision encoder this covers the first temporal filter and F16
+overwrite projections in all 27 blocks and four mergers. Groups of four
+are followed by a pair or a single row as needed. Residual updates, the
+second temporal filter, attention, finite checks, feature copies and
+single-token decode keep their existing synchronization.
+
+The `row_batching` section of `qwen3vl_hag_coverage` compares the same
+headers with streaming and with 64/32 MiB cache budgets. The table
+gives forecasts for the 8B fixture. Both decoder cases include a cached
+position and two score rows. These counts do not predict latency.
+
+| Work | Physical dispatches and serial fences | Batched fences | Fences saved | Batched logical submissions |
+| --- | ---: | ---: | ---: | ---: |
+| Two-token text prompt | 39,233 | 37,073 | 2,160 | 18,675 |
+| 64×64 encoder alone | 50,463 | 42,447 | 8,016 | 8,703 |
+| Eight-position image prompt, split decoder alone | 115,112 | 102,152 | 12,960 | 46,854 |
+| Same image and prompt on one queue | 165,579 | 144,603 | 20,976 | 55,561 |
+
+Each decoder row saved per chunk removes one wait on each of 2,160
+eligible tiles. The encoder saves 12 waits on each of 651 patch tiles
+and three waits on each of 68 merger tiles. The four device copies in
+the unified schedule still require four fences.
+
+#### Deferred row batching checks
+
+Use the [weight cache procedure](#deferred-weight-cache-checks) to
+compare the serial baseline with these runs on the same inputs. Start
+with CPU, then compare the two native schedules with fixed tolerances.
+The native report must show the same `fenced_dispatches`, transfer
+counts, and greedy IDs in both runs. Check `completed_fences` and
+`shared_fence_savings` separately. Use split vision mode to also
+compare all intermediate feature rows.
+
+```sh
+python3 tools/run_dev_guarded.py -- "$examples/hag_qwen3vl_head_probe" --cpu-unified-cached \
+  "${BEHOLDD_QWEN3_VL_MODEL:?}" "${BEHOLDD_QWEN3_VL_PROJECTOR:?}" --batch-rows
+python3 tools/run_dev_guarded.py -- env HAG_TRACE_SUBMISSION=0 \
+  "$examples/hag_qwen3vl_head_probe" --native-unified-cached "${BEHOLDD_HAG_RENDER_NODE:?}" \
+  "${BEHOLDD_QWEN3_VL_MODEL:?}" "${BEHOLDD_QWEN3_VL_PROJECTOR:?}" \
+  --atol "${IMAGE_CACHE_ATOL:?}" --rtol "${IMAGE_CACHE_RTOL:?}" --batch-rows
 ```
 
 ## Single-image HAG path

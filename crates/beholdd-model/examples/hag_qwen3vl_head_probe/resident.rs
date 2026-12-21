@@ -38,6 +38,7 @@ pub(super) struct Inputs {
     pub(super) text: PathBuf,
     pub(super) projector: PathBuf,
     pub(super) native: Option<Target>,
+    pub(super) batch_rows: bool,
 }
 
 fn inputs(args: &[OsString], trace: Option<&OsStr>) -> Result<(Inputs, bool)> {
@@ -59,6 +60,10 @@ pub(super) fn parse_modes(
     cpu: &str,
     gpu: &str,
 ) -> Result<Inputs> {
+    let (args, batch_rows) = match args {
+        [rest @ .., flag] if flag == "--batch-rows" => (rest, true),
+        _ => (args, false),
+    };
     let (text, projector, native) = match args {
         [mode, text, projector] if mode == cpu => (text, projector, None),
         [mode, node, text, projector, a, atol, r, rtol]
@@ -84,8 +89,15 @@ pub(super) fn parse_modes(
         text: text.into(),
         projector: projector.into(),
         native,
+        batch_rows,
     })
 }
+
+// Q, K, V, gate and up overwrite their destinations. The other two
+// matrices in each block accumulate into the residual and stay serial.
+const OVERWRITE_TILES: u64 = 36 * (8 + 2 + 2 + 24 + 24);
+const TEXT_SAVED: u64 = OVERWRITE_TILES; // B2
+pub(super) const IMAGE_DECODER_SAVED: u64 = 6 * OVERWRITE_TILES; // B4 + B4
 
 // Pin the independent 36-layer fixture totals at preparation, after B2
 // prefill and after the single cached row. Only score rows and 256-byte
@@ -97,6 +109,7 @@ fn schedule(plan: &ResidentPlan, charge: u64, pinned: u64) -> Result<[NativeExec
         charge,
         MEMORY.tensor_bytes,
         pinned,
+        if plan.row_batching() { TEXT_SAVED } else { 0 },
         [
             (0, 0, pinned, 4_221_988 + pinned, 0),
             (13_622, 25_899, 4_791_452_160, 4_816_546_416, 728_064),
@@ -116,12 +129,14 @@ pub(super) fn pinned_stages(
     charge: u64,
     tensor_bytes: u64,
     pinned: u64,
+    prefill_savings: u64,
     totals: [(u64, u64, u64, u64, u64); STEPS + 1],
     planned: impl Fn(usize) -> Result<NativeExecutionStats>,
 ) -> Result<[NativeExecutionStats; STEPS + 1]> {
     let mut stages = [NativeExecutionStats::default(); STEPS + 1];
     for (n, (submissions, dispatches, packed, writes, reads)) in totals.into_iter().enumerate() {
         stages[n] = planned(n)?;
+        let savings = if n == 0 { 0 } else { prefill_savings };
         let reference = NativeExecutionStats {
             allocation_bytes: charge,
             tensor_live_bytes: tensor_bytes,
@@ -134,7 +149,8 @@ pub(super) fn pinned_stages(
             host_read_bytes: reads,
             dispatch_attempts: dispatches,
             dispatch_count: dispatches,
-            logical_submissions: submissions,
+            logical_submissions: submissions - savings,
+            shared_fence_savings: savings,
             ..Default::default()
         };
         ensure!(
@@ -296,12 +312,20 @@ impl Comparison<'_> {
                 && delivered.len() + usize::from(stop.is_some()) == STEPS,
             "resident output length, callback sequence or termination differs"
         );
+        let mut expected = self.expected;
+        if self.plan.row_batching() {
+            expected.body.submission_attempts -= if features.is_some() {
+                IMAGE_DECODER_SAVED
+            } else {
+                TEXT_SAVED
+            };
+        }
         ensure!(
-            stats == self.expected,
+            stats == expected,
             "unexpected resident progress or visible KV suffix: {stats:?}"
         );
         let mut report = json!({
-            "backend":device.name(), "generated_ids":delivered, "stop_token":result.stop_token,
+            "batch_rows":self.plan.row_batching(), "backend":device.name(), "generated_ids":delivered, "stop_token":result.stop_token,
             "finish_reason":format!("{:?}",result.finish_reason), "elapsed_to_score_us":timings,
             "resident_generation_us":start.elapsed().as_micros(), "compared_score_rows":stats.score_rows,
             "evaluated_positions":stats.evaluated_positions, "completed_chunks":stats.completed_chunks,
@@ -411,6 +435,7 @@ pub(super) fn with_queue<T>(
                 "host_write_bytes":stats.host_write_bytes, "host_read_bytes":stats.host_read_bytes,
                 "uploaded_weight_bytes":stats.uploaded_weight_bytes, "fenced_dispatches":stats.dispatch_count,
                 "logical_submissions":stats.logical_submissions,
+                "completed_fences":stats.completed_fences(), "shared_fence_savings":stats.shared_fence_savings,
             }),
         ))
     })();
@@ -465,6 +490,11 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
     } else {
         (plan, ResidentStats::default(), CEILING)
     };
+    let plan = if opts.batch_rows {
+        plan.with_row_batching()
+    } else {
+        plan
+    };
     let pinned = initial.body.uploaded_bytes + initial.head.uploaded_bytes;
     let pinned_tiles = initial.body.read_attempts + initial.head.read_attempts;
     let (config, footprint) = plan.hag_requirements()?;
@@ -480,7 +510,7 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
             && footprint.auxiliary_allocations == 2
             && footprint.retained_allocation_references == 6
             && footprint.batches == 1
-            && footprint.max_batch_commands == 1
+            && footprint.max_batch_commands == (if opts.batch_rows { 2 } else { 1 })
             && footprint.max_batch_dispatches == 192
             && footprint.dispatches == 192,
         "unexpected resident arena or recording requirements"
@@ -580,6 +610,22 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_batching_is_a_single_trailing_opt_in() -> Result<()> {
+        let mut args = ["--cpu-cached", "/text", "/projector"]
+            .map(OsString::from)
+            .to_vec();
+        assert!(!inputs(&args, None)?.0.batch_rows);
+        args.push("--batch-rows".into());
+        let (opts, cached) = inputs(&args, None)?;
+        assert!(opts.batch_rows && cached);
+        args.push("--batch-rows".into());
+        assert!(inputs(&args, None).is_err());
+        args.remove(1);
+        assert!(inputs(&args, None).is_err());
+        Ok(())
+    }
 
     #[test]
     fn cpu_is_exact_and_only_a_named_native_node_accepts_tolerances() -> Result<()> {

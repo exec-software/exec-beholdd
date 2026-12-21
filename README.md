@@ -33,6 +33,8 @@ The split diagnostic can still compare intermediate features with CPU results.
 An [optional weight cache](docs/qwen3vl-hag-coverage.md#packed-weight-cache)
 holds selected decoder and vocabulary tiles across prompt chunks, generated
 tokens and requests on a prepared graph.
+The same diagnostics can [share a HAG fence](docs/qwen3vl-hag-coverage.md#sharing-fences-across-independent-rows)
+across two or four independent matrix projections with `--batch-rows`.
 Qwen3-VL serving stays on CPU. Vulkan and HIP
 operator benchmarks are separate from serving qualification.
 

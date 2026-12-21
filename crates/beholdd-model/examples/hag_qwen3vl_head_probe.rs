@@ -47,6 +47,7 @@ mod hag_qwen3vl_head_probe {
     hag_qwen3vl_head_probe --cpu-blocks|--cpu-ffn|--cpu-resident|--cpu-cached|--cpu-vision|--cpu-unified|--cpu-unified-cached TEXT PROJECTOR\n\
     hag_qwen3vl_head_probe --native-blocks /dev/dri/renderDNNN TEXT PROJECTOR\n\
     hag_qwen3vl_head_probe --native-ffn|--native-resident|--native-cached|--native-vision|--native-unified|--native-unified-cached /dev/dri/renderDNNN TEXT PROJECTOR --atol A --rtol R\n\
+    Append --batch-rows for resident, cached, vision, unified or unified-cached modes.\n\
     Use absolute paths and finite tolerances in 0..=1.";
     const PROFILE: NativeExecutionProfile = NativeExecutionProfile::Qwen35Probe;
     const MIB: u64 = 1 << 20;

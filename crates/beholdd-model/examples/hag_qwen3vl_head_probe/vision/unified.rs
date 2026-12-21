@@ -77,6 +77,27 @@ fn decoder_retired(last: NativeExecutionStats) -> NativeExecutionStats {
     }
 }
 
+fn schedule(
+    charge: u64,
+    initial: ResidentStats,
+    batch_rows: bool,
+) -> (NativeExecutionStats, [NativeExecutionStats; STEPS + 1]) {
+    let (encoded, stages) = expected(charge, initial);
+    if !batch_rows {
+        return (encoded, stages);
+    }
+    let [ready, first, last] = stages;
+    let both = VISION_SAVED + resident::IMAGE_DECODER_SAVED;
+    (
+        grouped(encoded, VISION_SAVED),
+        [
+            grouped(ready, VISION_SAVED),
+            grouped(first, both),
+            grouped(last, both),
+        ],
+    )
+}
+
 impl Plan {
     pub(super) fn new(
         decoder: &ResidentPlan,
@@ -111,7 +132,11 @@ impl Plan {
                 && footprint.max_batch_dispatches == 384,
             "unexpected unified image queue requirements"
         );
-        let (encoded, stages) = expected(charge, initial);
+        ensure!(
+            decoder.row_batching() == vision.row_batching(),
+            "inconsistent row batching"
+        );
+        let (encoded, stages) = schedule(charge, initial, decoder.row_batching());
         ensure!(
             decoder.hag_unified_expected(vision, charge, IDS.len(), None)? == encoded,
             "unexpected unified encoder schedule"
@@ -205,6 +230,18 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_rows_save_fences_only_in_the_two_prefill_phases() {
+        let (encoded, [ready, first, last]) = schedule(0, ResidentStats::default(), true);
+        assert_eq!(encoded.completed_fences(), 42_447);
+        assert_eq!(ready.completed_fences(), encoded.completed_fences());
+        assert_eq!(first.shared_fence_savings, 20_976);
+        assert_eq!(last.shared_fence_savings, first.shared_fence_savings);
+        assert_eq!(last.logical_submissions, 55_561);
+        assert_eq!(last.dispatch_count, 165_579);
+        assert_eq!(last.completed_fences(), 144_603);
+    }
 
     #[test]
     fn cached_image_pins_only_after_encoding_and_reuses_each_prefix_per_pass() {

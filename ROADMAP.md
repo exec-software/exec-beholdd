@@ -445,6 +445,10 @@ these outputs on the device through decoding. The split path still reads
 them back for comparison. The [packed weight cache](docs/qwen3vl-hag-coverage.md#packed-weight-cache)
 can retain a fixed prefix of the decoder projections and output head.
 The host streams the remaining tiles and reads score rows for sampling.
+The [row batching option](docs/qwen3vl-hag-coverage.md#sharing-fences-across-independent-rows)
+groups independent prefill and encoder projections in one HAG command
+buffer. Compare its fence counts, scores and latency against the serial
+schedule on the same device before considering a default change.
 Numerical and hardware qualification, weight-placement benchmarks, wide-grid
 performance measurements and serving integration remain open.
 Qwen3-VL serving stays on CPU.

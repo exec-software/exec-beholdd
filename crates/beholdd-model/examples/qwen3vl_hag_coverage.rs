@@ -401,6 +401,8 @@ mod image_hag {
             "host_read_bytes": stats.host_read_bytes,
             "dispatch_attempts": stats.dispatch_attempts,
             "dispatch_count": stats.dispatch_count,
+            "completed_fences": stats.completed_fences(),
+            "shared_fence_savings": stats.shared_fence_savings,
             "logical_submissions": stats.logical_submissions,
             "poisoned": stats.poisoned,
         })
@@ -456,6 +458,8 @@ mod image_hag {
             "host_read_bytes": diff(image.host_read_bytes, text.host_read_bytes),
             "logical_submissions": diff(image.logical_submissions, text.logical_submissions),
             "dispatch_count": diff(image.dispatch_count, text.dispatch_count),
+            "completed_fences": diff(image.completed_fences(), text.completed_fences()),
+            "shared_fence_savings": diff(image.shared_fence_savings, text.shared_fence_savings),
         })
     }
 
@@ -597,6 +601,83 @@ mod image_hag {
         }))
     }
 
+    fn compare_rows(serial: NativeExecutionStats, grouped: NativeExecutionStats) -> Result<Value> {
+        let saved = serial
+            .logical_submissions
+            .checked_sub(grouped.logical_submissions)
+            .context("row batching increased the submission count")?;
+        ensure!(
+            serial.shared_fence_savings == 0
+                && saved > 0
+                && grouped
+                    == NativeExecutionStats {
+                        logical_submissions: serial.logical_submissions - saved,
+                        shared_fence_savings: saved,
+                        ..serial
+                    },
+            "row batching changed dispatches, storage or payload traffic"
+        );
+        Ok(json!({
+            "serial": counters(serial), "batched": counters(grouped),
+            "batched_minus_serial": delta(grouped, serial),
+        }))
+    }
+
+    pub(super) fn row_batching(
+        model: &QwenModel,
+        text: &Gguf,
+        encoder: &Qwen3VlProjector,
+    ) -> Result<Value> {
+        use NativeExecutionProfile::{Qwen3VlMultimodalProbe, Qwen3VlProbe, Qwen3VlVisionProbe};
+        if let Err(error) = TextPlan::bind(model, text) {
+            return Ok(json!({"unavailable": error.to_string()}));
+        }
+        let vision = encoder.device_plan(64, 64)?;
+        let grouped = encoder.device_plan(64, 64)?.with_row_batching();
+        let charge = vision
+            .hag_requirements()?
+            .0
+            .allocation_bytes_for_profile(Qwen3VlVisionProbe)?;
+        let encoder_only =
+            compare_rows(vision.hag_expected(charge)?, grouped.hag_expected(charge)?)?;
+        let mut options = Vec::new();
+        for (body, head) in [(0, 0), (64u64 << 20, 32u64 << 20)] {
+            let decoder = TextPlan::bind(model, text)?
+                .with_prefill_size(2)?
+                .into_resident(model, text, 3)?
+                .with_weight_cache(body, head)?;
+            let image = TextPlan::bind(model, text)?
+                .with_prefill_size(4)?
+                .into_resident(model, text, 9)?
+                .with_weight_cache(body, head)?;
+            let (config, recording) = decoder.hag_requirements()?;
+            let charge = config.allocation_bytes_for_profile(Qwen3VlProbe)?;
+            let serial = decoder.hag_expected(charge, 2, 2)?;
+            let decoder = decoder.with_row_batching();
+            let (batched_config, batched_recording) = decoder.hag_requirements()?;
+            let batched_charge = batched_config.allocation_bytes_for_profile(Qwen3VlProbe)?;
+            let batched = decoder.hag_expected(batched_charge, 2, 2)?;
+            let image_charge = image
+                .hag_unified_requirements(&vision)?
+                .0
+                .allocation_bytes_for_profile(Qwen3VlMultimodalProbe)?;
+            let visual = image.hag_unified_expected(&vision, image_charge, 8, Some(2))?;
+            let image = image.with_row_batching();
+            let combined = image.hag_unified_expected(&grouped, image_charge, 8, Some(2))?;
+            options.push(json!({
+                "body_budget_bytes": body, "head_budget_bytes": head,
+                "text_b2": compare_rows(serial, batched)?,
+                "serial_text_recording_bytes": recording.host_bytes()?,
+                "batched_text_recording_bytes": batched_recording.host_bytes()?,
+                "unified_b4": compare_rows(visual, combined)?,
+            }));
+        }
+        Ok(json!({
+            "scope": "Header-only forecasts for independent overwrite rows, one 64×64 still and two sampled scores. No timing measurements.",
+            "vision_only": encoder_only, "options": options,
+        }))
+    }
+
     pub(super) fn unified(
         model: &QwenModel,
         text: &Gguf,
@@ -717,6 +798,10 @@ mod image_hag {
 mod image_hag {
     use super::*;
     use beholdd_model::qwen3vl_vision::DeviceVisionPlan;
+
+    pub(super) fn row_batching(_: &QwenModel, _: &Gguf, _: &Qwen3VlProjector) -> Result<Value> {
+        Ok(json!({"unavailable": "build on Linux with --features hag-native for row batching"}))
+    }
 
     pub(super) fn weight_cache(_: &QwenModel, _: &Gguf, _: &Qwen3VlProjector) -> Result<Value> {
         Ok(
@@ -1014,6 +1099,7 @@ fn report(text: &Gguf, projector: &Gguf, check: bool) -> Result<Value> {
         "device_vision": device_vision_report(&encoder)?,
         "unified_image": image_hag::unified(&model, text, &encoder)?,
         "resident_weight_cache": image_hag::weight_cache(&model, text, &encoder)?,
+        "row_batching": image_hag::row_batching(&model, text, &encoder)?,
         "language": language, "vision": vision, "first_offload_target": target,
     }))
 }
