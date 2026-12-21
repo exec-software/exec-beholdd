@@ -7,6 +7,8 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+mod vision;
+
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -32,6 +34,8 @@ pub const DEFAULT_PORT: u16 = 6768;
 pub enum Command {
     /// Run the OpenAI-compatible HTTP server.
     Serve(ServeArgs),
+    /// Answer a prompt about one local image on CPU without starting a server.
+    Vision(beholdd_runtime::vision::VisionRequest),
 }
 
 /// Arguments accepted by the `serve` command.
@@ -56,6 +60,10 @@ pub enum CliError {
     UnknownArgument(OsString),
     /// An option appeared more than once.
     DuplicateArgument(&'static str),
+    /// A required option was omitted.
+    MissingArgument(&'static str),
+    /// An option value failed validation. The associated text describes valid input.
+    InvalidValue(&'static str, &'static str),
     /// An option was not followed by a value.
     MissingValue(&'static str),
     /// An option value was not valid Unicode.
@@ -73,7 +81,9 @@ pub enum CliError {
 impl fmt::Display for CliError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingCommand => formatter.write_str("missing command (expected `serve`)"),
+            Self::MissingCommand => {
+                formatter.write_str("missing command (expected `serve` or `vision`)")
+            }
             Self::UnknownCommand(command) => {
                 write!(formatter, "unknown command `{}`", command.to_string_lossy())
             }
@@ -88,6 +98,15 @@ impl fmt::Display for CliError {
                 write!(
                     formatter,
                     "argument `{argument}` may only be specified once"
+                )
+            }
+            Self::MissingArgument(argument) => {
+                write!(formatter, "missing required argument `{argument}`")
+            }
+            Self::InvalidValue(argument, expected) => {
+                write!(
+                    formatter,
+                    "invalid value for `{argument}` (expected {expected})"
                 )
             }
             Self::MissingValue(argument) => {
@@ -136,6 +155,9 @@ where
     let Some(command) = arguments.next() else {
         return Err(CliError::MissingCommand);
     };
+    if command == OsStr::new("vision") {
+        return vision::parse(arguments).map(Command::Vision);
+    }
     if command != OsStr::new("serve") {
         return Err(CliError::UnknownCommand(command));
     }
@@ -196,6 +218,7 @@ pub async fn run_from_env() -> anyhow::Result<()> {
 pub async fn run(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Serve(arguments) => serve(arguments).await,
+        Command::Vision(request) => vision::run(request).await,
     }
 }
 
@@ -425,7 +448,9 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        let Command::Serve(arguments) = command;
+        let Command::Serve(arguments) = command else {
+            panic!("expected serve");
+        };
         assert_eq!(
             arguments.config,
             PathBuf::from("/home/tester/.beholdd/config.yaml")
@@ -504,7 +529,9 @@ mod tests {
     fn explicit_config_does_not_require_a_home() {
         let command =
             parse_args_with_env(["beholdd", "serve", "--config", "relative.yaml"], no_env).unwrap();
-        let Command::Serve(arguments) = command;
+        let Command::Serve(arguments) = command else {
+            panic!("expected serve");
+        };
         assert_eq!(arguments.config, PathBuf::from("relative.yaml"));
     }
 
