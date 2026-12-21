@@ -1,12 +1,15 @@
-//! Bounded P6 and uncompressed Windows BMP input for the local vision command.
-//! Read in file order and interpolate with two source rows, even for a
-//! bottom-up BMP. No decoded full-resolution intermediate is needed.
+//! One bounded RGB8 still. File inputs also support native P6 and BMP.
+//! Compressed images share the same pixel limits and two-scanline resizer.
+
+mod compressed;
 
 use std::io::{self, Read};
 use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
 use beholdd_format::gguf::open_regular_file;
+
+use super::{Control, MAX_IMAGE_BYTES};
 
 const MAX_FILE: u64 = 64 << 20;
 const MAX_HEADER: usize = 64 << 10;
@@ -16,19 +19,40 @@ const ALIGN: usize = 32;
 const LIMIT: usize = 768;
 
 #[derive(Debug)]
-pub(super) struct RgbImage {
+pub(crate) struct RgbImage {
     pub(super) width: usize,
     pub(super) height: usize,
     pub(super) pixels: Vec<u8>,
 }
 
-pub(super) fn read_image(path: &Path) -> Result<RgbImage> {
+pub(super) fn read_image_controlled(path: &Path, control: &mut Control<'_>) -> Result<RgbImage> {
+    control()?;
     let file = open_regular_file(path).context("opening local image")?;
     let meta = file.metadata()?;
-    decode(file, meta.len()).with_context(|| format!("reading image {}", path.display()))
+    decode_controlled(file, meta.len(), control)
+        .with_context(|| format!("reading image {}", path.display()))
 }
 
-fn decode(mut file: impl Read, len: u64) -> Result<RgbImage> {
+/// Only MIME-checked, in-memory HTTP bytes enter this path. PPM and BMP are
+/// intentionally limited to local files.
+pub(super) fn read_bytes(mime: &str, data: &[u8], control: &mut Control<'_>) -> Result<RgbImage> {
+    ensure!(
+        (1..=MAX_IMAGE_BYTES).contains(&data.len()),
+        "expected 1 byte to 8 MiB of image data"
+    );
+    ensure!(
+        compressed::mime(data) == Some(mime),
+        "unsupported image or MIME mismatch"
+    );
+    compressed::decode(mime, data, control)
+}
+
+#[cfg(test)]
+fn decode(file: impl Read, len: u64) -> Result<RgbImage> {
+    decode_controlled(file, len, &mut || Ok(()))
+}
+
+fn decode_controlled(mut file: impl Read, len: u64, control: &mut Control<'_>) -> Result<RgbImage> {
     ensure!(
         (1..=MAX_FILE).contains(&len),
         "image must be 1 byte to 64 MiB"
@@ -37,12 +61,25 @@ fn decode(mut file: impl Read, len: u64) -> Result<RgbImage> {
     let mut header = vec![0; len.min(MAX_HEADER)];
     file.read_exact(&mut header)
         .context("truncated image header")?;
+    if let Some(mime) = compressed::mime(&header) {
+        let seen = header.len();
+        header.resize(len, 0);
+        for chunk in header[seen..].chunks_mut(256 << 10) {
+            control()?;
+            file.read_exact(chunk).context("truncated image file")?;
+        }
+        ensure!(
+            file.read(&mut [0])? == 0,
+            "image length changed during decoding"
+        );
+        return compressed::decode(mime, &header, control);
+    }
     let layout = if header.starts_with(b"P6") {
         ppm(&header, len)?
     } else if header.starts_with(b"BM") {
         bmp(&header, len)?
     } else {
-        bail!("expected binary P6 PPM or uncompressed 24-bit BMP");
+        bail!("expected PNG, JPEG, binary P6 PPM or uncompressed 24-bit BMP");
     };
     ensure!(layout.offset <= header.len(), "image header exceeds 64 KiB");
     ensure!(
@@ -50,7 +87,7 @@ fn decode(mut file: impl Read, len: u64) -> Result<RgbImage> {
         "image raster length differs from the declared dimensions"
     );
     let raster = (&header[layout.offset..]).chain(file);
-    layout.resize(raster)
+    layout.resize(raster, control)
 }
 
 struct Raster {
@@ -58,7 +95,7 @@ struct Raster {
     height: usize,
     offset: usize,
     stride: usize,
-    bgr: bool,
+    format: Channels,
     bottom_up: bool,
 }
 
@@ -113,7 +150,7 @@ fn ppm(header: &[u8], len: usize) -> Result<Raster> {
         height,
         offset: at + if crlf { 2 } else { 1 },
         stride,
-        bgr: false,
+        format: Channels::Rgb,
         bottom_up: false,
     })
 }
@@ -150,7 +187,7 @@ fn bmp(header: &[u8], len: usize) -> Result<Raster> {
         height,
         offset,
         stride,
-        bgr: true,
+        format: Channels::Bgr,
         bottom_up: signed_height > 0,
     })
 }
@@ -174,8 +211,34 @@ fn sample(i: usize, source: usize, target: usize) -> (usize, usize) {
     (point / unit, point % unit)
 }
 
+#[derive(Clone, Copy)]
+enum Channels {
+    Gray,
+    GrayAlpha,
+    Rgb,
+    Bgr,
+    Rgba,
+}
+
+impl Channels {
+    // Composite unassociated PNG alpha onto white before interpolation.
+    // Hidden RGB under fully transparent pixels must not reach the model.
+    fn channel(self, row: &[u8], x: usize, c: usize) -> usize {
+        let white = |color: u8, alpha: u8| {
+            (usize::from(color) * usize::from(alpha) + 255 * usize::from(255 - alpha) + 127) / 255
+        };
+        match self {
+            Self::Gray => usize::from(row[x]),
+            Self::GrayAlpha => white(row[2 * x], row[2 * x + 1]),
+            Self::Rgb => usize::from(row[3 * x + c]),
+            Self::Bgr => usize::from(row[3 * x + 2 - c]),
+            Self::Rgba => white(row[4 * x + c], row[4 * x + 3]),
+        }
+    }
+}
+
 impl Raster {
-    fn resize(&self, mut source: impl Read) -> Result<RgbImage> {
+    fn resize(&self, mut source: impl Read, control: &mut Control<'_>) -> Result<RgbImage> {
         let (width, height) = target(self.width, self.height);
         let mut pixels = vec![0; width * height * 3];
         let (mut previous, mut current) = (vec![0; self.stride], vec![0; self.stride]);
@@ -184,6 +247,7 @@ impl Raster {
         // Each interpolated channel is at most 255 * 1536² before division.
         let divisor = dx * dy;
         for y in 0..height {
+            control()?;
             let (top, fy) = sample(y, self.height, height);
             let bottom = top + usize::from(fy != 0);
             while read <= bottom {
@@ -200,10 +264,9 @@ impl Raster {
                 let (left, fx) = sample(x, self.width, width);
                 let right = left + usize::from(fx != 0);
                 for (channel, result) in rgb.iter_mut().enumerate() {
-                    let index = if self.bgr { 2 - channel } else { channel };
                     let mix = |bytes: &[u8]| {
-                        usize::from(bytes[3 * left + index]) * (dx - fx)
-                            + usize::from(bytes[3 * right + index]) * fx
+                        self.format.channel(bytes, left, channel) * (dx - fx)
+                            + self.format.channel(bytes, right, channel) * fx
                     };
                     *result = ((mix(upper) * (dy - fy) + mix(&current) * fy + divisor / 2)
                         / divisor) as u8;
@@ -306,7 +369,7 @@ mod tests {
 
     #[test]
     fn image_extents_and_header_limits_are_checked_before_resizing() {
-        assert!(read_image(Path::new(".")).is_err());
+        assert!(read_image_controlled(Path::new("."), &mut || Ok(())).is_err());
         assert!(decode(io::empty(), MAX_FILE + 1).is_err());
         assert!(extent(4096, 4096).is_ok());
         assert!(extent(4097, 4096).is_err());
