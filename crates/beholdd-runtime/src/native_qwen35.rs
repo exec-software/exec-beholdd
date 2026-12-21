@@ -511,11 +511,12 @@ fn run_session(
     );
     ensure!(!stops.is_empty(), "OpenMythos requires an explicit EOG set");
     let callback_failed = std::cell::Cell::new(false);
-    let mut checked_control = || {
+    let mut observed_control = || {
         let result = control();
         callback_failed.set(callback_failed.get() || result.is_err());
         result
     };
+    let mut checked_control = || native_hag::poll_request_control(healthy, &mut observed_control);
     // Prepare bounded result storage before any model mutation.
     let mut generated = Vec::new();
     generated.try_reserve_exact(max_new_tokens)?;
@@ -624,7 +625,7 @@ fn run_session(
     if result.is_err() && !callback_failed.get() {
         healthy.store(false, Ordering::Release);
     }
-    session.finish(result, checked_control)
+    session.finish(result, observed_control)
 }
 
 fn greedy_token(logits: &[f32]) -> Result<u32> {

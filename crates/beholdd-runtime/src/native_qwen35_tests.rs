@@ -480,6 +480,38 @@ fn cancellation_inside_partial_evaluation_resets_without_publishing_a_token() {
 }
 
 #[test]
+fn quarantine_during_the_delivery_poll_withholds_the_selected_token() {
+    let mut owner = FakeOwner {
+        outputs: VecDeque::from([7]),
+        ..Default::default()
+    };
+    let health = AtomicBool::new(true);
+    let mut controls = 0;
+    let error = run(
+        &mut owner,
+        &[1],
+        2,
+        &health,
+        &mut || {
+            controls += 1;
+            // Entry, two reset polls, before and after prefill, then delivery.
+            if controls == 6 {
+                health.store(false, Ordering::Release);
+            }
+            Ok(())
+        },
+        |_| panic!("quarantined request emitted a token"),
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("health failed during generation"));
+    assert_eq!(controls, 6);
+    assert_eq!(owner.evaluated, [(1, true)]);
+    // Cleanup's independent health guard refuses to touch a quarantined owner.
+    assert_eq!((owner.resets, owner.position), (1, 1));
+    assert!(!health.load(Ordering::Acquire));
+}
+
+#[test]
 fn cancellation_at_final_publication_keeps_completed_reset_but_refuses_success() {
     let mut owner = FakeOwner {
         outputs: VecDeque::from([7]),

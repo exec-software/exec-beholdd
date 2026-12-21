@@ -76,6 +76,21 @@ pub(crate) fn require_process_healthy() -> Result<()> {
     Ok(())
 }
 
+/// A different runtime can quarantine HAG even while the caller is polling.
+/// Preserve caller errors and check the latch before continuing work or
+/// delivering a token. Cleanup and final publication have their own guards.
+pub(super) fn poll_request_control(
+    healthy: &AtomicBool,
+    control: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    control()?;
+    ensure!(
+        healthy.load(Ordering::Acquire),
+        "HAG health failed during generation; restart the process"
+    );
+    Ok(())
+}
+
 /// Reject over-capacity requests before loading or resetting any resident state.
 pub(crate) fn validate_request(
     capacity: usize,
@@ -819,7 +834,7 @@ impl HagExecution {
             prompt,
             max_new_tokens,
             eos,
-            &mut observed_control,
+            &mut || poll_request_control(session.healthy, &mut observed_control),
             observed_sink,
             |token, select| {
                 let result = (|| {
@@ -2091,6 +2106,51 @@ mod tests {
         assert_eq!(result.stop_token, Some(7));
         assert_eq!(result.finish_reason, GenerationFinishReason::StopToken);
         assert_eq!(phases, [Phase::PrefillStart, Phase::PrefillEnd]);
+    }
+
+    #[test]
+    fn dense_quarantine_stops_delivery_or_the_next_evaluation() {
+        for quarantine_in_sink in [false, true] {
+            let healthy = AtomicBool::new(true);
+            let mut emitted = Vec::new();
+            let mut evaluated = Vec::new();
+            let error = generate_tokens(
+                CAPACITY,
+                &[1],
+                2,
+                99,
+                &mut || poll_request_control(&healthy, &mut || Ok(())),
+                |token| {
+                    emitted.push(token);
+                    healthy.store(false, Ordering::Release);
+                    Ok(())
+                },
+                |token, _| {
+                    evaluated.push(token);
+                    if !quarantine_in_sink {
+                        healthy.store(false, Ordering::Release);
+                    }
+                    Ok(Some(7))
+                },
+                |_| {},
+            )
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("health failed during generation"));
+            assert_eq!(evaluated, [1]);
+            assert_eq!(emitted, if quarantine_in_sink { vec![7] } else { vec![] });
+        }
+    }
+
+    #[test]
+    fn in_flight_quarantine_preserves_a_simultaneous_control_error() {
+        let healthy = AtomicBool::new(true);
+        let error = poll_request_control(&healthy, &mut || {
+            healthy.store(false, Ordering::Release);
+            bail!("caller deadline")
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "caller deadline");
+        assert!(!healthy.load(Ordering::Acquire));
     }
 
     #[test]
