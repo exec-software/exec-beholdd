@@ -657,6 +657,12 @@ impl QwenModel {
         self.core.weight_memory()
     }
 
+    // The external projection owns output.weight. No full-head request or
+    // speculative read is issued on this CPU weight source.
+    pub(crate) fn body_weight_bytes(&self) -> Result<u64> {
+        Ok(self.core.weight_memory_for(false)?.largest_request_bytes())
+    }
+
     /// Conservative logical bytes used by greedy decode buffers.
     pub fn greedy_decode_buffer_bytes(
         &self,
@@ -707,6 +713,10 @@ impl Qwen3Moe {
     /// what it materialises at once. Dense execution accounts for all three FFN matrices
     /// retained concurrently across its position loop.
     pub fn weight_memory(&self) -> Result<WeightMemory> {
+        self.weight_memory_for(true)
+    }
+
+    fn weight_memory_for(&self, include_output: bool) -> Result<WeightMemory> {
         let mut largest_request_bytes = 0u64;
         let mut largest_matvec_elements = 0u64;
         let mut consider = |bytes: u64, rows: usize, cols: usize| -> Result<()> {
@@ -734,11 +744,13 @@ impl Qwen3Moe {
             self.out_norm.rows,
             self.out_norm.cols,
         )?;
-        consider(
-            self.output.tensor.nbytes(),
-            self.output.rows,
-            self.output.cols,
-        )?;
+        if include_output {
+            consider(
+                self.output.tensor.nbytes(),
+                self.output.rows,
+                self.output.cols,
+            )?;
+        }
         for layer in &self.layers {
             for bound in [
                 &layer.attn_norm,

@@ -1,9 +1,9 @@
 //! Correctness-first execution shared by dense Qwen3 and routed Qwen3-MoE blocks.
 //!
 //! This is the M1 path: a [`WeightSource`] supplies exact encoded tensor slices and every
-//! arithmetic operation goes through [`Device`]. Full forwards remain the correctness
-//! reference; greedy decoding retains post-RoPE keys and values in explicit per-layer
-//! caches while leaving weight residency and scheduling behind the source seam.
+//! ordinary arithmetic operation goes through [`Device`]. The optional Qwen3-VL
+//! development path projects a final normalized row through [`PreparedHead`].
+//! Greedy decoding retains post-RoPE keys and values in per-layer caches.
 
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use beholdd_memory::{ResidentWeight, WeightAccess, WeightRequest, WeightSource};
 use super::{
     vision::VisualPrompt, Bound, FeedForward, Layer, Qwen3Moe, QwenArchitecture, QwenModel,
 };
-use crate::qwen3vl_vision::encoder::VisionFeatures;
+use crate::{qwen3vl_head::PreparedHead, qwen3vl_vision::encoder::VisionFeatures};
 
 /// Observable results from one transformer block.
 ///
@@ -270,6 +270,13 @@ impl DecodeCache<'_> {
     }
 }
 
+// Only controlled generation can supply an external head. The same control
+// callback must run at layer boundaries and inside the projection.
+struct StepControl<'a, 'device> {
+    poll: &'a mut dyn FnMut() -> Result<()>,
+    head: Option<&'a mut PreparedHead<'device>>,
+}
+
 struct ResidentTensor {
     storage: ResidentWeight,
     kind: GgmlType,
@@ -458,7 +465,7 @@ impl Qwen3Moe {
                 self.forward_layer(device, weights, layer_index, n_positions, &mut hidden)
                     .with_context(|| format!("executing transformer layer {layer_index}"))?;
             }
-            let logits = self.project_logits(device, weights, n_positions, &hidden)?;
+            let logits = self.project_logits(device, weights, n_positions, &hidden, None)?;
             Ok(ForwardOutput {
                 n_positions,
                 dim: self.cfg.dim,
@@ -626,6 +633,7 @@ impl Qwen3Moe {
                 max_new_tokens,
                 stop_tokens,
                 near_miss_prefetch,
+                None,
                 &mut control,
                 &mut emit_token,
             )
@@ -642,6 +650,7 @@ impl Qwen3Moe {
         max_new_tokens: usize,
         stop_tokens: &[u32],
         near_miss_prefetch: bool,
+        mut head: Option<&mut PreparedHead<'_>>,
         control: &mut dyn FnMut() -> Result<()>,
         emit_token: &mut dyn FnMut(u32) -> Result<()>,
     ) -> Result<GenerateOutput> {
@@ -690,7 +699,10 @@ impl Qwen3Moe {
                 &mut cache,
                 None,
                 near_miss_prefetch,
-                Some(control),
+                Some(StepControl {
+                    poll: control,
+                    head: head.as_deref_mut(),
+                }),
             )
             .context("prefilling greedy-generation KV cache")?;
         for step in 0..max_new_tokens {
@@ -721,7 +733,10 @@ impl Qwen3Moe {
                         &mut cache,
                         None,
                         near_miss_prefetch,
-                        Some(control),
+                        Some(StepControl {
+                            poll: control,
+                            head: head.as_deref_mut(),
+                        }),
                     )
                     .with_context(|| {
                         format!("running cached greedy generation step {}", step + 1)
@@ -870,7 +885,7 @@ impl Qwen3Moe {
         cache: &mut DecodeCache<'_>,
         mut trace: Option<&mut Vec<StepRoute>>,
         near_miss_prefetch: bool,
-        mut control: Option<&mut dyn FnMut() -> Result<()>>,
+        mut step: Option<StepControl<'_, '_>>,
     ) -> Result<ForwardOutput> {
         let visual = cache.visual.as_ref();
         let prefill = visual.filter(|_| cache.n_positions == 0);
@@ -910,8 +925,8 @@ impl Qwen3Moe {
             let n_positions = tokens.len();
             let mut hidden = self.embed_tokens(device, weights, tokens, prefill)?;
             for (layer_index, layer_cache) in cache.layers.iter_mut().enumerate() {
-                if let Some(control) = control.as_deref_mut() {
-                    control().with_context(|| {
+                if let Some(step) = &mut step {
+                    (step.poll)().with_context(|| {
                         format!(
                             "checking generation control before cached transformer layer {layer_index}"
                         )
@@ -945,10 +960,10 @@ impl Qwen3Moe {
                     });
                 }
             }
-            if let Some(control) = control.as_deref_mut() {
-                control().context("checking generation control before output projection")?;
+            if let Some(step) = &mut step {
+                (step.poll)().context("checking generation control before output projection")?;
             }
-            let logits = self.project_logits(device, weights, n_positions, &hidden)?;
+            let logits = self.project_logits(device, weights, n_positions, &hidden, step)?;
             Ok(ForwardOutput {
                 n_positions,
                 dim: self.cfg.dim,
@@ -1512,6 +1527,7 @@ impl Qwen3Moe {
         weights: &dyn WeightSource,
         n_positions: usize,
         hidden: &[f32],
+        step: Option<StepControl<'_, '_>>,
     ) -> Result<Vec<f32>> {
         let hidden_len = checked_product(n_positions, self.cfg.dim, "final hidden state")?;
         if hidden.len() != hidden_len {
@@ -1520,7 +1536,8 @@ impl Qwen3Moe {
                 hidden.len()
             );
         }
-        self.prefetch_output(weights)?;
+        let external = step.as_ref().is_some_and(|s| s.head.is_some());
+        self.prefetch_output(weights, !external)?;
         let out_norm = self.decode_bound(device, weights, &self.out_norm, "output norm")?;
         let position = n_positions
             .checked_sub(1)
@@ -1539,6 +1556,17 @@ impl Qwen3Moe {
             )
             .context("applying final RMSNorm")?;
         drop(out_norm);
+        if let Some(StepControl {
+            head: Some(head),
+            poll,
+        }) = step
+        {
+            // Keep this inside the cached chunk's rollback transaction. Never
+            // issue a default projection after a device failure or cancellation.
+            return head
+                .project(&normalised, poll)
+                .context("projecting prepared output head");
+        }
         let output = self.load_bound(weights, &self.output, "language-model head")?;
         let mut logits = zeroed_f32(self.cfg.vocab, "model logits")?;
         device
@@ -1652,13 +1680,16 @@ impl Qwen3Moe {
             .context("submitting near-miss expert prefetch phase")
     }
 
-    fn prefetch_output(&self, source: &dyn WeightSource) -> Result<()> {
-        let requests = [
-            self.bound_request(&self.out_norm, "output norm")?,
-            self.bound_request(&self.output, "language-model head")?,
-        ];
+    fn prefetch_output(&self, source: &dyn WeightSource, include_head: bool) -> Result<()> {
+        let norm = self.bound_request(&self.out_norm, "output norm")?;
+        if !include_head {
+            return source
+                .prefetch_phase(&[norm])
+                .context("prefetching output norm");
+        }
+        let head = self.bound_request(&self.output, "language-model head")?;
         source
-            .prefetch_phase(&requests)
+            .prefetch_phase(&[norm, head])
             .context("submitting output-weight prefetch phase")
     }
 
@@ -1791,6 +1822,59 @@ impl Qwen3Moe {
     }
 }
 
+impl PreparedHead<'_> {
+    /// Development-only greedy text generation with a CPU transformer and
+    /// this explicitly prepared output head. The plan, model and body source
+    /// must use the same open GGUF. The device is reused for every projected
+    /// row and across requests. Each call owns a fresh, private CPU KV cache.
+    ///
+    /// Set `working_limit_bytes` using [the host forecast](crate::qwen3vl_head::HeadPlan::text_working_bytes).
+    /// Head preparation, backend and source cache budgets are separate. Supply the
+    /// tokenizer's EOS ID and any additional terminators in `stop_tokens`.
+    /// Matched stops are withheld. Cancellation or device failure aborts
+    /// generation without emitting the affected token or falling back.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_text_greedy_controlled(
+        &mut self,
+        model: &QwenModel,
+        weights: &dyn WeightSource,
+        prompt: &[u32],
+        max_new_tokens: usize,
+        stop_tokens: &[u32],
+        working_limit_bytes: u64,
+        mut control: impl FnMut() -> Result<()>,
+        mut emit_token: impl FnMut(u32) -> Result<()>,
+    ) -> Result<GenerateOutput> {
+        Qwen3Moe::with_prefetch_cleanup(weights, || {
+            let required = self
+                .plan()
+                .text_working_bytes(model, prompt.len(), max_new_tokens)?;
+            if required > working_limit_bytes {
+                bail!("CPU text generation needs {required} bytes, limit is {working_limit_bytes}");
+            }
+            model.validate_text_tokens(stop_tokens)?;
+            if stop_tokens
+                .iter()
+                .any(|&id| id as usize >= model.config().vocab())
+            {
+                bail!("text stop token is outside the vocabulary");
+            }
+            model.core.generate_greedy_inner(
+                &beholdd_backend::cpu::Cpu::new(),
+                weights,
+                prompt,
+                None,
+                max_new_tokens,
+                stop_tokens,
+                false,
+                Some(self),
+                &mut control,
+                &mut emit_token,
+            )
+        })
+    }
+}
+
 impl QwenModel {
     fn image_prompt<'a>(
         &self,
@@ -1855,6 +1939,7 @@ impl QwenModel {
                 max_new_tokens,
                 stop_tokens,
                 false,
+                None,
                 &mut control,
                 &mut emit_token,
             )

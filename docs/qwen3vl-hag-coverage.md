@@ -41,6 +41,34 @@ propagate to the caller. Use `stats()` to distinguish the initial resident
 uploads from repeated submissions. The caller owns queue serialization
 and sequence state.
 
+## Run the CPU language model with a prepared head
+
+For a development text request, use
+`PreparedHead::generate_text_greedy_controlled`. Prepare the head on a
+caller-supplied execution device once. The CPU owns the embeddings, all
+36 decoder blocks, final RMSNorm, KV cache and greedy token selection.
+Only the last normalized hidden row of each cached forward is sent to
+the prepared device. The CPU body skips both speculative and direct reads
+of `output.weight`. Streaming still requests its tiles from the source
+bound to the head. Resident replay retains the original recording.
+
+Use `plan.text_working_bytes(&model, prompt.len(), max_new_tokens)` to
+check the direct-read host working set against the application budget.
+Pass the allowed bytes to generation. The estimate covers generation
+buffers, the KV cache, score rows, CPU matvec scratch, and the larger of
+a head tile or the largest simultaneous body weights. Dense gate, up and
+down projections are counted together. The prepared queue, recording,
+transfer staging, source caches, page cache, tokenizer, allocator and
+callback-owned buffers still need independent budgets.
+
+The model, CPU body source and prepared head must come from the same
+open language checkpoint. Supply EOS and any other accepted text stops
+as token IDs. The call refuses visual markers. Cancellation, failed
+projections and callback errors abort the request. The affected projection
+cannot fall back to the CPU. Stop tokens are withheld from the callback.
+A new call starts with an empty KV cache and reuses the prepared weights.
+This API does not select a device or change the server's generation path.
+
 ## Reproduce the report without a GPU
 
 Use the [paired GGUFs](development.md#qwen3-vl-8b-text-and-patch-checks) and
@@ -186,6 +214,37 @@ Streaming also includes source reads and uploads. Resident upload time is
 part of preparation. Transfer byte counts are reported separately. A pass
 covers this single output head only. Serving and full-graph qualification
 remain separate.
+
+## Deferred two-step text check
+
+After the isolated projection check, use the same supervised executable
+with the explicit `--native-text` flag. Both schedules use the same device
+identity, trace policy, thermal supervision, queue limits, checks for
+checkpoint changes and cleanup requirements as `--native`.
+
+```sh
+python3 tools/run_dev_guarded.py -- env HAG_TRACE_SUBMISSION=0 \
+  "$CARGO_TARGET_DIR/release/examples/hag_qwen3vl_head_probe" \
+  --native-text "${BEHOLDD_HAG_RENDER_NODE:?set an explicit render node}" streamed \
+  "$BEHOLDD_QWEN3_VL_MODEL" "$BEHOLDD_QWEN3_VL_PROJECTOR"
+```
+
+This mode tokenizes the fixed raw prompt `Hello!` and requires IDs
+`[9707, 0]`. Before opening the GPU it runs the ordinary controlled CPU
+generator and checks the [previously measured first ID](development.md#local-cpu-results-for-the-paired-checkpoints)
+of 358. It then repeats the prompt with the prepared device head, including
+one cached decode step. Both runs honor the tokenizer's EOS. The probe
+checks greedy IDs, callback order, finish reason and any withheld stop,
+plus the same two projections' traffic, dispatch and retirement totals.
+The receipt reports cumulative time to delivered tokens and total mixed
+generation time. Source and upload counters refer to the output head only.
+Use the isolated check for bitwise score comparisons.
+
+The fixed prompt has separate ceilings of 512 MiB for the ordinary CPU
+working set and 192 MiB for the CPU body with the prepared head. The
+additional queue, file cache and overhead allowances still apply. Run
+`resident` separately after a successful streamed check. Neither mode
+enables GPU serving or qualifies other model operators.
 
 ## Q5_K shader candidate
 

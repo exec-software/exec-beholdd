@@ -2,8 +2,9 @@
 //!
 //! The caller selects a device, a schedule and explicit limits. Both schedules
 //! keep activations private, wait for every submission and publish only complete,
-//! finite score vectors. No queue is opened here. A projection owns no sequence
-//! state and cannot advance a token, select a backend or fall back to CPU.
+//! finite score vectors. No queue is opened here. The optional text generator
+//! keeps its CPU sequence state local to each request. The prepared projection
+//! retains only its checkpoint binding, device resources and progress counters.
 
 use anyhow::{ensure, Context, Result};
 use beholdd_backend::{
@@ -122,6 +123,35 @@ impl HeadPlan {
         }
     }
 
+    /// Host working set for [text generation](PreparedHead::generate_text_greedy_controlled)
+    /// with direct reads. Includes model buffers (including score rows), CPU
+    /// matvec scratch and the larger of the live body weights and a packed
+    /// head tile. The tile allowance is conservative for a resident head.
+    ///
+    /// Budget the device, its recording, transfer staging, cached/prefetched
+    /// weights, allocator overhead and caller-owned storage separately.
+    pub fn text_working_bytes(
+        &self,
+        model: &QwenModel,
+        prompt_tokens: usize,
+        max_new_tokens: usize,
+    ) -> Result<u64> {
+        ensure!(
+            self.checkpoint == model.checkpoint_id()
+                && self.rows.cols() == model.config().dim()
+                && self.rows.rows() == model.config().vocab(),
+            "prepared head does not match the text model"
+        );
+        let buffers = model.greedy_generate_buffer_bytes(prompt_tokens, max_new_tokens)?;
+        let weights = model
+            .body_weight_bytes()?
+            .max(self.rows.peak_read_bytes() as u64);
+        buffers
+            .checked_add(weights)
+            .and_then(|bytes| bytes.checked_add(beholdd_backend::cpu::Cpu::MATVEC_SCRATCH_BYTES))
+            .context("CPU text generation working set overflows")
+    }
+
     /// HAG arena sizes and peak recording counts for an isolated Qwen35Probe
     /// projection. This performs no device I/O and makes no reservation.
     #[cfg(all(target_os = "linux", feature = "hag-native"))]
@@ -201,13 +231,11 @@ impl HeadPlan {
         let (input, output) =
             self.allocate(device, source, HeadSchedule::Streamed, limits, control)?;
         Ok(PreparedHead {
+            plan: self.clone(),
             device,
             input,
             output,
-            execution: Execution::Streamed {
-                rows: self.rows.clone(),
-                source,
-            },
+            execution: Execution::Streamed(source),
             stats: StreamStats::default(),
         })
     }
@@ -270,6 +298,7 @@ impl HeadPlan {
         );
         control()?;
         Ok(PreparedHead {
+            plan: self.clone(),
             device,
             input,
             output,
@@ -280,16 +309,14 @@ impl HeadPlan {
 }
 
 enum Execution<'a> {
-    Streamed {
-        rows: PackedRowPlan,
-        source: &'a dyn WeightSource,
-    },
+    Streamed(&'a dyn WeightSource),
     Resident(RecordedBatch),
 }
 
 /// A serialized execution binding. The owner must budget and serialize any
 /// other use of the same device. The projection never exposes partial scores.
 pub struct PreparedHead<'a> {
+    plan: HeadPlan,
     device: &'a dyn ExecutionDevice,
     input: F32TensorView,
     output: F32TensorView,
@@ -298,6 +325,11 @@ pub struct PreparedHead<'a> {
 }
 
 impl PreparedHead<'_> {
+    /// Original immutable checkpoint binding and geometry, also retained on replay.
+    pub fn plan(&self) -> &HeadPlan {
+        &self.plan
+    }
+
     /// Cumulative tile progress, including preparation uploads and failed
     /// calls. A resident submission covers all tiles in one fence.
     pub fn stats(&self) -> StreamStats {
@@ -329,7 +361,8 @@ impl PreparedHead<'_> {
         // Detect skipped rows even if a previous projection returned valid scores.
         self.device.write_f32(&self.output, &scores)?;
         match &self.execution {
-            Execution::Streamed { rows, source } => {
+            Execution::Streamed(source) => {
+                let rows = self.plan.geometry();
                 rows.execute_rows(
                     self.device,
                     *source,

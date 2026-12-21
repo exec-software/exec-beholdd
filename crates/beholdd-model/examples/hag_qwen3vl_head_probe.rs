@@ -31,11 +31,11 @@ mod probe {
         },
         qwen3vl_head::{HeadMemory, HeadPlan, HeadSchedule},
         qwen3vl_vision::Qwen3VlProjector,
-        QwenModel,
+        GenerateOutput, Qwen2Tokenizer, QwenModel,
     };
     use serde_json::{json, Value};
 
-    const USAGE: &str = "usage: hag_qwen3vl_head_probe --native /dev/dri/renderDNNN streamed|resident /absolute/TEXT.gguf /absolute/mmproj-F16.gguf";
+    const USAGE: &str = "usage: hag_qwen3vl_head_probe --native|--native-text /dev/dri/renderDNNN streamed|resident /absolute/TEXT.gguf /absolute/mmproj-F16.gguf";
     const PROFILE: NativeExecutionProfile = NativeExecutionProfile::Qwen35Probe;
     const MIB: u64 = 1 << 20;
     const ROWS: usize = 151_936;
@@ -47,6 +47,7 @@ mod probe {
     const TENSORS: u64 = SCORES + COLS as u64 * 4;
 
     struct Options {
+        text_prompt: bool,
         node: PathBuf,
         minor: u8,
         schedule: HeadSchedule,
@@ -58,7 +59,11 @@ mod probe {
         let [flag, node, schedule, text, projector] = args else {
             anyhow::bail!(USAGE)
         };
-        ensure!(flag == "--native", USAGE);
+        let text_prompt = match flag.to_str() {
+            Some("--native") => false,
+            Some("--native-text") => true,
+            _ => anyhow::bail!(USAGE),
+        };
         let schedule = match schedule.to_str() {
             Some("streamed") => HeadSchedule::Streamed,
             Some("resident") => HeadSchedule::Resident,
@@ -82,6 +87,7 @@ mod probe {
             "set HAG_TRACE_SUBMISSION exactly to 0"
         );
         Ok(Options {
+            text_prompt,
             node: node.into(),
             minor,
             schedule,
@@ -128,12 +134,15 @@ mod probe {
         }
     }
 
-    fn check_available(charge: u64, recording: u64) -> Result<u64> {
+    fn check_available(charge: u64, recording: u64, body: u64) -> Result<u64> {
         // Conservative allowance for file cache, the queue on unified memory,
         // direct source read, two input/reference pairs, output and transfer
         // staging, plus independent headroom for process/driver overhead.
         ensure!(recording <= MIB, "recording metadata exceeds 1 MiB");
         let need = PACKED + charge + TILE + 2 * TENSORS + 2 * SCORES + recording + 512 * MIB;
+        let need = need
+            .checked_add(body)
+            .context("probe memory estimate overflows")?;
         let available = available_memory()?.effective_available_bytes();
         ensure!(
             available >= need,
@@ -203,6 +212,60 @@ mod probe {
         (progress, stats)
     }
 
+    enum Reference {
+        Isolated {
+            inputs: [Vec<f32>; 2],
+            scores: Vec<Vec<f32>>,
+        },
+        Text {
+            prompt: Vec<u32>,
+            stop: u32,
+            baseline: GenerateOutput,
+        },
+    }
+
+    const PROMPT: &str = "Hello!";
+    const PROMPT_IDS: [u32; 2] = [9707, 0];
+    const STEPS: usize = 2;
+
+    fn text_reference(
+        language: &Gguf,
+        model: &QwenModel,
+        source: &ResidentSource<'_>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Reference> {
+        let tokenizer = Qwen2Tokenizer::from_gguf(language)?;
+        let prompt = tokenizer.encode(PROMPT, false)?;
+        ensure!(prompt == PROMPT_IDS, "unexpected prompt encoding");
+        let stop = tokenizer.eos_token_id();
+        drop(tokenizer);
+        let mut delivered = Vec::with_capacity(STEPS);
+        let baseline = model.generate_greedy_controlled(
+            &Cpu::new(),
+            source,
+            &prompt,
+            STEPS,
+            &[stop],
+            false,
+            check,
+            |id| {
+                delivered.push(id);
+                Ok(())
+            },
+        )?;
+        ensure!(
+            baseline.generated == delivered
+                && delivered.first() == Some(&358)
+                && delivered.len() + usize::from(baseline.stop_token.is_some()) == STEPS,
+            "unexpected CPU continuation or callback sequence"
+        );
+        Ok(Reference::Text {
+            prompt,
+            stop,
+            baseline,
+        })
+    }
+
     pub fn run() -> Result<Value> {
         let opts = parse(
             &std::env::args_os().skip(1).collect::<Vec<_>>(),
@@ -257,39 +320,66 @@ mod probe {
                 && config.auxiliary_capacity_bytes == 4096,
             "queue exceeds isolated head limits"
         );
-        let host_requirement = check_available(charge, recording)?;
+        // CPU comparison reads the complete head. The mixed run has its
+        // own smaller body forecast, including the live dense FFN weights.
+        let (ordinary, mixed) = if opts.text_prompt {
+            let buffers = model.greedy_generate_buffer_bytes(PROMPT_IDS.len(), STEPS)?;
+            let ordinary = model
+                .weight_memory()?
+                .largest_request_bytes()
+                .checked_add(buffers)
+                .and_then(|n| n.checked_add(Cpu::MATVEC_SCRATCH_BYTES))
+                .context("CPU reference working set overflows")?;
+            let mixed = plan.text_working_bytes(&model, PROMPT_IDS.len(), STEPS)?;
+            ensure!(
+                ordinary <= 512 * MIB && mixed <= 192 * MIB,
+                "unexpected CPU working set"
+            );
+            (ordinary, mixed)
+        } else {
+            (0, 0)
+        };
+        let host_requirement = check_available(charge, recording, ordinary.max(mixed))?;
         let source = ResidentSource::new(&language);
-        let input: Vec<_> = (0..COLS)
-            .map(|i| ((i * 37 + 11) % 257) as f32 / 128.0 - 1.0)
-            .collect();
-        let changed: Vec<_> = input.iter().map(|x| -0.5 * x).collect();
-        let inputs = [input, changed];
         let cpu_start = Instant::now();
-        let mut references = Vec::with_capacity(2);
-        for input in &inputs {
-            let scores = weights::matvec(
-                head,
-                &source,
-                &Cpu::new(),
-                input,
-                ReadLimits::default(),
-                &mut check,
-            )?;
-            ensure!(scores.len() == ROWS, "CPU reference extent differs");
-            references.push(scores);
-        }
-        ensure!(
-            greedy(&references[0])? != greedy(&references[1])?,
-            "inconclusive changed-input fixture"
-        );
+        let reference = if opts.text_prompt {
+            text_reference(&language, &model, &source, &mut check)?
+        } else {
+            let input: Vec<_> = (0..COLS)
+                .map(|i| ((i * 37 + 11) % 257) as f32 / 128.0 - 1.0)
+                .collect();
+            let changed: Vec<_> = input.iter().map(|x| -0.5 * x).collect();
+            let inputs = [input, changed];
+            let mut references = Vec::with_capacity(2);
+            for input in &inputs {
+                let scores = weights::matvec(
+                    head,
+                    &source,
+                    &Cpu::new(),
+                    input,
+                    ReadLimits::default(),
+                    &mut check,
+                )?;
+                ensure!(scores.len() == ROWS, "CPU reference extent differs");
+                references.push(scores);
+            }
+            ensure!(
+                greedy(&references[0])? != greedy(&references[1])?,
+                "inconclusive changed-input fixture"
+            );
+            Reference::Isolated {
+                inputs,
+                scores: references,
+            }
+        };
         let cpu_us = cpu_start.elapsed().as_micros();
 
-        // No device examination until both independent CPU references succeed.
+        // No device examination until the entire CPU reference succeeds.
         ensure!(
             pair == identify()?,
             "checkpoint changed during CPU traversal"
         );
-        check_available(charge, recording)?;
+        check_available(charge, recording, mixed)?;
         check()?;
         verify_node(&opts)?;
         let budget = MemoryBudget::new(ceiling);
@@ -325,41 +415,103 @@ mod probe {
                 (prepared.stats(), device.stats()?) == expected(schedule, charge, 0),
                 "unexpected preparation counters"
             );
-            let mut passes = Vec::with_capacity(2);
-            for (index, (input, reference)) in inputs.iter().zip(&references).enumerate() {
-                let before = device.stats()?;
-                let projection_start = Instant::now();
-                let actual = prepared.project(input, &mut check)?;
-                let elapsed_us = projection_start.elapsed().as_micros();
-                let stats = device.stats()?;
-                ensure!(
-                    (prepared.stats(), stats) == expected(schedule, charge, index as u64 + 1)
-                        && budget.current_bytes() == charge,
-                    "pass {index} accounting, completion or queue health differs"
-                );
-                let token =
-                    compare(&actual, reference).with_context(|| format!("projection {index}"))?;
-                passes.push(json!({
-                    "projection_us": elapsed_us, "finite_bitwise_matches": actual.len(),
-                    "greedy_id": token, "cpu_greedy_id": greedy(reference)?,
-                    "uploaded_weight_bytes": stats.uploaded_weight_bytes - before.uploaded_weight_bytes,
-                    "score_readback_bytes": stats.host_read_bytes - before.host_read_bytes,
-                    "fenced_dispatches": stats.dispatch_count - before.dispatch_count,
-                    "logical_submissions": stats.logical_submissions - before.logical_submissions,
-                }));
-                check()?;
+            let mut passes = Vec::with_capacity(STEPS);
+            let mut text_receipt = None;
+            match &reference {
+                Reference::Isolated { inputs, scores } => {
+                    for (index, (input, reference)) in inputs.iter().zip(scores).enumerate() {
+                        let before = device.stats()?;
+                        let projection_start = Instant::now();
+                        let actual = prepared.project(input, &mut check)?;
+                        let elapsed_us = projection_start.elapsed().as_micros();
+                        let stats = device.stats()?;
+                        ensure!(
+                            (prepared.stats(), stats)
+                                == expected(schedule, charge, index as u64 + 1)
+                                && budget.current_bytes() == charge,
+                            "pass {index} accounting, completion or queue health differs"
+                        );
+                        let token = compare(&actual, reference)
+                            .with_context(|| format!("projection {index}"))?;
+                        passes.push(json!({
+                            "projection_us": elapsed_us, "finite_bitwise_matches": actual.len(),
+                            "greedy_id": token, "cpu_greedy_id": greedy(reference)?,
+                            "uploaded_weight_bytes": stats.uploaded_weight_bytes - before.uploaded_weight_bytes,
+                            "score_readback_bytes": stats.host_read_bytes - before.host_read_bytes,
+                            "fenced_dispatches": stats.dispatch_count - before.dispatch_count,
+                            "logical_submissions": stats.logical_submissions - before.logical_submissions,
+                        }));
+                        check()?;
+                    }
+                }
+                Reference::Text {
+                    prompt,
+                    stop,
+                    baseline,
+                } => {
+                    let started = Instant::now();
+                    let mut delivered = Vec::with_capacity(STEPS);
+                    let result = prepared.generate_text_greedy_controlled(
+                        &model,
+                        &source,
+                        prompt,
+                        STEPS,
+                        &[*stop],
+                        mixed,
+                        &mut check,
+                        |id| {
+                            let index = delivered.len();
+                            ensure!(
+                                baseline.generated.get(index) == Some(&id),
+                                "mixed greedy token differs at step {index}"
+                            );
+                            let stats = device.stats()?;
+                            ensure!(
+                                stats == expected(schedule, charge, index as u64 + 1).1
+                                    && budget.current_bytes() == charge,
+                                "mixed queue accounting differs at step {index}"
+                            );
+                            delivered.push(id);
+                            passes.push(json!({
+                                "greedy_id": id,
+                                "cpu_greedy_id": baseline.generated[index],
+                                "elapsed_to_token_us": started.elapsed().as_micros(),
+                                "cumulative_fenced_dispatches": stats.dispatch_count,
+                            }));
+                            Ok(())
+                        },
+                    )?;
+                    let elapsed = started.elapsed().as_micros();
+                    ensure!(
+                        &result == baseline && result.generated == delivered,
+                        "text result, stop reason or emitted token sequence differs"
+                    );
+                    ensure!(
+                        (prepared.stats(), device.stats()?)
+                            == expected(schedule, charge, STEPS as u64)
+                            && budget.current_bytes() == charge,
+                        "final mixed execution counters differ"
+                    );
+                    text_receipt = Some(json!({
+                        "prompt": PROMPT, "input_ids": prompt, "generated_ids": delivered,
+                        "stop_token": result.stop_token, "finish_reason": format!("{:?}", result.finish_reason),
+                        "eos_id": stop, "evaluated_rows": STEPS, "cpu_working_bytes": ordinary,
+                        "mixed_working_bytes": mixed, "mixed_generation_us": elapsed,
+                        "comparison": "greedy IDs, callback order, stop token and finish reason",
+                    }));
+                }
             }
             let progress = prepared.stats();
             drop(prepared);
             let stats = device.stats()?;
-            let mut retired = expected(schedule, charge, 2).1;
+            let mut retired = expected(schedule, charge, STEPS as u64).1;
             retired.weight_live_bytes = 0;
             retired.tensor_live_bytes = 0;
             ensure!(
                 stats == retired && budget.current_bytes() == charge,
                 "resources did not retire cleanly"
             );
-            Ok(json!({
+            let mut receipt = json!({
                 "schema": 1, "scope": "isolated Qwen3-VL-8B output.weight Q6_K",
                 "gpu_qualified": false, "full_graph_available": false, "cpu_fallback": false,
                 "backend": device.name(), "profile": format!("{:?}", device.profile()),
@@ -375,7 +527,13 @@ mod probe {
                 "host_read_bytes": stats.host_read_bytes, "fenced_dispatches": stats.dispatch_count,
                 "logical_submissions": stats.logical_submissions, "cpu_reference_us": cpu_us,
                 "queue_open_us": open_us, "preparation_us": prepare_us, "passes": passes,
-            }))
+            });
+            if let Some(text) = text_receipt {
+                receipt["scope"] =
+                    json!("Qwen3-VL-8B CPU text transformer with HAG Q6_K output head");
+                receipt["text"] = text;
+            }
+            Ok(receipt)
         })();
         // Check teardown even after a failed open, transfer or dispatch. A
         // quarantined allocation must never be reported as a successful run.
@@ -414,6 +572,9 @@ mod probe {
             .map(OsString::from);
             let off = Some(OsStr::new("0"));
             assert_eq!(parse(&args, off).unwrap().schedule, HeadSchedule::Streamed);
+            assert!(!parse(&args, off).unwrap().text_prompt);
+            args[0] = "--native-text".into();
+            assert!(parse(&args, off).unwrap().text_prompt);
             args[2] = "resident".into();
             assert_eq!(parse(&args, off).unwrap().schedule, HeadSchedule::Resident);
             for trace in [None, Some(OsStr::new("1")), Some(OsStr::new("00"))] {

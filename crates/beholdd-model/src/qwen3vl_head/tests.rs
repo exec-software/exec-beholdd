@@ -229,3 +229,5 @@ fn hag_schedules_charge_only_live_tiles_and_round_the_tail() -> Result<()> {
     }
     Ok(())
 }
+
+mod generation;
