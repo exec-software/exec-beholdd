@@ -14,9 +14,9 @@ use anyhow::Result;
 
 pub use beholdd_runtime::vision::{ImageError, ImageQuestion};
 pub use beholdd_runtime::{
-    EmbeddingError, Embeddings, ExecutionLimits, FinishReason, GenerateRequest, Generation,
-    InferenceRuntime, ModelCapabilities, ModelCompatibility, ModelInfo, ModelTask, NativeRuntime,
-    RequestError, RuntimeConfig,
+    EmbeddingError, Embeddings, ExecutionLimits, ExperimentalText, FinishReason, GenerateRequest,
+    Generation, InferenceRuntime, ModelCapabilities, ModelCompatibility, ModelConfig, ModelInfo,
+    ModelTask, NativeRuntime, RequestError, RuntimeConfig,
 };
 
 /// The usual embedded handle backed by beholdd's native runtime.

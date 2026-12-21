@@ -189,7 +189,7 @@ impl RuntimeConfig {
             model.validate_execution_backend().with_context(|| {
                 format!("validating execution backend for model {:?}", model.id)
             })?;
-            if model.vision_projector_path.is_some() {
+            if model.vision_projector_path.is_some() || model.experimental_text.is_some() {
                 let reserve = model
                     .runtime_headroom_bytes
                     .unwrap_or(self.runtime_headroom_bytes);
@@ -199,7 +199,7 @@ impl RuntimeConfig {
                         .or(self.memory_budget_bytes)
                         .is_none_or(|limit| limit <= reserve)
                 {
-                    bail!("vision requires at least 512 MiB of headroom and an explicit larger memory budget");
+                    bail!("vision and experimental text profiles require at least 512 MiB of headroom and an explicit larger memory budget");
                 }
             }
             if model.hag_qwen35.is_some()
@@ -372,6 +372,24 @@ pub enum ModelTask {
     Embedding,
 }
 
+/// Explicit CPU decoder selection for unqualified, single-file Q8_0 exports.
+/// A profile constrains the manifest, tokenizer and chat framing together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum ExperimentalText {
+    /// Microsoft Phi-4 14B.
+    #[serde(rename = "phi4")]
+    Phi4,
+    /// Microsoft Phi-4 Reasoning Plus 14B.
+    #[serde(rename = "phi4-reasoning-plus")]
+    Phi4ReasoningPlus,
+    /// NVIDIA Nemotron 3 Nano 4B, dense hybrid.
+    #[serde(rename = "nemotron-3-nano-4b")]
+    NemotronNano,
+    /// Qwen3.6 35B A3B, without a visual encoder.
+    #[serde(rename = "qwen3.6-35b-a3b")]
+    Qwen36,
+}
+
 /// Native reader and CPU execution of a pinned grouped, weighted Demiurge byte model.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -423,6 +441,9 @@ pub struct ModelConfig {
     /// Optional paired visual encoder. A configured path alone grants no capabilities.
     #[serde(default)]
     pub vision_projector_path: Option<PathBuf>,
+    /// Experimental text-only graph. Never inferred from a filename or registry ID.
+    #[serde(default)]
+    pub experimental_text: Option<ExperimentalText>,
     /// Select the model task before opening checkpoint metadata.
     #[serde(default)]
     pub task: ModelTask,
@@ -481,6 +502,7 @@ impl ModelConfig {
             id: id.into(),
             path: path.into(),
             vision_projector_path: None,
+            experimental_text: None,
             task: ModelTask::default(),
             demiurge: None,
             execution_backend: ExecutionBackend::default(),
@@ -513,6 +535,11 @@ impl ModelConfig {
             if path.as_os_str().is_empty() || path == &self.path {
                 bail!("vision_projector_path must name a separate projector");
             }
+            if self.experimental_text.is_some() {
+                bail!("experimental_text cannot be combined with a vision projector");
+            }
+        }
+        if self.vision_projector_path.is_some() || self.experimental_text.is_some() {
             if self.task != ModelTask::Completion
                 || self.execution_backend != ExecutionBackend::Cpu
                 || self.demiurge.is_some()
@@ -521,7 +548,7 @@ impl ModelConfig {
                 || self.cache_config()?.total_bytes() != 0
                 || self.near_miss_prefetch
             {
-                bail!("vision requires CPU completion, exact streaming and no weight caches or prefetch");
+                bail!("vision and experimental text profiles require CPU completion, exact streaming and no weight caches or prefetch");
             }
         }
         if let Some(profile) = &self.demiurge {

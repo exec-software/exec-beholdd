@@ -1,0 +1,17 @@
+# Opt in per model. These single-file CPU profiles await numerical qualification.
+# Paths are relative to this file. The example budget is for short requests.
+memory_budget_bytes: 1610612736
+runtime_headroom_bytes: 536870912
+models:
+  - id: phi-4
+    path: models/phi-4-Q8_0.gguf
+    experimental_text: phi4
+  - id: phi-4-reasoning-plus
+    path: models/Phi-4-reasoning-plus-Q8_0.gguf
+    experimental_text: phi4-reasoning-plus
+  - id: nemotron-3-nano-4b
+    path: models/NVIDIA-Nemotron-3-Nano-4B-Q8_0.gguf
+    experimental_text: nemotron-3-nano-4b
+  - id: qwen3.6-35b-a3b
+    path: models/Qwen3.6-35B-A3B-Q8_0.gguf
+    experimental_text: qwen3.6-35b-a3b

@@ -43,6 +43,10 @@ use native_demiurge::LoadedDemiurge;
 mod native_embedding;
 use native_embedding::LoadedEncoder;
 
+#[path = "native_text.rs"]
+mod native_text;
+use native_text::TextDecoder;
+
 /// Lazy native runtime with explicit CPU or opt-in resident HAG execution.
 pub struct NativeRuntime {
     config: RuntimeConfig,
@@ -69,6 +73,7 @@ struct LoadedModel {
 
 enum BoundModel {
     Qwen3(QwenModel),
+    Experimental(Box<TextDecoder>),
     #[cfg(all(target_os = "linux", feature = "hag-openmythos"))]
     Qwen35,
 }
@@ -76,12 +81,16 @@ impl BoundModel {
     fn qwen3(&self) -> Result<&QwenModel> {
         match self {
             Self::Qwen3(model) => Ok(model),
+            Self::Experimental(_) => bail!("experimental text requires its selected decoder"),
             #[cfg(all(target_os = "linux", feature = "hag-openmythos"))]
             Self::Qwen35 => bail!("OpenMythos cannot enter the CPU or dense Qwen3 path"),
         }
     }
     fn probe(&self, probe: &LoadedProbe) -> bool {
         match self {
+            Self::Experimental(_) => {
+                matches!(probe, LoadedProbe::Cpu(LoadedWeights::Streaming(source)) if source.probe().is_ok())
+            }
             Self::Qwen3(model) => model
                 .weight_memory()
                 .map(|memory| probe.probe(memory.checkpoint_bytes()))
@@ -309,6 +318,39 @@ impl NativeRuntime {
                 execution: Mutex::new(LoadedExecution::Qwen35(Box::new(execution))),
             });
         }
+        if let Some(profile) = config.experimental_text {
+            let model = TextDecoder::bind(&checkpoint, &tokenizer, profile)?;
+            let prompt = tokenizer.encode(&request.prompt, true)?;
+            let budget = config
+                .memory_budget_bytes
+                .or(self.config.memory_budget_bytes)
+                .context("experimental text needs an explicit budget")?;
+            model.admit(
+                &prompt,
+                request.max_new_tokens,
+                budget,
+                config
+                    .runtime_headroom_bytes
+                    .unwrap_or(self.config.runtime_headroom_bytes),
+            )?;
+            control()?;
+            phases.emit(native_phase::Phase::MetadataEnd);
+            let weights = LoadedWeights::Streaming(Arc::new(StreamingSource::new(
+                checkpoint.clone(),
+                config.cache_config()?,
+            )?));
+            return Ok(LoadedModel {
+                checkpoint,
+                tokenizer,
+                device: Cpu::new(),
+                model: BoundModel::Experimental(Box::new(model)),
+                probe: RwLock::new(LoadedProbe::Cpu(weights.clone())),
+                execution: Mutex::new(LoadedExecution::Cpu {
+                    weights,
+                    memory_budget_bytes: budget,
+                }),
+            });
+        }
         let model = QwenModel::load(&checkpoint)
             .with_context(|| format!("binding native model {:?}", config.id))?;
         let device = Cpu::new();
@@ -439,6 +481,16 @@ impl InferenceRuntime for NativeRuntime {
         let mut architectures = vec!["qwen3", "qwen3moe", "qwen3vl"];
         if self.vision_configured(None) {
             architectures.push("qwen35moe");
+        }
+        for profile in self
+            .config
+            .models
+            .iter()
+            .filter_map(|m| m.experimental_text)
+        {
+            if !architectures.contains(&profile.architecture()) {
+                architectures.push(profile.architecture());
+            }
         }
         if self
             .config
@@ -619,6 +671,9 @@ impl InferenceRuntime for NativeRuntime {
 
     fn execution_limits(&self, model: &str) -> Result<ExecutionLimits> {
         let entry = self.entry(model)?;
+        if let Some(profile) = entry.config.experimental_text {
+            return Ok(profile.limits());
+        }
         if entry.config.task == ModelTask::Embedding {
             return Ok(ExecutionLimits {
                 max_evaluated_tokens: Some(beholdd_model::nomic::CONTEXT),
@@ -728,7 +783,8 @@ impl InferenceRuntime for NativeRuntime {
         }
         // A paired entry owns its media span. Reject literal delimiters even
         // before a cold bind or when the backing files have moved.
-        if entry.config.vision_projector_path.is_some()
+        if (entry.config.vision_projector_path.is_some()
+            || entry.config.experimental_text == Some(crate::ExperimentalText::Qwen36))
             && crate::vision::contains_media_control(prompt)
         {
             return Err(RequestError::UnsupportedMedia.into());
@@ -765,19 +821,52 @@ impl InferenceRuntime for NativeRuntime {
                 .lock()
                 .map_err(|_| anyhow!("model {model:?} residency lock is poisoned"))?
                 .clone();
-            let token_count = if let Some(loaded) = loaded {
+            let resolve = |tokenizer: &Qwen2Tokenizer,
+                           decoder: Option<&TextDecoder>|
+             -> Result<usize> {
+                let ids = tokenizer.encode(prompt, true)?;
+                let output = limits.resolve(ids.len(), max_new_tokens, default_max_new_tokens)?;
+                if let Some(decoder) = decoder {
+                    // Reject invalid media and impossible working sets before SSE.
+                    // Generation repeats admission against current free memory.
+                    decoder.admit(
+                        &ids,
+                        output,
+                        entry
+                            .config
+                            .memory_budget_bytes
+                            .or(self.config.memory_budget_bytes)
+                            .context("experimental text needs an explicit budget")?,
+                        entry
+                            .config
+                            .runtime_headroom_bytes
+                            .unwrap_or(self.config.runtime_headroom_bytes),
+                    )?;
+                }
+                Ok(output)
+            };
+            let output = if let Some(loaded) = loaded {
                 control().context("checking request planning before resident tokenization")?;
-                loaded.tokenizer.encode(prompt, true)?.len()
+                let decoder = match &loaded.model {
+                    BoundModel::Experimental(model) => Some(model.as_ref()),
+                    _ => None,
+                };
+                resolve(&loaded.tokenizer, decoder)?
             } else {
                 let checkpoint = checkpoint_metadata(&entry.config, control)?;
                 control().context("checking request planning before tokenizer binding")?;
                 let tokenizer = Qwen2Tokenizer::from_gguf(&checkpoint)
                     .with_context(|| format!("binding tokenizer for model {model:?}"))?;
                 control().context("checking request planning before cold tokenization")?;
-                tokenizer.encode(prompt, true)?.len()
+                let decoder = entry
+                    .config
+                    .experimental_text
+                    .map(|profile| TextDecoder::bind(&checkpoint, &tokenizer, profile))
+                    .transpose()?;
+                resolve(&tokenizer, decoder.as_ref())?
             };
             control().context("checking request planning after tokenization")?;
-            limits.resolve(token_count, max_new_tokens, default_max_new_tokens)?
+            output
         } else {
             // Preserve CPU and alternate-runtime defaults without introducing eager I/O.
             max_new_tokens.unwrap_or(default_max_new_tokens)
@@ -815,6 +904,19 @@ impl InferenceRuntime for NativeRuntime {
         }
         if request.max_new_tokens == 0 {
             return Err(RequestError::InvalidOutputLimit.into());
+        }
+        if let Some(profile) = entry.config.experimental_text {
+            if request.prompt.is_empty() {
+                return Err(RequestError::EmptyPrompt.into());
+            }
+            profile
+                .limits()
+                .resolve(1, Some(request.max_new_tokens), 1)?;
+            if profile == crate::ExperimentalText::Qwen36
+                && crate::vision::contains_media_control(&request.prompt)
+            {
+                return Err(RequestError::UnsupportedMedia.into());
+            }
         }
         if entry.config.vision_projector_path.is_some() {
             if request.prompt.is_empty() {
@@ -901,34 +1003,58 @@ impl InferenceRuntime for NativeRuntime {
                 weights,
                 memory_budget_bytes,
             } => {
-                let model = loaded.model.qwen3()?;
-                model
-                    .validate_text_tokens(&prompt)
-                    .map_err(|_| RequestError::UnsupportedMedia)?;
-                let execution_plan = plan_for_request(
-                    model,
-                    &entry.config,
-                    self.config.runtime_headroom_bytes,
-                    prompt.len(),
-                    request.max_new_tokens,
-                    *memory_budget_bytes,
-                )?;
-                if reconcile_streaming_cache(weights, &loaded.checkpoint, execution_plan)? {
-                    let mut probe = loaded.probe.write().map_err(|_| {
-                        anyhow!("model {:?} liveness probe lock is poisoned", request.model)
-                    })?;
-                    *probe = LoadedProbe::Cpu(weights.clone());
+                if let BoundModel::Experimental(model) = &loaded.model {
+                    model.admit(
+                        &prompt,
+                        request.max_new_tokens,
+                        *memory_budget_bytes,
+                        entry
+                            .config
+                            .runtime_headroom_bytes
+                            .unwrap_or(self.config.runtime_headroom_bytes),
+                    )?;
+                    model.generate(
+                        weights.source(),
+                        &prompt,
+                        request.max_new_tokens,
+                        control,
+                        |id| {
+                            let bytes = loaded
+                                .tokenizer
+                                .decode_bytes(&[id], model.render_control(id))?;
+                            emitter.sink.push_bytes(&bytes)
+                        },
+                    )?
+                } else {
+                    let model = loaded.model.qwen3()?;
+                    model
+                        .validate_text_tokens(&prompt)
+                        .map_err(|_| RequestError::UnsupportedMedia)?;
+                    let execution_plan = plan_for_request(
+                        model,
+                        &entry.config,
+                        self.config.runtime_headroom_bytes,
+                        prompt.len(),
+                        request.max_new_tokens,
+                        *memory_budget_bytes,
+                    )?;
+                    if reconcile_streaming_cache(weights, &loaded.checkpoint, execution_plan)? {
+                        let mut probe = loaded.probe.write().map_err(|_| {
+                            anyhow!("model {:?} liveness probe lock is poisoned", request.model)
+                        })?;
+                        *probe = LoadedProbe::Cpu(weights.clone());
+                    }
+                    model.generate_greedy_controlled(
+                        &loaded.device,
+                        weights.source(),
+                        &prompt,
+                        request.max_new_tokens,
+                        &[eos],
+                        entry.config.near_miss_prefetch,
+                        control,
+                        |token| emitter.push(token),
+                    )?
                 }
-                model.generate_greedy_controlled(
-                    &loaded.device,
-                    weights.source(),
-                    &prompt,
-                    request.max_new_tokens,
-                    &[eos],
-                    entry.config.near_miss_prefetch,
-                    control,
-                    |token| emitter.push(token),
-                )?
             }
             #[cfg(all(target_os = "linux", feature = "hag-native"))]
             LoadedExecution::Hag(hag) => hag.generate(
@@ -946,7 +1072,11 @@ impl InferenceRuntime for NativeRuntime {
                 })?
             }
         };
-        let text = emitter.finish()?;
+        let text = if matches!(&loaded.model, BoundModel::Experimental(_)) {
+            emitter.sink.finish_at_limit(output.stop_token.is_none())?
+        } else {
+            emitter.finish()?
+        };
         let completion_tokens = output.generated.len();
         let finish_reason = match output.finish_reason {
             GenerationFinishReason::StopToken => FinishReason::Stop,
@@ -1020,10 +1150,16 @@ fn checkpoint_metadata(
     control: &mut (dyn FnMut() -> Result<()> + Send),
 ) -> Result<Arc<Gguf>> {
     control().context("checking generation control before checkpoint metadata")?;
+    if config.experimental_text.is_some() {
+        ensure!(
+            available_memory()?.effective_available_bytes() >= crate::vision::HEADROOM,
+            "insufficient available memory for experimental text metadata"
+        );
+    }
     let storage_override = check_model_storage(config)?;
     control().context("checking generation control before GGUF metadata")?;
     let checkpoint = Arc::new(
-        if config.vision_projector_path.is_some() {
+        if config.vision_projector_path.is_some() || config.experimental_text.is_some() {
             Gguf::open_single(&config.path)
         } else {
             Gguf::open(&config.path)
@@ -1033,6 +1169,9 @@ fn checkpoint_metadata(
     check_checkpoint_storage(checkpoint.shards(), storage_override).with_context(|| {
         format!("checking every checkpoint shard for model {:?}; set allow_unsafe_storage: true only to explicitly accept unsafe storage", config.id)
     })?;
+    if let Some(profile) = config.experimental_text {
+        profile.check_header(&checkpoint)?;
+    }
     control().context("checking generation control after checkpoint metadata")?;
     Ok(checkpoint)
 }

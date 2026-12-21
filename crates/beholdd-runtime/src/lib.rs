@@ -24,8 +24,8 @@ pub use beholdd_model::qwen3moe::contains_visual_control;
 #[cfg(feature = "managed-workers")]
 pub use byte_model::{ByteModelConfig, ConfiguredRuntime};
 pub use config::{
-    DemiurgeConfig, ExecutionBackend, HagConfig, HagQwen35Config, ModelConfig, ModelTask,
-    RuntimeConfig, DEFAULT_RUNTIME_HEADROOM_BYTES,
+    DemiurgeConfig, ExecutionBackend, ExperimentalText, HagConfig, HagQwen35Config, ModelConfig,
+    ModelTask, RuntimeConfig, DEFAULT_RUNTIME_HEADROOM_BYTES,
 };
 pub use native::NativeRuntime;
 #[cfg(feature = "managed-workers")]
@@ -181,8 +181,8 @@ pub enum RequestError {
     /// A completion requires at least one encoded prompt token.
     #[error("generation requires a nonempty prompt")]
     EmptyPrompt,
-    /// The text-only Qwen3-VL route was asked to consume a visual placeholder.
-    #[error("Qwen3-VL text completion does not accept vision placeholders")]
+    /// A text-only route was asked to consume a visual placeholder.
+    #[error("text-only completion does not accept media placeholders")]
     UnsupportedMedia,
     /// An explicit or default output limit must permit at least one token.
     #[error("max_new_tokens must be greater than zero")]
