@@ -1,4 +1,4 @@
-//! Native Qwen3-VL-8B still-image encoder, including the four visual mergers.
+//! Native Qwen3-VL and Qwen3.6 still-image encoder with profile-specific mergers.
 //!
 //! The encoder retains one encoded linear matrix at a time. It never builds a
 //! full attention matrix or converts a matrix to a second, expanded format.
@@ -11,8 +11,8 @@ use beholdd_kernel::vecops;
 use beholdd_memory::{ResidentWeight, WeightAccess, WeightSource};
 
 use super::{
-    patch::patch_coordinates, Qwen3VlProjector, DEEPSTACK, EPSILON, F16, F32, FFN, HEADS,
-    IMAGE_SIZE, LAYERS, MERGE, MERGED_WIDTH, PATCH, PROJECTION, WIDTH,
+    patch::patch_coordinates, Qwen3VlProjector, EPSILON, F32, FFN, HEADS, IMAGE_SIZE, LAYERS,
+    MERGE, MERGED_WIDTH, PATCH, WIDTH,
 };
 
 const HEAD: usize = WIDTH / HEADS;
@@ -79,8 +79,8 @@ impl Qwen3VlProjector {
             "vision encoder source belongs to another checkpoint"
         );
         ensure!(
-            device.supports(GgmlType(F16)) && device.supports(GgmlType(F32)),
-            "vision encoding needs an F16 and F32 device"
+            device.supports(GgmlType(self.profile.linear())) && device.supports(GgmlType(F32)),
+            "device does not support the visual encoder weight types"
         );
         let patches = self.embed_rgb8(device, source, width, height, rgb, control)?;
         let (w, h) = (patches.grid_width(), patches.grid_height());
@@ -98,14 +98,18 @@ impl Qwen3VlProjector {
             encoder
                 .block(layer, &mut hidden, w, h)
                 .with_context(|| format!("encoding vision block {layer}"))?;
-            if let Some(slot) = DEEPSTACK.iter().position(|&index| index == layer) {
+            if let Some(slot) = self.profile.taps().iter().position(|&index| index == layer) {
                 deepstack[slot] = encoder.merge(&hidden, Some(layer))?;
             }
         }
         let merged = encoder.merge(&hidden, None)?;
-        let expected = count / (MERGE * MERGE) * PROJECTION;
+        let expected = count / (MERGE * MERGE) * self.profile.projection();
         ensure!(
-            merged.len() == expected && deepstack.iter().all(|rows| rows.len() == expected),
+            merged.len() == expected
+                && deepstack
+                    .iter()
+                    .take(self.profile.taps().len())
+                    .all(|rows| rows.len() == expected),
             "incomplete visual features"
         );
         (encoder.control)()?;
@@ -176,9 +180,10 @@ impl Encoder<'_, '_> {
     fn linear(&mut self, name: &str, input: &[f32], cols: usize, rows: usize) -> Result<Vec<f32>> {
         let count = row_count(input, cols)?;
         let bias = self.vector(&format!("{name}.bias"), rows)?;
-        let bytes = self.load(&format!("{name}.weight"), F16, &[cols as u64, rows as u64])?;
+        let kind = self.projector.profile.linear();
+        let bytes = self.load(&format!("{name}.weight"), kind, &[cols as u64, rows as u64])?;
         let weight = Weight {
-            kind: GgmlType(F16),
+            kind: GgmlType(kind),
             bytes: bytes.bytes(),
             rows,
             cols,
@@ -241,7 +246,12 @@ impl Encoder<'_, '_> {
         let mut up = self.linear(&first, &normalized, MERGED_WIDTH, MERGED_WIDTH)?;
         drop(normalized);
         activate(&mut up, MERGED_WIDTH, gaussian_gelu, self.control)?;
-        self.linear(&second, &up, MERGED_WIDTH, PROJECTION)
+        self.linear(
+            &second,
+            &up,
+            MERGED_WIDTH,
+            self.projector.profile.projection(),
+        )
     }
 }
 
@@ -425,6 +435,7 @@ fn attention(device: &dyn Device, qkv: &[f32], control: &mut Control<'_>) -> Res
 
 #[cfg(test)]
 mod tests {
+    use super::super::PROJECTION;
     use super::*;
     use beholdd_backend::cpu::Cpu;
 

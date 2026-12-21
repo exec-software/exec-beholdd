@@ -69,7 +69,7 @@ impl Qwen3VlProjector {
         position::add(grid, device, source, &self.position_embedding, control)
     }
 
-    /// Project one row-major RGB8 image through the two temporal F16 kernels
+    /// Project one row-major RGB8 image through the two temporal kernels
     /// and the F32 bias. Both axes must be multiples of 32 in 32..=768.
     /// No image decoder, vision blocks, or language model are invoked.
     ///
@@ -104,6 +104,7 @@ impl Qwen3VlProjector {
         let bias = load(&self.patch_bias)?;
         image.project(
             device,
+            self.patch_weights[0].kind(),
             [first.bytes(), second.bytes()],
             bias.bytes(),
             control,
@@ -154,12 +155,21 @@ impl<'a> Image<'a> {
     fn project(
         &self,
         device: &dyn Device,
+        kind: GgmlType,
         kernels: [&[u8]; 2],
         bias: &[u8],
         control: &mut Control<'_>,
     ) -> Result<PatchGrid> {
+        let size = match kind.0 {
+            super::F16 => 2,
+            super::F32 => 4,
+            _ => anyhow::bail!("unexpected patch kernel type"),
+        };
         ensure!(
-            kernels.iter().all(|bytes| bytes.len() == 2 * WIDTH * INPUT) && bias.len() == 4 * WIDTH,
+            kernels
+                .iter()
+                .all(|bytes| bytes.len() == size * WIDTH * INPUT)
+                && bias.len() == 4 * WIDTH,
             "invalid vision patch weights"
         );
         let width = self.width / PATCH;
@@ -184,7 +194,7 @@ impl<'a> Image<'a> {
             "nonfinite patch bias"
         );
         let [first, second] = kernels.map(|bytes| Weight {
-            kind: GgmlType(1),
+            kind,
             bytes,
             rows: WIDTH,
             cols: INPUT,
@@ -285,6 +295,24 @@ mod tests {
     }
 
     #[test]
+    fn moe_temporal_filters_are_f32() -> Result<()> {
+        let rgb = [255, 0, 0].repeat(32 * 32);
+        let image = Image::new(32, 32, &rgb)?;
+        let mut kernel = vec![0; 4 * WIDTH * INPUT];
+        kernel[..4].copy_from_slice(&1.25_f32.to_le_bytes());
+        let bias = vec![0; 4 * WIDTH];
+        let grid = image.project(&Cpu, GgmlType(0), [&kernel; 2], &bias, &mut || Ok(()))?;
+        for row in grid.as_slice().chunks_exact(WIDTH) {
+            assert_eq!(row[0], 2.5);
+            assert!(row[1..].iter().all(|&x| x == 0.));
+        }
+        assert!(image
+            .project(&Cpu, GgmlType(1), [&kernel; 2], &bias, &mut || Ok(()))
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
     fn temporal_kernels_see_the_same_frame_and_add_bias_once() -> Result<()> {
         let rgb = [255, 0, 255].repeat(32 * 32);
         let image = Image::new(32, 32, &rgb)?;
@@ -296,10 +324,16 @@ mod tests {
         first[2 * WIDTH * INPUT - 2..].copy_from_slice(&0xbc00u16.to_le_bytes()); // -1, last blue
         bias[..4].copy_from_slice(&7.0f32.to_le_bytes());
         let mut checks = 0;
-        let grid = image.project(&Cpu::new(), [&first, &second], &bias, &mut || {
-            checks += 1;
-            Ok(())
-        })?;
+        let grid = image.project(
+            &Cpu::new(),
+            GgmlType(1),
+            [&first, &second],
+            &bias,
+            &mut || {
+                checks += 1;
+                Ok(())
+            },
+        )?;
         assert_eq!((grid.grid_width(), grid.grid_height()), (2, 2));
         assert_eq!(grid.as_slice().len(), 4 * WIDTH);
         for row in grid.into_values().chunks_exact(WIDTH) {
@@ -310,11 +344,17 @@ mod tests {
         // Cancel at the final poll, after every output row was computed.
         let mut left = checks;
         let error = image
-            .project(&Cpu::new(), [&first, &second], &bias, &mut || {
-                left -= 1;
-                ensure!(left != 0, "cancel at publication");
-                Ok(())
-            })
+            .project(
+                &Cpu::new(),
+                GgmlType(1),
+                [&first, &second],
+                &bias,
+                &mut || {
+                    left -= 1;
+                    ensure!(left != 0, "cancel at publication");
+                    Ok(())
+                },
+            )
             .unwrap_err();
         assert_eq!(error.to_string(), "cancel at publication");
         Ok(())
@@ -328,23 +368,41 @@ mod tests {
         let mut bias = vec![0; 4 * WIDTH];
         let cpu = Cpu::new();
         assert!(image
-            .project(&cpu, [&kernel[2..], &kernel], &bias, &mut || panic!())
+            .project(
+                &cpu,
+                GgmlType(1),
+                [&kernel[2..], &kernel],
+                &bias,
+                &mut || panic!()
+            )
             .is_err());
         assert!(image
-            .project(&cpu, [&kernel; 2], &bias[1..], &mut || panic!())
+            .project(
+                &cpu,
+                GgmlType(1),
+                [&kernel; 2],
+                &bias[1..],
+                &mut || panic!()
+            )
             .is_err());
         assert!(image
-            .project(&cpu, [&kernel; 2], &bias, &mut || anyhow::bail!("stop"))
+            .project(
+                &cpu,
+                GgmlType(1),
+                [&kernel; 2],
+                &bias,
+                &mut || anyhow::bail!("stop")
+            )
             .is_err());
         kernel[..2].copy_from_slice(&0x7e00u16.to_le_bytes());
         assert!(image
-            .project(&cpu, [&kernel; 2], &bias, &mut || Ok(()))
+            .project(&cpu, GgmlType(1), [&kernel; 2], &bias, &mut || Ok(()))
             .unwrap_err()
             .to_string()
             .contains("nonfinite patch projection"));
         bias[..4].copy_from_slice(&f32::INFINITY.to_le_bytes());
         assert!(image
-            .project(&cpu, [&kernel; 2], &bias, &mut || Ok(()))
+            .project(&cpu, GgmlType(1), [&kernel; 2], &bias, &mut || Ok(()))
             .unwrap_err()
             .to_string()
             .contains("nonfinite patch bias"));

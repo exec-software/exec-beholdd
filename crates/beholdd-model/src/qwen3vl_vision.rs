@@ -1,4 +1,4 @@
-//! Qwen3-VL-8B's F16 visual encoder and merger checkpoint.
+//! Still-image projector shared by Qwen3-VL-8B and Qwen3.6-35B-A3B.
 //!
 //! Binding validates both halves of a model pair without reading tensor payloads.
 //! It provides checked locators for individual operations and does not enable
@@ -33,6 +33,40 @@ const STD: f32 = 0.5;
 
 const F32: u32 = 0;
 const F16: u32 = 1;
+const BF16: u32 = 30;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Vl8,
+    Moe35,
+}
+
+impl Profile {
+    const fn projection(self) -> usize {
+        match self {
+            Self::Vl8 => PROJECTION,
+            Self::Moe35 => 2048,
+        }
+    }
+    const fn taps(self) -> &'static [usize] {
+        match self {
+            Self::Vl8 => &DEEPSTACK,
+            Self::Moe35 => &[],
+        }
+    }
+    const fn linear(self) -> u32 {
+        match self {
+            Self::Vl8 => F16,
+            Self::Moe35 => BF16,
+        }
+    }
+    const fn patch(self) -> u32 {
+        match self {
+            Self::Vl8 => F16,
+            Self::Moe35 => F32,
+        }
+    }
+}
 const PATCH_0: &str = "v.patch_embd.weight";
 const PATCH_1: &str = "v.patch_embd.weight.1";
 const PATCH_BIAS: &str = "v.patch_embd.bias";
@@ -42,6 +76,7 @@ const POSITION: &str = "v.position_embd.weight";
 /// The caller retains the corresponding open GGUF and owns weight residency.
 #[derive(Debug)]
 pub struct Qwen3VlProjector {
+    profile: Profile,
     text_checkpoint_id: CheckpointId,
     patch_weights: [GgufTensor; 2],
     patch_bias: GgufTensor,
@@ -56,12 +91,27 @@ impl Qwen3VlProjector {
     /// Geometry and metadata checks do not authenticate the checkpoint contents.
     pub fn bind(projector: &Gguf, text: &QwenModel) -> Result<Self> {
         validate_text(text.architecture(), text.config())?;
+        Self::bind_profile(projector, text.checkpoint_id(), Profile::Vl8)
+    }
+
+    pub(crate) fn bind_qwen36(
+        projector: &Gguf,
+        text: &crate::qwen35moe::Qwen36Model,
+    ) -> Result<Self> {
+        Self::bind_profile(projector, text.checkpoint_id(), Profile::Moe35)
+    }
+
+    fn bind_profile(
+        projector: &Gguf,
+        text_checkpoint_id: CheckpointId,
+        profile: Profile,
+    ) -> Result<Self> {
         ensure!(
             projector.shards().len() == 1,
             "expected one Qwen3-VL projector file"
         );
-        validate_metadata(projector.metadata())?;
-        let (payload, largest) = validate_manifest(projector.len(), |name| {
+        validate_metadata(projector.metadata(), profile)?;
+        let (payload, largest) = validate_manifest(profile, projector.len(), |name| {
             let tensor = projector.get(name)?;
             Some((tensor.kind().0, tensor.dims(), tensor.nbytes()))
         })?;
@@ -72,7 +122,8 @@ impl Qwen3VlProjector {
                 .with_context(|| format!("missing {name}"))
         };
         Ok(Self {
-            text_checkpoint_id: text.checkpoint_id(),
+            text_checkpoint_id,
+            profile,
             patch_weights: [bind(PATCH_0)?, bind(PATCH_1)?],
             patch_bias: bind(PATCH_BIAS)?,
             position_embedding: bind(POSITION)?,
@@ -108,7 +159,7 @@ impl Qwen3VlProjector {
 
     /// Feature width of each final or DeepStack merger output.
     pub const fn projection_width(&self) -> usize {
-        PROJECTION
+        self.profile.projection()
     }
 
     /// Zero-based encoder blocks selected by the checkpoint for DeepStack.
@@ -135,21 +186,39 @@ fn validate_text(architecture: QwenArchitecture, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-fn profile() -> BTreeMap<&'static str, Value> {
+fn profile(encoding: Profile) -> BTreeMap<&'static str, Value> {
     let channels = |value: f32| Value::Arr(vec![Value::F(value.into()); 3]);
     let selected = (0..LAYERS)
-        .map(|i| Value::Bool(DEEPSTACK.contains(&i)))
+        .map(|i| Value::Bool(encoding.taps().contains(&i)))
         .collect();
     BTreeMap::from([
         ("general.architecture", Value::Str("clip".into())),
         ("general.type", Value::Str("mmproj".into())),
-        ("general.name", Value::Str("Qwen3-Vl-8B-Instruct".into())),
-        ("general.file_type", Value::U(1)),
+        (
+            "general.name",
+            Value::Str(
+                match encoding {
+                    Profile::Vl8 => "Qwen3-Vl-8B-Instruct",
+                    Profile::Moe35 => "Qwen_Qwen3.6 35B A3B",
+                }
+                .into(),
+            ),
+        ),
+        (
+            "general.file_type",
+            Value::U(match encoding {
+                Profile::Vl8 => 1,
+                Profile::Moe35 => 32,
+            }),
+        ),
         ("clip.has_vision_encoder", Value::Bool(true)),
         ("clip.projector_type", Value::Str("qwen3vl_merger".into())),
         ("clip.use_gelu", Value::Bool(true)),
         ("clip.vision.embedding_length", Value::U(WIDTH as u64)),
-        ("clip.vision.projection_dim", Value::U(PROJECTION as u64)),
+        (
+            "clip.vision.projection_dim",
+            Value::U(encoding.projection() as u64),
+        ),
         ("clip.vision.image_size", Value::U(IMAGE_SIZE as u64)),
         ("clip.vision.patch_size", Value::U(PATCH as u64)),
         ("clip.vision.spatial_merge_size", Value::U(MERGE as u64)),
@@ -166,8 +235,8 @@ fn profile() -> BTreeMap<&'static str, Value> {
     ])
 }
 
-fn validate_metadata(metadata: &BTreeMap<String, Value>) -> Result<()> {
-    let required = profile();
+fn validate_metadata(metadata: &BTreeMap<String, Value>, encoding: Profile) -> Result<()> {
+    let required = profile(encoding);
     for (key, value) in &required {
         ensure!(
             metadata.get(*key) == Some(value),
@@ -185,7 +254,7 @@ fn validate_metadata(metadata: &BTreeMap<String, Value>) -> Result<()> {
 
 // GGUF lists the fastest varying dimension first. A still frame uses the same
 // RGB patch in both temporal slices of the patch embedding convolution.
-fn manifest() -> BTreeMap<String, (u32, Vec<u64>)> {
+fn manifest(encoding: Profile) -> BTreeMap<String, (u32, Vec<u64>)> {
     let mut expected = BTreeMap::new();
     let mut tensor = |name: &str, kind, dims: &[usize]| {
         expected.insert(
@@ -194,7 +263,7 @@ fn manifest() -> BTreeMap<String, (u32, Vec<u64>)> {
         );
     };
     for name in [PATCH_0, PATCH_1] {
-        tensor(name, F16, &[PATCH, PATCH, 3, WIDTH]);
+        tensor(name, encoding.patch(), &[PATCH, PATCH, 3, WIDTH]);
     }
     tensor(PATCH_BIAS, F32, &[WIDTH]);
     tensor(POSITION, F32, &[WIDTH, (IMAGE_SIZE / PATCH).pow(2)]);
@@ -210,7 +279,7 @@ fn manifest() -> BTreeMap<String, (u32, Vec<u64>)> {
     }
     // DeepStack normalizes the concatenated four-patch feature. The final
     // merger's v.post_ln above instead operates on each individual patch.
-    for layer in DEEPSTACK {
+    for layer in encoding.taps() {
         for suffix in ["weight", "bias"] {
             tensor(
                 &format!("v.deepstack.{layer}.norm.{suffix}"),
@@ -220,7 +289,11 @@ fn manifest() -> BTreeMap<String, (u32, Vec<u64>)> {
         }
     }
     let mut linear = |stem: &str, input, output| {
-        tensor(&format!("{stem}.weight"), F16, &[input, output]);
+        tensor(
+            &format!("{stem}.weight"),
+            encoding.linear(),
+            &[input, output],
+        );
         tensor(&format!("{stem}.bias"), F32, &[output]);
     };
     for layer in 0..LAYERS {
@@ -231,8 +304,8 @@ fn manifest() -> BTreeMap<String, (u32, Vec<u64>)> {
         linear(&format!("{prefix}.ffn_down"), FFN, WIDTH);
     }
     linear("mm.0", MERGED_WIDTH, MERGED_WIDTH);
-    linear("mm.2", MERGED_WIDTH, PROJECTION);
-    for layer in DEEPSTACK {
+    linear("mm.2", MERGED_WIDTH, encoding.projection());
+    for layer in encoding.taps() {
         let prefix = format!("v.deepstack.{layer}");
         linear(&format!("{prefix}.fc1"), MERGED_WIDTH, MERGED_WIDTH);
         linear(&format!("{prefix}.fc2"), MERGED_WIDTH, PROJECTION);
@@ -241,10 +314,11 @@ fn manifest() -> BTreeMap<String, (u32, Vec<u64>)> {
 }
 
 fn validate_manifest<'a>(
+    encoding: Profile,
     count: usize,
     lookup: impl Fn(&str) -> Option<(u32, &'a [u64], u64)>,
 ) -> Result<(u64, u64)> {
-    let expected = manifest();
+    let expected = manifest(encoding);
     ensure!(count == expected.len(), "unexpected projector tensor count");
     let mut payload = 0u64;
     let mut largest = 0;
@@ -254,7 +328,11 @@ fn validate_manifest<'a>(
             actual == kind && dims == shape.as_slice(),
             "unexpected type or layout for {name}"
         );
-        let element_bytes = if kind == F16 { 2u64 } else { 4u64 };
+        let element_bytes = if matches!(kind, F16 | BF16) {
+            2u64
+        } else {
+            4u64
+        };
         let required = dims
             .iter()
             .try_fold(element_bytes, |size, &d| size.checked_mul(d))
@@ -304,12 +382,12 @@ mod tests {
 
     #[test]
     fn projector_rejects_unbound_metadata_normalization_and_deepstack_changes() {
-        let mut values: BTreeMap<_, _> = profile()
+        let mut values: BTreeMap<_, _> = profile(Profile::Vl8)
             .into_iter()
             .map(|(key, value)| (key.to_owned(), value))
             .collect();
         values.insert("general.license".into(), Value::Str("apache-2.0".into()));
-        assert!(validate_metadata(&values).is_ok());
+        assert!(validate_metadata(&values, Profile::Vl8).is_ok());
         for (key, invalid) in [
             ("general.type", Value::Str("model".into())),
             ("clip.projector_type", Value::Str("mlp".into())),
@@ -344,16 +422,34 @@ mod tests {
         ] {
             let mut bad = values.clone();
             bad.insert(key.into(), invalid);
-            assert!(validate_metadata(&bad).is_err(), "accepted {key}");
+            assert!(
+                validate_metadata(&bad, Profile::Vl8).is_err(),
+                "accepted {key}"
+            );
         }
         values.remove("clip.use_gelu");
-        assert!(validate_metadata(&values).is_err());
+        assert!(validate_metadata(&values, Profile::Vl8).is_err());
+    }
+
+    #[test]
+    fn moe_projector_has_no_deepstack_and_uses_bf16_matrices() {
+        let m = manifest(Profile::Moe35);
+        assert_eq!(m.len(), 334);
+        assert!(m.keys().all(|key| !key.starts_with("v.deepstack.")));
+        assert_eq!(m["mm.2.weight"], (BF16, vec![4608, 2048]));
+        assert_eq!(m[PATCH_0].0, F32);
+        let meta = profile(Profile::Moe35)
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect();
+        assert!(validate_metadata(&meta, Profile::Moe35).is_ok());
+        assert!(validate_metadata(&meta, Profile::Vl8).is_err());
     }
 
     type Synthetic = BTreeMap<String, (u32, Vec<u64>, u64)>;
 
     fn synthetic() -> Synthetic {
-        manifest()
+        manifest(Profile::Vl8)
             .into_iter()
             .map(|(name, (kind, dims))| {
                 let bytes = dims.iter().product::<u64>() * if kind == F16 { 2 } else { 4 };
@@ -363,7 +459,7 @@ mod tests {
     }
 
     fn check(tensors: &Synthetic) -> Result<(u64, u64)> {
-        validate_manifest(tensors.len(), |name| {
+        validate_manifest(Profile::Vl8, tensors.len(), |name| {
             let (kind, dims, bytes) = tensors.get(name)?;
             Some((*kind, dims, *bytes))
         })

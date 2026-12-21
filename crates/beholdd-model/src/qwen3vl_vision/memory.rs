@@ -4,8 +4,7 @@ use anyhow::{ensure, Context, Result};
 use beholdd_backend::cpu::Cpu;
 
 use super::{
-    patch::CHANNELS, Qwen3VlProjector, DEEPSTACK, FFN, IMAGE_SIZE, MERGE, MERGED_WIDTH, PATCH,
-    PROJECTION, WIDTH,
+    patch::CHANNELS, Profile, Qwen3VlProjector, FFN, IMAGE_SIZE, MERGE, MERGED_WIDTH, PATCH, WIDTH,
 };
 
 /// Logical byte counts for one unpadded RGB8 still at the requested dimensions.
@@ -24,7 +23,7 @@ impl VisionMemory {
         self.working_set_bytes
     }
 
-    /// F32 bytes retained by the four feature matrices after encoding. These
+    /// F32 bytes retained by the feature matrices after encoding. These
     /// are already included in the peak and remain live during text prefill.
     pub const fn feature_bytes(&self) -> u64 {
         self.feature_bytes
@@ -40,7 +39,7 @@ impl Qwen3VlProjector {
     /// Forecast [`Self::encode_rgb8`] on CPU with uncached weight reads.
     /// This inspects only the bound geometry and allocates no tensor storage.
     pub fn memory_plan(&self, width: usize, height: usize) -> Result<VisionMemory> {
-        plan(width, height, self.largest_tensor_bytes())
+        plan_for(self.profile, width, height, self.largest_tensor_bytes())
     }
 }
 
@@ -72,18 +71,33 @@ fn product(factors: &[usize]) -> Result<u64> {
     })
 }
 
+#[cfg(test)]
 fn plan(width: usize, height: usize, largest_tensor: u64) -> Result<VisionMemory> {
+    plan_for(Profile::Vl8, width, height, largest_tensor)
+}
+
+fn plan_for(
+    profile: Profile,
+    width: usize,
+    height: usize,
+    largest_tensor: u64,
+) -> Result<VisionMemory> {
     let rgb = u64::try_from(rgb8_bytes(width, height)?)?;
     let patches = (width / PATCH)
         .checked_mul(height / PATCH)
         .context("vision patch count overflows")?;
     let image_tokens = patches / (MERGE * MERGE);
     let hidden = product(&[patches, WIDTH, size_of::<f32>()])?;
-    let feature_bytes = product(&[image_tokens, PROJECTION, size_of::<f32>()])?;
-    let retained = product(&[DEEPSTACK.len(), image_tokens, PROJECTION, size_of::<f32>()])?;
+    let feature_bytes = product(&[image_tokens, profile.projection(), size_of::<f32>()])?;
+    let retained = product(&[
+        profile.taps().len(),
+        image_tokens,
+        profile.projection(),
+        size_of::<f32>(),
+    ])?;
 
-    // In a late block all three earlier mergers remain live. The up projection
-    // keeps the normalized input and output beside the F16 matrix and F32 bias.
+    // In a late block any earlier mergers remain live. The up projection
+    // keeps the normalized input and output beside the packed matrix and F32 bias.
     // Down has the same matrix size and a smaller bias. FFN > 3 * WIDTH, so
     // this also covers QKV and the one score row of bidirectional attention.
     let block = sum(&[
@@ -93,7 +107,7 @@ fn plan(width: usize, height: usize, largest_tensor: u64) -> Result<VisionMemory
         product(&[FFN, size_of::<f32>()])?,
     ])?;
 
-    // The largest tensor is the first merger's square F16 projection. Both
+    // The largest tensor is the first merger's square projection. Both
     // its input and output have one patch grid's worth of floats. The second
     // projection releases the normalized input and produces narrower rows.
     // These peaks also dominate normalization, sparse position interpolation
@@ -105,7 +119,7 @@ fn plan(width: usize, height: usize, largest_tensor: u64) -> Result<VisionMemory
         product(&[MERGED_WIDTH, size_of::<f32>()])?,
     ])?;
 
-    // The residual grid stays alive across each block and all four mergers.
+    // The residual grid stays alive across each block and all active mergers.
     let working_set_bytes = sum(&[
         rgb,
         retained,
@@ -125,6 +139,15 @@ mod tests {
     use super::*;
 
     const FC1_BYTES: u64 = 42_467_328;
+
+    #[test]
+    fn moe_features_are_one_matrix_without_deepstack() -> Result<()> {
+        let plan = plan_for(Profile::Moe35, 64, 32, FC1_BYTES)?;
+        assert_eq!(plan.image_tokens(), 2);
+        assert_eq!(plan.feature_bytes(), 2 * 2048 * 4);
+        assert_eq!(plan.working_set_bytes(), 42_708_992 - 3 * 2 * 4096 * 4);
+        Ok(())
+    }
 
     #[test]
     fn forecast_counts_pixels_retained_rows_and_the_live_merger() -> Result<()> {

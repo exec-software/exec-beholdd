@@ -1,10 +1,10 @@
-//! Text-only, correctness-first gated full attention for `qwen35`.
+//! Gated full attention for Qwen3.5 text and Qwen3.6 hybrid layers.
 //!
 //! The GGUF query projection interleaves `[query, gate]` within each head. Query
 //! and key RMS normalization precede partial split-half RoPE; sigmoid gating is
 //! applied after attention. Text supplies identical positions to every IMRoPE
-//! section, so its rotated prefix is ordinary split-half RoPE. This module does
-//! not claim support for image/video position grids.
+//! section, so its rotated prefix is ordinary split-half RoPE. The Qwen3.6
+//! image layout supplies separate time, row and column coordinates.
 
 use anyhow::{ensure, Context, Result};
 use beholdd_backend::{Device, IncrementalAttentionConfig, RopeLayout};
@@ -155,7 +155,35 @@ impl AttentionState {
         query_norm: &[f32],
         key_norm: &[f32],
     ) -> Result<Vec<f32>> {
+        self.step_with_axes(
+            device,
+            query_gate,
+            key,
+            value,
+            query_norm,
+            key_norm,
+            [self.positions; 3],
+        )
+    }
+
+    // Qwen3.6-35B's [11, 11, 10] layout cycles T/H/W across 32 pairs.
+    // Equal positions preserve ordinary partial RoPE for every dense text profile.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_with_axes(
+        &mut self,
+        device: &dyn Device,
+        query_gate: &[f32],
+        key: &[f32],
+        value: &[f32],
+        query_norm: &[f32],
+        key_norm: &[f32],
+        axes: [usize; 3],
+    ) -> Result<Vec<f32>> {
         let s = self.shape;
+        ensure!(
+            axes.into_iter().all(|x| x <= self.positions),
+            "rotary coordinate exceeds physical position"
+        );
         let (q_width, kv_width) = s.widths()?;
         ensure!(
             self.positions < s.capacity,
@@ -186,8 +214,7 @@ impl AttentionState {
         let mut cos = zeroes(s.rope_dim / 2)?;
         let mut sin = zeroes(s.rope_dim / 2)?;
         for i in 0..cos.len() {
-            let theta =
-                self.positions as f64 * s.rope_base.powf(-2.0 * i as f64 / s.rope_dim as f64);
+            let theta = axes[i % 3] as f64 * s.rope_base.powf(-2.0 * i as f64 / s.rope_dim as f64);
             cos[i] = theta.cos() as f32;
             sin[i] = theta.sin() as f32;
         }
@@ -290,6 +317,36 @@ mod tests {
             assert!((a - b).abs() < 2e-5, "{actual:?} != {expected:?}");
         }
     }
+    #[test]
+    fn visual_axes_rotate_only_the_corresponding_split_half_pairs() -> Result<()> {
+        let shape = AttentionShape {
+            query_heads: 1,
+            kv_heads: 1,
+            head_dim: 8,
+            rope_dim: 6,
+            rope_base: 1.,
+            epsilon: 1e-6,
+            capacity: 2,
+        };
+        let mut state = AttentionState::new(shape, shape.cache_bytes()?)?;
+        let qg = [0.; 16];
+        let k = [1., 1., 1., 0., 0., 0., 1., 1.];
+        let step = |s: &mut AttentionState, axes| {
+            s.step_with_axes(&Cpu, &qg, &k, &[0.; 8], &[1.; 8], &[1.; 8], axes)
+        };
+        // Reject a future coordinate before any KV or position mutation.
+        assert!(step(&mut state, [0, 1, 0]).is_err());
+        assert_eq!(state.positions(), 0);
+        step(&mut state, [0; 3])?;
+        step(&mut state, [0, 1, 0])?;
+        let scale = (5.0_f32 / 8. + shape.epsilon).sqrt().recip();
+        close(
+            &state.keys[8..],
+            &[1., 1_f32.cos(), 1., 0., 1_f32.sin(), 0., 1., 1.].map(|v| v * scale),
+        );
+        Ok(())
+    }
+
     #[test]
     fn interleaved_gates_and_grouped_values_match_two_token_golden() -> Result<()> {
         let mut state = AttentionState::new(shape(), 64)?;
