@@ -1,9 +1,9 @@
 # Native `nemotron_h_moe` plan and fixture provenance
 
-Status: **next architecture, not implemented**. Native beholdd still accepts only the
-exact GGUF architecture tags `qwen3` and `qwen3moe`. The strict dispatcher must continue
-to reject `nemotron_h_moe` until every gate below passes; recognizing the metadata or
-opening the checkpoint is not model support.
+**Super execution remains unsupported.** An offline N0 verifier is available. A staged
+checkpoint and numerical parity evidence are still pending. The dispatcher must reject
+`nemotron_h_moe` until every gate below passes. The separate experimental
+[Nemotron Nano](native-nemotron-nano.md) path uses `nemotron_h` and cannot load Super.
 
 This record freezes the checkpoint identities and the order of work before implementation.
 The immediate parity target is NVIDIA Nemotron 3 Super 120B A12B Q4_K_M. It exercises a
@@ -159,6 +159,40 @@ coherent completion cannot silently become a support claim.
 existing storage policy accepts it without an unsafe override. This gate says nothing
 about architecture execution.
 
+#### Offline staging check
+
+Use a dedicated directory on local solid-state storage containing only the three pinned
+LM Studio shards. Pass the directory as the sole argument to the
+[verifier](../../crates/beholdd-runtime/examples/nemotron_super_verify.rs). For example,
+after staging the files and scheduling the full 86 GB read, run the following from the
+workspace root with the locked dependencies cached locally.
+
+```sh
+cargo run --offline --locked --release -p beholdd-runtime \
+  --example nemotron_super_verify -- /path/to/dedicated-staging-directory
+```
+
+The verifier checks the directory and the three retained Linux file descriptors with
+`require_safe_checkpoint_storage`. There is no override. Missing names, additional entries
+(including hidden temporary files), symlink shards, duplicate file identities and
+incorrect lengths fail before hashing. It hashes each open file in manifest order with
+one reusable 1 MiB buffer and compares its SHA-256 to the digest for that exact name.
+It rechecks the directory entries, path and handle identities, lengths, and modification
+and change timestamps before reporting the revision, per-shard hashes and total size.
+
+Keep the staged directory immutable. The check catches ordinary edits and replacement
+during verification. It cannot prevent a later change or qualify a future reopen. A
+future binder must verify the handles it consumes. This command neither downloads
+weights nor binds GGUF, runs inference, or captures the independent reference in step 3.
+
+The small synthetic fixtures exercise filename, identity, extent, replacement and
+digest checks without reading any model. They test the file checks independently of the
+host's storage class. To run them during qualification, use the following command.
+
+```sh
+cargo test --offline --locked -p beholdd-runtime --example nemotron_super_verify
+```
+
 ### N1 — Strict binder and tensor manifest
 
 Add a separate `nemotron_h_moe` binder. It must validate the architecture's complete
@@ -224,7 +258,5 @@ seam; it is not allowed to replace the CPU/reference correctness gate.
 
 ## Decision line
 
-`nemotron_h_moe` is the next native architecture target. It is **unsupported today**.
-Until all gates pass, Antimatter should continue using its compatible llama.cpp path for
-Nemotron Super, and beholdd must continue returning its explicit unsupported-architecture
-error rather than falling back or publishing a capability.
+Until all gates pass, beholdd must return its explicit unsupported-architecture error
+for `nemotron_h_moe`. The offline staging check grants no runtime capability.
