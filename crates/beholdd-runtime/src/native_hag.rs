@@ -5,6 +5,9 @@
 //! complete token and resets healthy state. Device uncertainty fails closed across
 //! every runtime in this process, including after unload, until process restart.
 
+#[path = "native_checkpoint.rs"]
+pub(super) mod checkpoint;
+
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
@@ -28,6 +31,7 @@ use beholdd_model::qwen3moe::{
 };
 use beholdd_model::QwenModel;
 
+use self::checkpoint::{FileStamp, HASH_CHUNK};
 use super::native_phase::{session_reset, Phase, Recorder};
 use crate::{ExecutionLimits, ModelConfig};
 
@@ -40,6 +44,13 @@ const VOCAB: usize = 151_936;
 const LAYERS: u64 = 28;
 const PACKED_BYTES: u64 = 633_233_408;
 const SOURCE_BYTES: u64 = 633_495_552;
+// Pin the complete qualification artifact, including GGUF metadata and padding.
+// SOURCE_BYTES above measures only tensor payloads consumed by preparation.
+const CHECKPOINT_BYTES: u64 = 639_447_744;
+const CHECKPOINT_SHA256: [u8; 32] = [
+    0xe1, 0x50, 0xed, 0x54, 0x4d, 0xfe, 0x60, 0x16, 0x93, 0x0c, 0x02, 0x6a, 0x93, 0x91, 0x3a, 0x5e,
+    0x31, 0x84, 0x18, 0x1e, 0xbf, 0xe6, 0xab, 0x22, 0x23, 0xae, 0x01, 0xdd, 0x04, 0x91, 0x78, 0x4c,
+];
 const STAGING_BYTES: u64 = 4_456_448;
 const PREPARATION_READS: u64 = 347;
 const LOGIT_BYTES: u64 = VOCAB as u64 * 4;
@@ -112,7 +123,10 @@ fn preparation_staging_bytes(capacity: usize) -> Result<u64> {
     let coefficients = u64::try_from(capacity)?
         .checked_mul(128 * 6)
         .context("HAG coefficient upload staging overflows")?;
-    Ok(model_staging_bytes(capacity)?.max(coefficients))
+    // The checkpoint hash buffer is released before preparation starts.
+    Ok(model_staging_bytes(capacity)?
+        .max(coefficients)
+        .max(HASH_CHUNK as u64))
 }
 
 fn attention_recording_bytes(visible: usize) -> Result<u64> {
@@ -500,17 +514,30 @@ pub(super) fn admit_memory(required: u64, budget: u64, checkpoint_bytes: u64) ->
     )
 }
 
+fn verify_dense_pin(
+    stamp: FileStamp,
+    checkpoint: &Gguf,
+    control: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        stamp.digest(checkpoint, control)? == CHECKPOINT_SHA256,
+        "dense HAG requires the qualified Qwen3-0.6B Q8_0 checkpoint SHA-256"
+    );
+    Ok(())
+}
+
 /// A private direct-read source polls serving control between sequential reads.
 /// Neither successful reads nor cancellation create a checkpoint payload cache.
 struct ControlledSource<'a, 'b> {
-    source: ResidentSource<'a>,
+    checkpoint: &'a Gguf,
+    stamp: FileStamp,
     control: Mutex<&'b mut (dyn FnMut() -> Result<()> + Send)>,
     reads: AtomicU64,
     bytes: AtomicU64,
 }
 impl WeightSource for ControlledSource<'_, '_> {
     fn checkpoint_id(&self) -> CheckpointId {
-        self.source.checkpoint_id()
+        self.checkpoint.checkpoint_id()
     }
     fn load_range(&self, range: &WeightRange, access: WeightAccess) -> Result<ResidentWeight> {
         let mut control = self
@@ -518,8 +545,10 @@ impl WeightSource for ControlledSource<'_, '_> {
             .lock()
             .map_err(|_| anyhow::anyhow!("HAG load control is poisoned"))?;
         control().context("checking HAG control before reading a weight")?;
-        let loaded = self.source.load_range(range, access)?;
+        self.stamp.check_source(self.checkpoint)?;
+        let loaded = ResidentSource::new(self.checkpoint).load_range(range, access)?;
         control().context("checking HAG control after reading a weight")?;
+        self.stamp.check_source(self.checkpoint)?;
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.bytes.fetch_add(range.nbytes(), Ordering::Relaxed);
         Ok(loaded)
@@ -623,24 +652,25 @@ impl HagExecution {
             "HAG queue requires {allocation} bytes, exceeding the configured HAG budget {}",
             hag.memory_budget_bytes
         );
-        let checkpoint_bytes = checkpoint.shards().iter().try_fold(0u64, |sum, path| {
-            let bytes = std::fs::metadata(path)
-                .with_context(|| format!("checking HAG checkpoint file size {}", path.display()))?
-                .len();
-            sum.checked_add(bytes)
-                .context("HAG checkpoint file total overflows")
-        })?;
+        let stamp = FileStamp::single(checkpoint, CHECKPOINT_BYTES)
+            .context("checking the qualified dense Qwen3-0.6B Q8_0 checkpoint")?;
         let required = host_and_device_forecast(
             capacity,
-            checkpoint_bytes,
+            CHECKPOINT_BYTES,
             allocation,
             runtime_headroom_bytes,
             retained_attention_metadata,
         )?;
         phases.emit(Phase::MemoryAdmissionStart);
-        admit_memory(required, memory_budget_bytes, checkpoint_bytes)?;
+        admit_memory(required, memory_budget_bytes, CHECKPOINT_BYTES)?;
         phases.emit(Phase::MemoryAdmissionEnd);
+        // No payload I/O until the full file and device fit. Hash the retained
+        // GGUF handle, then re-sample headroom after the potentially long read.
+        verify_dense_pin(stamp, checkpoint, control)?;
         control().context("checking HAG control before device opening")?;
+        admit_memory(required, memory_budget_bytes, CHECKPOINT_BYTES)?;
+        stamp.check_source(checkpoint)?;
+        require_process_healthy()?;
         let budget = MemoryBudget::new(hag.memory_budget_bytes);
         let mut cleanup = PreparationCleanup {
             budget: &budget,
@@ -653,7 +683,8 @@ impl HagExecution {
             let result: Result<(ResidentDenseModel, Vec<f32>)> = (|| {
                 control().context("checking HAG control before preparation")?;
                 let source = ControlledSource {
-                    source: ResidentSource::new(checkpoint.as_ref()),
+                    checkpoint,
+                    stamp,
                     control: Mutex::new(&mut *control),
                     reads: AtomicU64::new(0),
                     bytes: AtomicU64::new(0),
@@ -722,6 +753,7 @@ impl HagExecution {
         // Cancellation here drops the complete unpublished owner in the explicit
         // model/device order, with the same retained-budget check as normal unload.
         control().context("checking HAG control after preparation")?;
+        stamp.check_source(checkpoint)?;
         phases.emit(Phase::PreparationEnd);
         Ok(owner)
     }
@@ -1015,6 +1047,128 @@ fn greedy_token(logits: &[f32]) -> Result<u32> {
         }
     }
     u32::try_from(best.0).context("HAG selected token does not fit u32")
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    struct Fixture(PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_file(&self.0).ok();
+        }
+    }
+
+    impl Fixture {
+        fn new() -> Result<(Self, Gguf, Vec<u8>)> {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "beholdd-hag-pin-{}-{}.gguf",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut file = std::fs::File::create_new(&path)?;
+            let fixture = Self(path);
+            let mut bytes = b"GGUF".to_vec();
+            bytes.extend(3u32.to_le_bytes());
+            bytes.extend(1u64.to_le_bytes()); // One tensor.
+            bytes.extend(0u64.to_le_bytes()); // No metadata.
+            bytes.extend(1u64.to_le_bytes());
+            bytes.push(b'x');
+            bytes.extend(1u32.to_le_bytes()); // One dimension.
+            bytes.extend(((HASH_CHUNK / 2 + 1) as u64).to_le_bytes());
+            bytes.extend(0u32.to_le_bytes()); // F32.
+            bytes.extend(0u64.to_le_bytes());
+            bytes.resize(64, 0);
+            bytes.resize(64 + 2 * HASH_CHUNK + 4, 7);
+            file.write_all(&bytes)?;
+            drop(file);
+            let checkpoint = Gguf::open(&fixture.0)?;
+            Ok((fixture, checkpoint, bytes))
+        }
+    }
+
+    #[test]
+    fn dense_pin_hashes_the_complete_file_and_stops_on_cancellation() -> Result<()> {
+        let (_fixture, checkpoint, bytes) = Fixture::new()?;
+        assert!(FileStamp::single(&checkpoint, CHECKPOINT_BYTES).is_err());
+        let stamp = FileStamp::single(&checkpoint, bytes.len() as u64)?;
+        let expected: [u8; 32] = Sha256::digest(&bytes).into();
+        assert_eq!(stamp.digest(&checkpoint, &mut || Ok(()))?, expected);
+        let error = verify_dense_pin(stamp, &checkpoint, &mut || Ok(())).unwrap_err();
+        assert!(error.to_string().contains("SHA-256"));
+        let mut polls = 0;
+        let error = stamp
+            .digest(&checkpoint, &mut || {
+                polls += 1;
+                ensure!(polls < 2, "cancelled after first read");
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(polls, 2);
+        assert_eq!(error.to_string(), "cancelled after first read");
+        Ok(())
+    }
+
+    #[test]
+    fn identical_path_replacement_cannot_substitute_an_open_checkpoint() -> Result<()> {
+        let (first, checkpoint, bytes) = Fixture::new()?;
+        let (substitute, _, _) = Fixture::new()?;
+        let stamp = FileStamp::single(&checkpoint, bytes.len() as u64)?;
+        stamp.digest(&checkpoint, &mut || Ok(()))?;
+        std::fs::rename(&substitute.0, &first.0)?;
+        assert!(stamp.check_source(&checkpoint).is_err());
+        assert!(FileStamp::single(&checkpoint, bytes.len() as u64).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn changes_after_a_weight_read_are_refused_before_upload() -> Result<()> {
+        let (fixture, checkpoint, bytes) = Fixture::new()?;
+        let stamp = FileStamp::single(&checkpoint, bytes.len() as u64)?;
+        stamp.digest(&checkpoint, &mut || Ok(()))?;
+        let range = checkpoint.get("x").unwrap().locator().whole_range();
+        let mut polls = 0;
+        let mut control = || -> Result<()> {
+            polls += 1;
+            if polls == 2 {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&fixture.0)?
+                    .set_len(64)?;
+            }
+            Ok(())
+        };
+        let source = ControlledSource {
+            checkpoint: &checkpoint,
+            stamp,
+            control: Mutex::new(&mut control),
+            reads: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+        };
+        let Err(error) = source.load_range(&range, WeightAccess::Cyclic) else {
+            panic!("changed checkpoint supplied an upload");
+        };
+        assert!(error.to_string().contains("changed during preparation"));
+        assert_eq!(source.reads.load(Ordering::Relaxed), 0);
+        assert_eq!(source.bytes.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires BEHOLDD_QWEN3_DENSE_MODEL, reads the full checkpoint without opening DRM"]
+    fn real_dense_qwen3_checkpoint_matches_hag_pin() -> Result<()> {
+        let path = std::env::var_os("BEHOLDD_QWEN3_DENSE_MODEL")
+            .context("set BEHOLDD_QWEN3_DENSE_MODEL to the qualified checkpoint")?;
+        let checkpoint = Gguf::open(PathBuf::from(path))?;
+        let stamp = FileStamp::single(&checkpoint, CHECKPOINT_BYTES)?;
+        verify_dense_pin(stamp, &checkpoint, &mut || Ok(()))
+    }
 }
 
 #[cfg(test)]

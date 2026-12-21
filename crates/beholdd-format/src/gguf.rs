@@ -282,6 +282,16 @@ impl Gguf {
         &self.shards
     }
 
+    /// Current filesystem metadata of the retained handle used for positional reads.
+    /// This does not reopen the shard path, which may now name a different file.
+    pub fn shard_metadata(&self, shard: usize) -> Result<std::fs::Metadata> {
+        self.files
+            .get(shard)
+            .with_context(|| format!("GGUF shard {shard} does not exist"))?
+            .metadata()
+            .with_context(|| format!("reading GGUF shard {shard} file metadata"))
+    }
+
     /// Immutable checkpoint metadata from the first shard.
     pub fn metadata(&self) -> &BTreeMap<String, Value> {
         &self.meta
@@ -923,6 +933,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn shard_metadata_observes_the_open_handle_after_path_replacement() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tmpdir("shard-metadata");
+        let path = dir.join("model.gguf");
+        write_fixture(&path, None);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let original = checkpoint.shard_metadata(0).unwrap();
+        assert!(checkpoint.shard_metadata(1).is_err());
+        std::fs::rename(&path, dir.join("old.gguf")).unwrap();
+        write_fixture(&path, None);
+        let current = checkpoint.shard_metadata(0).unwrap();
+        assert_eq!(current.ino(), original.ino());
+        assert_ne!(current.ino(), std::fs::metadata(&path).unwrap().ino());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -106,10 +106,40 @@ storage reduction below passed fresh C64 live gates; frozen proofs remain separa
 **Both C128 boundary and CLI/TCP gates passed** under the new gate contract below,
 with clean final crash/driver closeout.
 
-Loading remains lazy. Before GPU opening or payload reads, the runtime checks
-source identity, every layer, logical costs, the page-rounded queue charge and a
-conservative combined host/shared-memory forecast. The following figures describe
-the historical C128 layout on the 64-bit host:
+The dense HAG route requires the single 639,447,744-byte Qwen3-0.6B Q8_0
+checkpoint with SHA-256
+`e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c`.
+The configured ID, file name and location can vary. This pin applies only to
+dense HAG execution. CPU serving retains its normal architecture checks, and
+the optional OpenMythos graph has its own checkpoint identity.
+
+Loading remains lazy. Discovery and request planning do not hash weights. On
+the first generation after each load, the runtime checks layer geometry, file
+extent, queue charges and the combined memory forecast before reading payloads.
+It hashes the complete retained GGUF handle, including metadata and padding,
+polling for cancellation around each read of up to 64 KiB. This buffer is
+released before weight staging, so the existing peak staging budget covers it.
+Live memory admission runs again after hashing and before the device opens.
+A mismatch, cancellation or exhausted budget prevents publication.
+
+Keep the source immutable during preparation. The runtime compares the open
+descriptor and the configured path by device, inode, size and timestamps
+around verification, each upload read and completion. These checks detect
+ordinary edits and replacements. They cannot prevent a concurrent writer
+from changing a writable file. Once prepared, the dense graph uses its resident
+weights until unload.
+
+To verify the pinned artifact without opening DRM, pass the path to an
+already available local fixture under the [development guard](development.md).
+
+```sh
+python3 tools/run_dev_guarded.py -- \
+  env BEHOLDD_QWEN3_DENSE_MODEL=/absolute/path/to/Qwen3-0.6B-Q8_0.gguf \
+  cargo test --locked -p beholdd-runtime --features hag-native --lib \
+    real_dense_qwen3_checkpoint_matches_hag_pin -- --ignored
+```
+
+The following figures describe the historical C128 layout on the 64-bit host.
 
 | Requirement | Bytes |
 | --- | ---: |

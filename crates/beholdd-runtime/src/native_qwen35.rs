@@ -6,7 +6,6 @@
 //! host inference operation is greedy selection from a complete finite vocabulary.
 
 use std::ffi::OsStr;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -16,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use beholdd_backend::hag::native_execution::{MemoryBudget, NativeExecutionProfile};
-use beholdd_format::{Gguf, RangeReader};
+use beholdd_format::Gguf;
 use beholdd_model::qwen35::recorded_model::{
     ModelLimits, RecordedQwen35Plan, ResidentQwen35CheckedModel,
 };
@@ -25,6 +24,9 @@ use beholdd_model::qwen3moe::{GenerateOutput, GenerationFinishReason};
 use beholdd_model::Qwen2Tokenizer;
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+use super::native_hag::checkpoint::hash_reader;
+use super::native_hag::checkpoint::{FileStamp, HASH_CHUNK};
 use super::{
     native_hag,
     native_phase::{Phase, Recorder},
@@ -58,40 +60,7 @@ const PROTOCOL_DELIMITERS: [(u32, &str); 4] = [
     (248_068, "<think>"),
     (248_069, "</think>"),
 ];
-const HASH_CHUNK: usize = 65_536;
 const MIN_HEADROOM: u64 = 128 * 1024 * 1024;
-
-/// Detect ordinary replacement/truncation/in-place updates around verification and
-/// each complete token. The deployment must keep the checkpoint immutable while
-/// loaded; a metadata stamp is not protection against an adversarial file writer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    device: u64,
-    inode: u64,
-    bytes: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
-impl FileStamp {
-    fn read(path: &Path) -> Result<Self> {
-        let m = std::fs::metadata(path).context("reading pinned checkpoint identity")?;
-        ensure!(m.is_file(), "OpenMythos checkpoint is not a regular file");
-        Ok(Self {
-            device: m.dev(),
-            inode: m.ino(),
-            bytes: m.len(),
-            modified: (m.mtime(), m.mtime_nsec()),
-            changed: (m.ctime(), m.ctime_nsec()),
-        })
-    }
-    fn unchanged(self, path: &Path) -> Result<()> {
-        ensure!(
-            Self::read(path)? == self,
-            "pinned OpenMythos checkpoint changed; unload it"
-        );
-        Ok(())
-    }
-}
 
 fn verify_tokenizer(tokenizer: &Qwen2Tokenizer) -> Result<()> {
     ensure!(
@@ -147,29 +116,6 @@ pub(super) fn output_bytes(
     decode(token, false)
 }
 
-// Generic reader seam tests bounded reads, cancellation and digest completeness
-// without opening a checkpoint or trusting a filename/sidecar hash assertion.
-fn hash_reader(
-    bytes: u64,
-    mut read: impl FnMut(u64, &mut [u8]) -> Result<()>,
-    control: &mut dyn FnMut() -> Result<()>,
-) -> Result<[u8; 32]> {
-    ensure!(bytes > 0, "empty pinned checkpoint");
-    let mut buffer = vec![0u8; HASH_CHUNK];
-    let mut hasher = Sha256::new();
-    let mut offset = 0u64;
-    while offset < bytes {
-        control()?;
-        let n = usize::try_from((bytes - offset).min(HASH_CHUNK as u64))?;
-        read(offset, &mut buffer[..n])?;
-        control()?;
-        hasher.update(&buffer[..n]);
-        offset += n as u64;
-    }
-    control()?;
-    Ok(hasher.finalize().into())
-}
-
 fn require_pinned_digest(digest: [u8; 32]) -> Result<()> {
     ensure!(
         digest == CHECKPOINT_SHA256,
@@ -218,16 +164,9 @@ impl HagQwen35Execution {
             .context("missing explicit OpenMythos profile")?;
         control()?;
         verify_tokenizer(tokenizer)?;
-        ensure!(
-            checkpoint.shard_count() == 1 && checkpoint.shard_len(0) == Some(CHECKPOINT_BYTES),
-            "OpenMythos requires the exact single-file Q4_K checkpoint extent"
-        );
+        let checkpoint_stamp = FileStamp::single(checkpoint, CHECKPOINT_BYTES)
+            .context("checking the pinned OpenMythos Q4_K checkpoint")?;
         let checkpoint_path = checkpoint.shards()[0].clone();
-        let checkpoint_stamp = FileStamp::read(&checkpoint_path)?;
-        ensure!(
-            checkpoint_stamp.bytes == CHECKPOINT_BYTES,
-            "OpenMythos path extent changed"
-        );
         let binding = Binding::load(checkpoint)?;
         let c = binding.config();
         ensure!(
@@ -292,15 +231,7 @@ impl HagQwen35Execution {
         phases.emit(Phase::MemoryAdmissionEnd);
         // Hash the SAME retained GGUF handles later used for all packed reads.
         // No payload bytes are touched before full-file/process/device admission.
-        let digest = hash_reader(
-            CHECKPOINT_BYTES,
-            |offset, buffer| {
-                checkpoint.read_range_into(0, offset..offset + buffer.len() as u64, buffer)
-            },
-            control,
-        )?;
-        require_pinned_digest(digest)?;
-        checkpoint_stamp.unchanged(&checkpoint_path)?;
+        require_pinned_digest(checkpoint_stamp.digest(checkpoint, control)?)?;
         control()?;
         // Re-sample live admission after potentially long disk/hash work.
         native_hag::admit_memory(
@@ -308,6 +239,7 @@ impl HagQwen35Execution {
             process_budget,
             admission.source_file_bytes,
         )?;
+        checkpoint_stamp.check_source(checkpoint)?;
         phases.emit(Phase::DeviceOpenStart);
         let resident = plan.open_checked(
             &hag.device,
@@ -334,8 +266,8 @@ impl HagQwen35Execution {
             capacity: hag.context_capacity,
             cleanup_timeout: Duration::from_millis(profile.cleanup_timeout_ms),
         };
-        owner.checkpoint_stamp.unchanged(&owner.checkpoint_path)?;
         control()?;
+        owner.checkpoint_stamp.check_source(checkpoint)?;
         phases.emit(Phase::PreparationEnd);
         Ok(owner)
     }

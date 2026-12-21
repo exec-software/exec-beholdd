@@ -6,9 +6,9 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-hag-native = ["beholdd-backend/hag-native"]
+hag-native = ["beholdd-backend/hag-native", "dep:sha2"]
 # Explicitly isolated until the complete pinned graph and lifecycle gates pass.
-hag-openmythos = ["hag-native", "beholdd-model/hag-native", "dep:sha2"]
+hag-openmythos = ["hag-native", "beholdd-model/hag-native"]
 test-fault-injection = ["beholdd-memory/test-fault-injection"]
 
 [dependencies]
