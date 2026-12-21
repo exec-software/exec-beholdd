@@ -1,5 +1,7 @@
 //! Inspect an 8B Qwen3-VL GGUF pair without opening a GPU. The default path
-//! reads headers only. --check-head also rehearses the packed output projection
+//! reads headers only, reporting the original Qwen35Probe operator subset
+//! and the separate Qwen3VlProbe streamed text plan. --check-head still
+//! rehearses only the packed output projection
 //! with CPU command submission, then checks each logit via a separate row walk.
 //!
 //! cargo run -p beholdd-model --release --features hag-native \
@@ -19,6 +21,7 @@ use beholdd_model::{
         recorded_weights::PackedRowPlan,
         weights::{self, ReadLimits},
     },
+    qwen3vl_body::{BodyCost, TextPlan},
     qwen3vl_head::{HeadPlan, HeadSchedule},
     qwen3vl_vision::Qwen3VlProjector,
     QwenModel,
@@ -160,6 +163,118 @@ fn queue_cost(_: &HeadPlan, _: HeadSchedule) -> Result<Value> {
     Ok(json!({"unavailable": "build on Linux with --features hag-native for the queue charge"}))
 }
 
+#[cfg(all(target_os = "linux", feature = "hag-native"))]
+fn streamed_queue_cost(plan: &TextPlan) -> Result<Value> {
+    use beholdd_backend::hag::native_execution::NativeExecutionProfile;
+    let (config, recording) = plan.hag_requirements()?;
+    Ok(json!({
+        "weight_arena_bytes": config.weight_capacity_bytes,
+        "tensor_arena_bytes": config.tensor_capacity_bytes,
+        "auxiliary_arena_bytes": config.auxiliary_capacity_bytes,
+        "page_rounded_gpu_charge_bytes": config.allocation_bytes_for_profile(NativeExecutionProfile::Qwen3VlProbe)?,
+        "host_recording_metadata_estimate_bytes": recording.host_bytes()?,
+    }))
+}
+
+#[cfg(not(all(target_os = "linux", feature = "hag-native")))]
+fn streamed_queue_cost(_: &TextPlan) -> Result<Value> {
+    Ok(json!({"unavailable": "build on Linux with --features hag-native for the queue charge"}))
+}
+
+// Each command loads one packed tile, submits it once and waits for retirement.
+// Body projections zero their temporary views then write input and sentinel.
+// The persistent head views are zeroed only once, outside per-position costs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+struct Traffic {
+    packed_read_and_upload_bytes: u64,
+    fenced_dispatches: u64,
+    host_write_bytes: u64,
+    host_read_bytes: u64,
+}
+
+impl Traffic {
+    fn body(cost: BodyCost) -> Self {
+        Self {
+            packed_read_and_upload_bytes: cost.packed_bytes,
+            fenced_dispatches: cost.tiles,
+            host_write_bytes: cost.packed_bytes + 2 * cost.allocated_bytes,
+            host_read_bytes: cost.readback_bytes,
+        }
+    }
+
+    fn head(rows: &PackedRowPlan) -> Result<Self> {
+        let packed = rows.row_range(0..rows.rows())?.nbytes();
+        Ok(Self {
+            packed_read_and_upload_bytes: packed,
+            fenced_dispatches: rows.rows().div_ceil(rows.tile_rows()) as u64,
+            host_write_bytes: packed + 4 * (rows.rows() + rows.cols()) as u64,
+            host_read_bytes: 4 * rows.rows() as u64,
+        })
+    }
+
+    fn plus(self, other: Self) -> Self {
+        Self {
+            packed_read_and_upload_bytes: self.packed_read_and_upload_bytes
+                + other.packed_read_and_upload_bytes,
+            fenced_dispatches: self.fenced_dispatches + other.fenced_dispatches,
+            host_write_bytes: self.host_write_bytes + other.host_write_bytes,
+            host_read_bytes: self.host_read_bytes + other.host_read_bytes,
+        }
+    }
+}
+
+fn streamed_text(model: &QwenModel, text: &Gguf, inventory: &Coverage) -> Result<Value> {
+    // The isolated head remains inspectable even on an unrecognized body.
+    let plan = match TextPlan::bind(model, text) {
+        Ok(plan) => plan,
+        Err(error) => {
+            return Ok(json!({"profile": "Qwen3VlProbe", "unavailable": error.to_string()}))
+        }
+    };
+    let head = HeadPlan::bind(model, text)?;
+    let memory = plan.memory();
+    let body = Traffic::body(plan.body_cost());
+    let logits = Traffic::head(head.geometry())?;
+    let total = body.plus(logits);
+    let mut formats = BTreeMap::new();
+    for name in ["Q4_K", "Q5_K", "Q6_K", "IQ4_XS"] {
+        let encoding = inventory
+            .by_encoding
+            .get(name)
+            .with_context(|| format!("missing streamed text encoding {name}"))?;
+        formats.insert(name, encoding);
+    }
+    let matrices = formats.values().map(|e| e.tensors).sum::<usize>();
+    let packed = formats.values().map(|e| e.payload_bytes).sum::<u64>();
+    let embedding = text.get("token_embd.weight").context("missing embedding")?;
+    let row_bytes = PackedRowPlan::new(embedding, LIMITS)?
+        .row_range(0..1)?
+        .nbytes();
+    ensure!(
+        matrices == 254
+            && packed
+                .checked_sub(embedding.nbytes())
+                .and_then(|n| n.checked_add(row_bytes))
+                == Some(total.packed_read_and_upload_bytes),
+        "streamed text plan and packed matrix inventory disagree"
+    );
+    Ok(json!({
+        "profile": "Qwen3VlProbe", "gpu_qualified": false, "full_graph_available": false,
+        "matrix_tensors": matrices, "matrix_payload_bytes": packed, "by_encoding": formats,
+        "schedule": "One streamed tile per fenced submission. The embedding transfers one selected row.",
+        "selected_embedding_bytes": row_bytes,
+        "persistent_head_initialization_bytes": head.memory(HeadSchedule::Streamed).tensor_bytes,
+        "per_evaluated_position": body, "extra_per_sampled_row": logits,
+        "position_with_logits": total,
+        "peak_source_read_bytes": memory.source_tile_bytes,
+        "peak_host_row_bytes": memory.host_row_bytes,
+        "peak_packed_bytes": memory.packed_bytes,
+        "peak_tensor_bytes": memory.tensor_bytes,
+        "streamed_queue": streamed_queue_cost(&plan)?,
+        "cpu_operations": "Normalization, rotary positions, attention, KV, SwiGLU, residuals and sampling.",
+    }))
+}
+
 fn matching(actual: &[f32], expected: &[f32]) -> bool {
     actual.len() == expected.len()
         && actual
@@ -274,6 +389,7 @@ fn report(text: &Gguf, projector: &Gguf, check: bool) -> Result<Value> {
             && vision.payload_bytes == encoder.weight_bytes(),
         "manifest accounting mismatch"
     );
+    let streamed = streamed_text(&model, text, &language)?;
     let dense_denial = model
         .dense_model_plan_on_demand(2048, 512)
         .err()
@@ -309,13 +425,14 @@ fn report(text: &Gguf, projector: &Gguf, check: bool) -> Result<Value> {
         "schema": 1, "gpu_opened": false, "gpu_qualified": false,
         "full_graph_available": false,
         "resident_dense_plan_refusal": dense_denial.to_string(),
-        "scope": "Qwen35Probe matrix and row geometry only. Counts describe one language position with logits. No model serving or CPU fallback.",
+        "scope": "Language eligibility counts and the isolated head use Qwen35Probe. The separate streamed_text plan uses Qwen3VlProbe. Neither profile enables serving.",
         "graph_gaps": [
             "DenseQwen3 uses a separate BF16/Q8_0 library and a tied Q8_0 vocabulary graph.",
-            "The language graph needs mixed quantization, 12288-wide FFN slicing, DeepStack injection and multimodal rotary positions.",
+            "The streamed plan keeps nonlinear operations and sequence state on CPU. Image-conditioned input needs DeepStack injection and multimodal rotary positions.",
             "The projector needs F16 patch and affine projections, positional interpolation, LayerNorm, GELU and bidirectional attention."
         ],
-        "memory_scope": "Queue figures cover the isolated output head, one alternative at a time. Host buffers, file cache, process and driver overhead and all other operators require separate budgets.",
+        "memory_scope": "Queue estimates describe separate alternatives. Host buffers, file cache, process and driver overhead require separate budgets.",
+        "streamed_text": streamed,
         "language": language, "vision": vision, "first_offload_target": target,
     }))
 }
@@ -412,7 +529,30 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_quantizers_and_f16_are_never_counted_as_packed_tiles() -> Result<()> {
+    fn body_cost_includes_lookup_and_only_sampled_positions_add_a_head() -> Result<()> {
+        let gguf = fixture("output.weight", 14, 513)?;
+        let rows = PackedRowPlan::new(gguf.get("output.weight").unwrap(), LIMITS)?;
+        let lookup = Traffic::body(BodyCost {
+            packed_bytes: 144,
+            tiles: 1,
+            allocated_bytes: 1024,
+            readback_bytes: 1024,
+        });
+        let combined = lookup.plus(Traffic::head(&rows)?);
+        // One selected embedding row, one full head tile and a one-row tail.
+        assert_eq!(lookup.fenced_dispatches, 1);
+        assert_eq!(combined.fenced_dispatches, 3);
+        assert_eq!(combined.packed_read_and_upload_bytes, 144 + 513 * 210);
+        assert_eq!(
+            combined.host_write_bytes,
+            144 + 2048 + 513 * 210 + 4 * (256 + 513)
+        );
+        assert_eq!(combined.host_read_bytes, 1024 + 4 * 513);
+        Ok(())
+    }
+
+    #[test]
+    fn qwen35_eligibility_still_excludes_additional_formats_and_f16() -> Result<()> {
         for (kind, vision) in [(13, false), (23, false), (1, true)] {
             let gguf = fixture("matrix", kind, 1)?;
             let report = inventory(&gguf, vision)?;
