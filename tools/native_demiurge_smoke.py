@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Compare native Demiurge HTTP output with a trusted local CPU worker setup.
+"""Verify native Demiurge HTTP output against recorded or live reference bytes.
 
-Run under the development supervisor. Only --python needs PyTorch and PyYAML.
+Use --checkpoint-dir with only the standard library and the original weights.
+The optional live --python comparison needs PyTorch and PyYAML.
 The reference worker imports the implementation named by --config. The native
 server runs separately with an empty PATH and a disposable configuration.
 """
@@ -27,15 +28,41 @@ SHORT = ("Once upon a time", 8)
 ROLLOVER = ("é" + " ".join(f"line{i}" for i in range(100))[-511:], 2)
 
 
+def native_entry(entry, checkpoint):
+    return {
+        "id": entry["id"], "path": os.fspath(checkpoint), "execution_backend": "cpu",
+        "weight_mode": "resident", "fit_policy": "exact", "memory_budget_bytes": 256 * 1024**2,
+        "demiurge": {"display_name": entry["display_name"], "sha256": entry["sha256"],
+                     "max_output_bytes": entry.get("max_output_bytes", 320)},
+    }
+
+
+def read_fixtures():
+    return json.loads(Path(__file__).with_name("demiurge-fixtures.json").read_text(encoding="utf-8"))
+
+
+def recorded_outputs(directory):
+    records = read_fixtures()
+    fixtures = []
+    matrix = (records["prompt"], 16)
+    for entry in records["models"]:
+        checkpoint = (directory / (entry["sha256"] + ".pt")).resolve(strict=True)
+        expected = {SHORT: entry["short"].encode(), matrix: entry["matrix"].encode()}
+        if "rollover" in entry:
+            expected[ROLLOVER] = entry["rollover"].encode()
+        cpu.require(all(len(reply) == length for (_, length), reply in expected.items()),
+                    "recorded byte lengths differ")
+        fixtures.append((native_entry(entry, checkpoint), expected))
+    cpu.require(len(fixtures) == 3 and len({data[matrix] for _, data in fixtures}) == 3,
+                "recorded Matrix continuations must identify three distinct models")
+    return fixtures
+
+
 def reference_outputs(python, root, entry, cases, env):
     entry = {"max_output_bytes": 320, **entry}
     checkpoint = (root / entry["checkpoint"]).resolve(strict=True)
     implementation = (root / entry["implementation"]).resolve(strict=True)
-    model = {
-        "id": entry["id"], "path": os.fspath(checkpoint), "execution_backend": "cpu",
-        "weight_mode": "resident", "fit_policy": "exact", "memory_budget_bytes": 256 * 1024**2,
-        "demiurge": {key: entry[key] for key in ("display_name", "sha256", "max_output_bytes")},
-    }
+    model = native_entry(entry, checkpoint)
     cpu.require(all(limit <= entry["max_output_bytes"] for _, limit in cases),
                 "reference profile caps output below the smoke request")
     payload = "".join(json.dumps({"prompt": list(prompt.encode()[-WINDOW:]), "max_bytes": limit})
@@ -84,9 +111,23 @@ def references(python, config):
         ).stdout)
         cpu.require(entries and len({entry["id"] for entry in entries}) == len(entries),
                     "expected nonempty byte_models with distinct IDs")
-        return [reference_outputs(python, config.parent, entry,
-                                  [SHORT, ROLLOVER] if i == 0 else [SHORT], env)
-                for i, entry in enumerate(entries)]
+        records = read_fixtures()
+        pinned = {item["sha256"]: item for item in records["models"]}
+        matrix = (records["prompt"], 16)
+        fixtures = []
+        for i, entry in enumerate(entries):
+            cases = [SHORT, matrix]
+            if i == 0:
+                cases.append(ROLLOVER)
+            model, expected = reference_outputs(python, config.parent, entry, cases, env)
+            frozen = pinned.get(entry["sha256"])
+            if frozen:
+                for case, key in [(SHORT, "short"), (matrix, "matrix"), (ROLLOVER, "rollover")]:
+                    if case in expected and key in frozen:
+                        cpu.require(expected[case] == frozen[key].encode(),
+                                    f"{entry['id']} live reference changed for {key}")
+            fixtures.append((model, expected))
+        return fixtures
 
 
 def check_completion(port, model, case, expected, *, chat=False, stream=False):
@@ -111,14 +152,13 @@ def check_completion(port, model, case, expected, *, chat=False, stream=False):
     count = min(WINDOW, len(prompt.encode()))
     usage = {"prompt_tokens": count, "completion_tokens": limit, "total_tokens": count + limit}
     cpu.require(text.encode("utf-8") == expected,
-                f"{label}: native {text!r} differs from worker {expected!r}")
+                f"{label}: native {text!r} differs from reference {expected!r}")
     cpu.require(all(chunk["model"] == model for chunk in chunks) and
                 choices[-1]["finish_reason"] == "length" and chunks[-1]["usage"] == usage,
                 f"{label}: unexpected model, finish reason or byte usage: {chunks[-1]}")
 
 
-def run(binary, python, config):
-    fixtures = references(python, config)
+def run(binary, fixtures):
     models = [model for model, _ in fixtures]
     bad = {**models[0], "id": "wrong-pin", "demiurge": {**models[0]["demiurge"], "sha256": "0" * 64}}
     routes = [*models, bad]
@@ -144,13 +184,15 @@ def run(binary, python, config):
         cpu.check_registry(port, tasks)
         for model, outputs in fixtures:
             name = model["id"]
-            for chat in (False, True):
-                for stream in (False, True):
-                    check_completion(port, name, SHORT, outputs[SHORT], chat=chat, stream=stream)
-            if ROLLOVER in outputs:
-                check_completion(port, name, ROLLOVER, outputs[ROLLOVER])
+            for case, expected in outputs.items():
+                if case == ROLLOVER:
+                    check_completion(port, name, case, expected)
+                    continue
+                for chat in (False, True):
+                    for stream in (False, True):
+                        check_completion(port, name, case, expected, chat=chat, stream=stream)
             cpu.check_registry(port, tasks, name)
-            print(f"PASS: {name} CPU worker vs native raw and Chat JSON/SSE", flush=True)
+            print(f"PASS: {name} native raw and Chat JSON/SSE match reference bytes", flush=True)
         cpu.request(port, f"/v1/models/{models[-1]['id']}/unload", {})
         cpu.check_registry(port, tasks)
     print("PASS: empty PATH, SHA rejection, byte window rollover, residency, unload, SIGTERM")
@@ -159,7 +201,13 @@ def run(binary, python, config):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--python", type=Path, required=True)
-    parser.add_argument("--config", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--checkpoint-dir", type=Path, help="directory of recorded <sha256>.pt files")
+    mode.add_argument("--config", type=Path, help="trusted legacy YAML for a live worker comparison")
+    parser.add_argument("--python", type=Path, help="reference worker interpreter for --config")
     args = parser.parse_args()
-    run(args.binary, args.python, args.config)
+    if bool(args.config) != bool(args.python):
+        parser.error("--config and --python must be supplied together")
+    fixtures = (recorded_outputs(args.checkpoint_dir) if args.checkpoint_dir
+                else references(args.python, args.config))
+    run(args.binary, fixtures)
