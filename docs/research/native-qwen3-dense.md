@@ -26,8 +26,9 @@ shapes, missing tensors, and extra tensors fail before payload execution. The
 Weight-fit accounting includes every encoded tensor in the checkpoint total and the
 checked sum of dense gate/up/down bytes as one concurrent live cohort. Each matrix is
 loaded once and retained across a multi-position prefill instead of being reread for
-every prompt token. CPU matvec calls remain sequential, so dequantization scratch is the
-largest individual matrix, not the sum of all three. Decode-buffer accounting includes
+every prompt token. The original CPU forecast reserved scratch for the largest individual matrix.
+The current packed row kernels bound decoded weight scratch to one block per
+worker without changing the live encoded cohort. Decode-buffer accounting includes
 the dense gate and up scratch vectors. This is deliberately different from the routed
 branch, whose largest live request is one expert slab rather than its aggregate expert
 tensor.

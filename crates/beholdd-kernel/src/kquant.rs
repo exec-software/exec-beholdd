@@ -28,6 +28,27 @@ use beholdd_core::f16_to_f32;
 /// Elements per K-block. Every `*_K` format uses 256.
 pub const QK_K: usize = 256;
 
+// Decode exactly one K block at a time. Carry the accumulator across block
+// boundaries to preserve the reference reduction order, including signed zero.
+#[inline]
+fn dot_k(src: &[u8], x: &[f32], block_bytes: usize, decode: impl Fn(&[u8], &mut [f32])) -> f32 {
+    assert_eq!(x.len() % QK_K, 0, "input must be whole blocks");
+    assert_eq!(
+        src.len(),
+        x.len() / QK_K * block_bytes,
+        "invalid packed K row"
+    );
+    let mut scratch = [0.0; QK_K];
+    let mut acc = 0.0f32;
+    for (block, input) in src.chunks_exact(block_bytes).zip(x.chunks_exact(QK_K)) {
+        decode(block, &mut scratch);
+        for (&w, &v) in scratch.iter().zip(input) {
+            acc += w * v;
+        }
+    }
+    acc
+}
+
 /// Q8_0: `f16` scale then 32 `i8` quants. 34 bytes per 32 elements.
 pub mod q8_0 {
     use super::*;
@@ -103,6 +124,11 @@ pub mod q6_k {
     pub const ELEMS: usize = QK_K;
     /// Bytes per block.
     pub const BYTES: usize = 128 + 64 + 16 + 2;
+
+    /// Dot one packed Q6_K row with an activation using one block of scratch.
+    pub fn dot(src: &[u8], x: &[f32]) -> f32 {
+        dot_k(src, x, BYTES, dequant)
+    }
 
     /// Dequantise `blocks` worth of Q6_K into `out`.
     ///
@@ -207,6 +233,11 @@ pub mod q4_k {
     /// Bytes per block.
     pub const BYTES: usize = 2 + 2 + 12 + 128;
 
+    /// Dot one packed Q4_K row with an activation using one block of scratch.
+    pub fn dot(src: &[u8], x: &[f32]) -> f32 {
+        dot_k(src, x, BYTES, dequant)
+    }
+
     /// Dequantise `blocks` worth of Q4_K into `out`.
     pub fn dequant(src: &[u8], out: &mut [f32]) {
         assert_eq!(out.len() % ELEMS, 0, "output must be whole blocks");
@@ -265,6 +296,11 @@ pub mod q5_k {
     pub const ELEMS: usize = QK_K;
     /// Bytes per block.
     pub const BYTES: usize = 2 + 2 + 12 + 32 + 128;
+
+    /// Dot one packed Q5_K row with an activation using one block of scratch.
+    pub fn dot(src: &[u8], x: &[f32]) -> f32 {
+        dot_k(src, x, BYTES, dequant)
+    }
 
     /// Dequantise `blocks` worth of Q5_K into `out`.
     pub fn dequant(src: &[u8], out: &mut [f32]) {

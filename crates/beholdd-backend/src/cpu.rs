@@ -13,7 +13,7 @@
 //! The row-parallel matvec below is the first real use of this crate's own answer to
 //! that measurement. A weight's rows are an embarrassingly parallel axis: row `r` writes
 //! only `y[r]`, from a self-contained dot product over `x` and row `r` of the
-//! dequantised scratch, so splitting the row range across `std::thread::scope` workers
+//! encoded weight, so splitting the row range across `std::thread::scope` workers
 //! changes which thread performs a row's arithmetic and nothing about the arithmetic
 //! itself. `worker_count` is the one place that decides whether a call is worth a
 //! fork/join at all, using `beholdd_kernel::vecops::Granularity::worth_parallelising` —
@@ -21,8 +21,7 @@
 //!
 //! Still not here: a persistent worker pool (each call spawns and joins fresh
 //! `std::thread::scope` workers; see `examples/bench_matvec_threads.rs` for whether that
-//! overhead matters at real call volumes), fused packed kernels for the remaining K
-//! formats, and parallelism across the routed-expert loop in
+//! overhead matters at real call volumes) and parallelism across the routed-expert loop in
 //! `beholdd-model` (that axis needs a fixed-order, thread-completion-independent
 //! reduction into a shared accumulator, which row-splitting does not need).
 //!
@@ -50,7 +49,7 @@ impl Cpu {
 
     /// Validate a packed weight's complete row geometry and return its element count.
     ///
-    /// This check precedes both fused packed kernels and fallback scratch allocation, so
+    /// This check precedes the packed row kernels, so
     /// malformed public weights fail before touching output or reserving memory.
     fn validate_storage(&self, w: &Weight<'_>) -> Result<usize, DeviceError> {
         let n = w.rows.checked_mul(w.cols).ok_or_else(|| {
@@ -67,8 +66,8 @@ impl Cpu {
                  {block_elements}-element blocks",
                 w.rows,
                 w.cols,
-                w.cols,
-                w.kind.name()
+                w.kind.name(),
+                w.cols
             )));
         }
         let blocks_per_row = w.cols / block_elements;
@@ -171,6 +170,12 @@ impl Cpu {
     /// a speedup this measurement already shows to be marginal past 8.
     const MAX_WORKER_THREADS: usize = 8;
 
+    /// Upper bound for simultaneously decoded matvec weights across production
+    /// workers. Every supported GGUF row kernel uses at most one 256-value block
+    /// of decoded scratch. General thread stacks are covered by runtime headroom.
+    pub const MATVEC_SCRATCH_BYTES: u64 =
+        (Self::MAX_WORKER_THREADS * kquant::QK_K * std::mem::size_of::<f32>()) as u64;
+
     /// How many worker threads a row-parallel matvec over `rows x cols` should use.
     ///
     /// Returns 1 -- run on the calling thread, spawn nothing -- unless the call clears
@@ -203,6 +208,7 @@ impl Cpu {
     /// The one place this arithmetic is written. The sequential call and every threaded
     /// chunk in [`Cpu::dot_rows`] run this exact function over whatever contiguous row
     /// range they were given.
+    #[cfg(test)]
     fn dot_row_range(
         y: &mut [f32],
         x: &[f32],
@@ -237,6 +243,7 @@ impl Cpu {
     /// y[row]-before)`; `threads` does not appear in that function. That is the whole
     /// bit-exactness argument, and it is checked, not just asserted, by the
     /// `row_parallel_matvec_*` tests below and by `examples/bench_matvec_threads.rs`.
+    #[cfg(test)]
     fn dot_rows(
         y: &mut [f32],
         x: &[f32],
@@ -379,10 +386,8 @@ impl Cpu {
             )));
         }
 
-        // Validate the packed span before either taking a fused path or reserving the
-        // fallback f32 scratch. A malformed public `Weight` must not turn a three-byte
-        // input into a multi-gigabyte allocation.
-        let weight_len = self.validate_storage(w)?;
+        // Reject malformed public spans before any write or thread creation.
+        self.validate_storage(w)?;
 
         // A rows-by-zero matrix is a valid empty reduction in the established CPU
         // contract. Handle it before packed row chunking: `chunks_exact(0)` panics,
@@ -401,54 +406,37 @@ impl Cpu {
 
         // Use block-sized decode scratch instead of expanding a whole expert matrix.
         // All packed kernels reduce in reference order, independent of worker count.
-        let dot: Option<fn(&[u8], &[f32]) -> f32> = match w.kind.0 {
-            2 => Some(kquant::q4_0::dot),
-            3 => Some(kquant::q4_1::dot),
-            6 => Some(kquant::q5_0::dot),
-            7 => Some(kquant::q5_1::dot),
-            8 => Some(kquant::q8_0::dot),
-            17 => Some(iquant::iq2_xs::dot),
-            18 => Some(iquant::iq3_xxs::dot),
-            21 => Some(iquant::iq3_s::dot),
-            23 => Some(iquant::iq4_xs::dot),
-            30 => Some(|row, x| bf16::dot_bytes(x, row)),
-            _ => None,
+        let dot: fn(&[u8], &[f32]) -> f32 = match w.kind.0 {
+            0 => |row, x| {
+                row.chunks_exact(4).zip(x).fold(0.0, |sum, (bytes, x)| {
+                    sum + f32::from_le_bytes(bytes.try_into().unwrap()) * x
+                })
+            },
+            1 => |row, x| {
+                row.chunks_exact(2).zip(x).fold(0.0, |sum, (bytes, x)| {
+                    sum + beholdd_core::f16_to_f32(u16::from_le_bytes(bytes.try_into().unwrap()))
+                        * x
+                })
+            },
+            2 => kquant::q4_0::dot,
+            3 => kquant::q4_1::dot,
+            6 => kquant::q5_0::dot,
+            7 => kquant::q5_1::dot,
+            8 => kquant::q8_0::dot,
+            12 => kquant::q4_k::dot,
+            13 => kquant::q5_k::dot,
+            14 => kquant::q6_k::dot,
+            17 => iquant::iq2_xs::dot,
+            18 => iquant::iq3_xxs::dot,
+            21 => iquant::iq3_s::dot,
+            23 => iquant::iq4_xs::dot,
+            30 => |row, x| bf16::dot_bytes(x, row),
+            _ => return Err(self.unsupported(w)),
         };
-        if let Some(dot) = dot {
-            if w.rows > 0 {
-                let row_bytes = w.bytes.len() / w.rows;
-                Self::packed_dot_rows(y, x, w.bytes, row_bytes, scale, accumulate, threads, dot);
-            }
-            return Ok(());
+        if w.rows > 0 {
+            let row_bytes = w.bytes.len() / w.rows;
+            Self::packed_dot_rows(y, x, w.bytes, row_bytes, scale, accumulate, threads, dot);
         }
-
-        // DEQUANTISE-THEN-MULTIPLY for the remaining GGUF block formats.
-        //
-        // The packed-byte kernels (mxfp4, fp8, bf16) never materialise a float matrix,
-        // which is the entire reason a streamed expert stays 12.6 MB instead of 100 MB.
-        // They cannot be used here yet because they take the scale grid as a separate
-        // argument, which is how SAFETENSORS stores it; GGUF interleaves scales into
-        // each block of the row. Wiring them up means either a GGUF-shaped kernel or a
-        // repack at load, and choosing between those before there is a forward pass to
-        // measure is exactly the guess this project avoids.
-        let scratch_bytes = weight_len
-            .checked_mul(std::mem::size_of::<f32>())
-            .ok_or_else(|| {
-                DeviceError::Shape(format!(
-                    "f32 scratch byte count overflows for {}x{}",
-                    w.rows, w.cols
-                ))
-            })?;
-        let mut tmp = Vec::new();
-        tmp.try_reserve_exact(weight_len)
-            .map_err(|_| DeviceError::Allocation {
-                device: self.name(),
-                bytes: scratch_bytes,
-                purpose: "dequantized weight scratch",
-            })?;
-        tmp.resize(weight_len, 0.0f32);
-        self.dequant(w, &mut tmp)?;
-        Self::dot_rows(y, x, &tmp, w.cols, scale, accumulate, threads);
         Ok(())
     }
 }
@@ -877,8 +865,8 @@ impl Cpu {
 /// Keep the direct-kernel paths referenced so they cannot rot unnoticed.
 ///
 /// `mxfp4`, `fp8` and `bf16` matvecs consume packed bytes without materialising a float
-/// matrix. GGUF Q8_0 and BF16 now have fused row kernels above; other K formats still
-/// take the dequantise-then-dot fallback.
+/// matrix. Supported GGUF matvecs use packed rows, with one decoded block of
+/// workspace for Q4_K, Q5_K and Q6_K.
 #[allow(dead_code)]
 fn direct_kernels_are_live() {
     let _ = mxfp4::matvec;
@@ -993,7 +981,7 @@ mod tests {
     #[test]
     fn fused_packed_matvecs_preserve_zero_width_reductions_without_panicking() {
         let cpu = Cpu::new();
-        for kind in [GgmlType(8), GgmlType(30)] {
+        for kind in [0, 1, 8, 12, 13, 14, 30].map(GgmlType) {
             let weight = Weight {
                 bytes: &[],
                 kind,
@@ -1217,6 +1205,63 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn packed_k_and_float_rows_match_full_reference_bitwise() {
+        let cpu = Cpu::new();
+        let rows = 9;
+        for id in [0, 1, 12, 13, 14] {
+            let (elems, stride) = kquant::block_geometry(id).unwrap();
+            let cols = if id <= 1 { 521 } else { 3 * elems };
+            let x: Vec<_> = (0..cols)
+                .map(|i| ((i * 251 % 317) as f32 - 90.0) / 237.0)
+                .collect();
+            let mut src = vec![0u8; rows * (cols / elems) * stride];
+            for (i, block) in src.chunks_exact_mut(stride).enumerate() {
+                for (k, b) in block.iter_mut().enumerate() {
+                    *b = (i * 37 + k * 199 + 153) as u8;
+                }
+                match id {
+                    0 => block.copy_from_slice(&((i as f32 - 1111.0) / 771.0).to_le_bytes()),
+                    1 => block.copy_from_slice(&(0x3400 | (i as u16 & 1023)).to_le_bytes()),
+                    14 => block[208..].copy_from_slice(&0x2201u16.to_le_bytes()),
+                    _ => block[..4].copy_from_slice(&[3, 0x2d, 2, 0x23]),
+                }
+            }
+            let weight = Weight {
+                bytes: &src,
+                cols,
+                rows,
+                kind: GgmlType(id),
+            };
+            let mut dense = vec![0.0; rows * cols];
+            cpu.dequantize(&mut dense, &weight).unwrap();
+            for (add, scale) in [(false, 1.0), (true, -0.75)] {
+                let mut expected = vec![1.25; rows];
+                Cpu::dot_rows(&mut expected, &x, &dense, cols, scale, add, 1);
+                for threads in [1, 3, 8] {
+                    let mut actual = vec![1.25; rows];
+                    cpu.run_with_threads(&mut actual, &x, &weight, scale, add, threads)
+                        .unwrap();
+                    assert!(
+                        actual
+                            .iter()
+                            .zip(&expected)
+                            .all(|(a, e)| a.to_bits() == e.to_bits()),
+                        "format={id}, threads={threads}, add={add}"
+                    );
+                }
+            }
+            let mut untouched = vec![5.0; rows];
+            let bad = Weight {
+                bytes: &src[..src.len() - 1],
+                ..weight
+            };
+            assert!(cpu.matvec(&mut untouched, &x, &bad).is_err());
+            assert_eq!(untouched, vec![5.0; rows]);
+        }
+        assert_eq!(Cpu::MATVEC_SCRATCH_BYTES, 8192);
     }
 
     #[test]

@@ -155,8 +155,8 @@ once. Keep host staging, tokenizer/index memory and runtime headroom separate an
 include both host and device charges in the process-wide fit decision.
 
 Use checked arithmetic and lifetime-derived peak bytes. The existing CPU forecast
-includes dequantized matrix scratch and growing host vectors; it must not be relabeled
-as a GPU allocation plan. Preflight should report requirements and refusals without
+includes per-worker block scratch and growing host vectors. Device allocations
+require their own plan. Preflight should report requirements and refusals without
 opening a device, copying full weights or claiming executable compatibility.
 
 ### Shared vocabulary implementation
