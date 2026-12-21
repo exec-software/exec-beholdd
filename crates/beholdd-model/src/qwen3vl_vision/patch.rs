@@ -1,7 +1,9 @@
 //! Still-image patch preparation and the first Qwen3-VL vision projection.
 //!
 //! This stage consumes an already oriented, tightly packed RGB8 image. It neither
-//! resizes nor pads pixels, and stops before the learned positional embeddings.
+//! resizes nor pads pixels. The optional position stage stops before vision attention.
+
+mod position;
 
 use anyhow::{ensure, Context, Result};
 use beholdd_backend::{Device, Weight};
@@ -17,7 +19,8 @@ const ALIGNMENT: usize = PATCH * MERGE;
 
 type Control<'a> = dyn FnMut() -> Result<()> + Send + 'a;
 
-/// Pre-position activations for one still frame. Each row contains 1,152
+/// One still frame of activations, either projected or position-enriched,
+/// according to the method used to construct the grid. Each row contains 1,152
 /// features. The four rows of each 2×2 merge group are contiguous, in raster
 /// order within a group and raster order across groups.
 #[derive(Debug)]
@@ -50,6 +53,23 @@ impl PatchGrid {
 }
 
 impl Qwen3VlProjector {
+    /// Prepare the input to the first vision block. This applies
+    /// [`Self::project_rgb8`] and adds the learned 48×48 position table with
+    /// align-corners bilinear interpolation in the original patch order.
+    /// The input and cancellation contract is the same as for projection.
+    pub fn embed_rgb8(
+        &self,
+        device: &dyn Device,
+        source: &dyn WeightSource,
+        width: usize,
+        height: usize,
+        rgb: &[u8],
+        control: &mut Control<'_>,
+    ) -> Result<PatchGrid> {
+        let grid = self.project_rgb8(device, source, width, height, rgb, control)?;
+        position::add(grid, device, source, &self.position_embedding, control)
+    }
+
     /// Project one row-major RGB8 image through the two temporal F16 kernels
     /// and the F32 bias. Both axes must be multiples of 32 in 32..=768.
     /// No image decoder, vision blocks, or language model are invoked.
@@ -92,6 +112,15 @@ impl Qwen3VlProjector {
     }
 }
 
+// The learned table and RGB patch extractor must address the same pixel region.
+pub(super) fn patch_coordinates(index: usize, grid_width: usize) -> (usize, usize) {
+    let groups_across = grid_width / MERGE;
+    let group = index / (MERGE * MERGE);
+    let x = group % groups_across * MERGE + index % MERGE;
+    let y = group / groups_across * MERGE + index / MERGE % MERGE;
+    (x, y)
+}
+
 struct Image<'a> {
     width: usize,
     height: usize,
@@ -119,10 +148,8 @@ impl<'a> Image<'a> {
     }
 
     fn fill_patch(&self, index: usize, patch: &mut [f32; INPUT]) {
-        let groups_across = self.width / ALIGNMENT;
-        let group = index / (MERGE * MERGE);
-        let x0 = (group % groups_across) * ALIGNMENT + (index % MERGE) * PATCH;
-        let y0 = (group / groups_across) * ALIGNMENT + (index / MERGE % MERGE) * PATCH;
+        let (x, y) = patch_coordinates(index, self.width / PATCH);
+        let (x0, y0) = (x * PATCH, y * PATCH);
         // Each GGUF kernel has axes [x, y, channel, output], fastest first.
         for y in 0..PATCH {
             let start = ((y0 + y) * self.width + x0) * CHANNELS;
@@ -358,8 +385,9 @@ mod tests {
         let source = ResidentSource::new(&vision);
         let grid = binding.project_rgb8(&cpu, &source, 32, 32, &rgb, &mut || Ok(()))?;
         assert_eq!(grid.as_slice().len(), 4 * 1152);
+        let positioned = binding.embed_rgb8(&cpu, &source, 32, 32, &rgb, &mut || Ok(()))?;
         // Independent raw tensor reads, interleaved pixel addressing and f64
-        // convolution. No prepared patches, Device operations or position table.
+        // convolution. The position check reads the learned corners separately.
         let read = |name: &str| -> Result<Vec<u8>> {
             let t = vision.get(name).context("missing fixture tensor")?;
             let mut bytes = vec![0; t.nbytes() as usize];
@@ -368,7 +396,14 @@ mod tests {
         };
         let kernels = [read("v.patch_embd.weight")?, read("v.patch_embd.weight.1")?];
         let bias = read("v.patch_embd.bias")?;
+        let positions = vision
+            .get("v.position_embd.weight")
+            .context("missing learned positions")?;
         for (patch, (x0, y0)) in [(0, 0), (16, 0), (0, 16), (16, 16)].into_iter().enumerate() {
+            // On a 2×2 target each sample hits one learned corner exactly.
+            let start = [0u64, 47, 2256, 2303][patch] * 1152 * 4;
+            let mut corner = [0u8; 1152 * 4];
+            vision.read_tensor_slice_into(positions, start..start + 1152 * 4, &mut corner)?;
             for out in 0..1152 {
                 let mut expected =
                     f32::from_le_bytes(bias[4 * out..4 * out + 4].try_into()?) as f64;
@@ -389,6 +424,11 @@ mod tests {
                 ensure!(
                     (actual - expected).abs() <= 1e-4 * (1.0 + expected.abs()),
                     "patch {patch}, feature {out}: {actual} differs from {expected}"
+                );
+                let offset = f32::from_le_bytes(corner[4 * out..4 * out + 4].try_into()?);
+                assert_eq!(
+                    positioned.as_slice()[patch * 1152 + out],
+                    actual as f32 + offset
                 );
             }
         }
