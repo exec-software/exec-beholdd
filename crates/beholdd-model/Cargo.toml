@@ -12,6 +12,7 @@ hag-native = ["beholdd-backend/hag-native"]
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "=0.10.9"
 thiserror.workspace = true
 beholdd-core = { path = "../beholdd-core" }
 beholdd-format = { path = "../beholdd-format" }

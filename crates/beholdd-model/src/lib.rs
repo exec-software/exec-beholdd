@@ -26,6 +26,7 @@ pub mod laguna;
 /// key/value head widths, a split RoPE schedule and sigmoid expert routing. See ADR-0002.
 pub mod mimo2;
 pub mod nemotron;
+pub mod nemotron_super;
 pub mod nomic;
 pub mod phi4;
 pub mod qwen35;

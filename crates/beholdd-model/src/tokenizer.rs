@@ -90,7 +90,9 @@ impl Qwen2Tokenizer {
             "qwen2" => PreTokenizer::Qwen2,
             "qwen35" => PreTokenizer::Qwen35,
             "dbrx" if gguf.arch() == Some("phi3") => PreTokenizer::Dbrx,
-            "pixtral" if gguf.arch() == Some("nemotron_h") => PreTokenizer::Pixtral,
+            "pixtral" if matches!(gguf.arch(), Some("nemotron_h" | "nemotron_h_moe")) => {
+                PreTokenizer::Pixtral
+            }
             _ => bail!("unsupported tokenizer.ggml.pre {pre:?} for this architecture"),
         };
 
