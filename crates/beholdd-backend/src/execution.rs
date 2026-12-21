@@ -23,7 +23,10 @@ use crate::cpu::Cpu;
 use crate::{Device, DeviceError, IncrementalAttentionConfig, RopeLayout, Weight};
 
 mod finite;
+mod vision;
 pub use finite::{FiniteCheck, FiniteCheckSpec};
+pub use vision::Gelu;
+pub(crate) use vision::VisionOp;
 
 /// Type-erased storage used only across built-in backend module boundaries.
 pub(crate) type ErasedResource = Arc<dyn Any + Send + Sync>;
@@ -413,6 +416,7 @@ pub enum LinearMode {
 
 #[derive(Debug, Clone)]
 pub(crate) enum Command {
+    Vision(VisionOp),
     EmbeddingRow {
         output: F32TensorView,
         weight: PreparedWeight,
@@ -462,6 +466,12 @@ impl Command {
         mut visit: impl FnMut(&'static str, ExecutionOwner) -> Result<(), ExecutionError>,
     ) -> Result<(), ExecutionError> {
         match self {
+            Self::Vision(op) => {
+                for view in op.operands() {
+                    visit("image tensor", view.owner())?;
+                }
+                Ok(())
+            }
             Self::EmbeddingRow { output, weight, .. } => {
                 visit("embedding output tensor", output.owner())?;
                 visit("embedding prepared weight", weight.owner)
@@ -524,6 +534,7 @@ impl Command {
 
     fn primary_owner(&self) -> ExecutionOwner {
         match self {
+            Self::Vision(op) => op.dst().owner(),
             Self::EmbeddingRow { output, .. } => output.owner(),
             Self::Linear { output, .. } => output.owner(),
             Self::SwiGlu { gate, .. } => gate.owner(),
@@ -1266,6 +1277,12 @@ impl CpuExecutionDevice {
 
     fn validate_command(&self, command: &Command) -> Result<(), ExecutionError> {
         match command {
+            Command::Vision(op) => {
+                op.validate()?;
+                for view in op.operands() {
+                    self.tensor(view.tensor(), "image tensor")?;
+                }
+            }
             Command::EmbeddingRow {
                 output,
                 weight,
@@ -1364,6 +1381,7 @@ impl CpuExecutionDevice {
 
     fn execute_command(&self, command: &Command) -> Result<(), ExecutionError> {
         match command {
+            Command::Vision(op) => self.execute_vision(op),
             Command::EmbeddingRow {
                 output,
                 weight,

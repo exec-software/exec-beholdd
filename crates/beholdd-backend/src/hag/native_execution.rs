@@ -18,7 +18,9 @@
 //! pointwise weight stage is sliced to the existing 4096-element multiply limit.
 //! The separate Qwen3-VL probe uses Q4_K/Q5_K/Q6_K/IQ4_XS linear programs
 //! and Q4_K row lookup. Its vector operations retain the dense 4096-element cap.
-//! Both probes can separately scan up to 65,536 resident F32 values for finiteness.
+//! The isolated Qwen3-VL vision library admits F16 projections, affine LayerNorm,
+//! two GELUs, scaled residuals, axial RoPE and bidirectional attention.
+//! All probe profiles can separately scan up to 65,536 resident F32 values for finiteness.
 //! Dispatches contain descriptors only; a deduplicated batch table retains ownership.
 //! Empty SwiGLU/RoPE are retained no-ops with no physical submission. Intermediate tensors stay
 //! resident: submit performs no adapter host data transfers. This is not an optimized
@@ -43,8 +45,8 @@ use super::kernels::kquant::KQuantKind;
 use super::kernels::{self, KernelKind};
 use crate::execution::{
     sealed, Command, CommandList, EncodedWeight, ExecutionDevice, ExecutionError, ExecutionOwner,
-    F32Tensor, F32TensorView, FiniteCheck, FiniteCheckSpec, LinearMode, PreparedWeight,
-    RecordedBatch, Submission,
+    F32Tensor, F32TensorView, FiniteCheck, FiniteCheckSpec, Gelu, LinearMode, PreparedWeight,
+    RecordedBatch, Submission, VisionOp,
 };
 use crate::{DeviceError, IncrementalAttentionConfig, RopeLayout, Weight};
 
@@ -91,6 +93,8 @@ pub enum NativeExecutionProfile {
     /// Development-only Qwen3-VL language matvecs and Q4_K token lookup.
     /// The Q5_K and IQ4_XS programs await independent hardware qualification.
     Qwen3VlProbe,
+    /// Isolated Qwen3-VL-8B F16 visual encoder, development only.
+    Qwen3VlVisionProbe,
 }
 
 impl NativeExecutionProfile {
@@ -101,6 +105,7 @@ impl NativeExecutionProfile {
             Self::DenseQwen3 => return None,
             Self::Qwen35Probe => (17, kernels::QWEN35_PROGRAM_COUNT),
             Self::Qwen3VlProbe => (13, kernels::QWEN3VL_PROGRAM_COUNT),
+            Self::Qwen3VlVisionProbe => (5, kernels::VISION_PROGRAM_COUNT),
         };
         (slot < count).then_some(slot)
     }
@@ -133,6 +138,7 @@ impl NativeExecutionProfile {
             Self::DenseQwen3 => kernels::program_bytes().into(),
             Self::Qwen35Probe => kernels::qwen35_program_bytes().into(),
             Self::Qwen3VlProbe => kernels::qwen3vl_program_bytes().into(),
+            Self::Qwen3VlVisionProbe => kernels::vision_program_bytes().into(),
         }
     }
 
@@ -141,6 +147,7 @@ impl NativeExecutionProfile {
             Self::DenseQwen3 => packed_kind(kind).is_some(),
             Self::Qwen35Probe => kquant_kind(kind).is_some(),
             Self::Qwen3VlProbe => qwen3vl_matvec(kind).is_some(),
+            Self::Qwen3VlVisionProbe => kind.0 == 1,
         }
     }
 
@@ -163,6 +170,10 @@ impl NativeExecutionProfile {
             Self::Qwen35Probe => kquant_kind(kind)
                 .ok_or_else(unsupported)?
                 .packed_bytes(rows, cols),
+            Self::Qwen3VlVisionProbe if kind.0 == 1 => {
+                kernels::vision_f16::packed_matrix_bytes(rows, cols)
+            }
+            Self::Qwen3VlVisionProbe => return Err(unsupported().into()),
             Self::Qwen3VlProbe => {
                 let (_, block_bytes) = qwen3vl_matvec(kind).ok_or_else(unsupported)?;
                 kernels::kquant::packed_matrix_bytes(rows, cols, block_bytes)
@@ -173,7 +184,9 @@ impl NativeExecutionProfile {
 
     fn linear_program(self, kind: GgmlType) -> Result<usize, ExecutionError> {
         match (self, kind.0) {
-            (Self::DenseQwen3, 30) | (Self::Qwen35Probe, 12) => Ok(0),
+            (Self::Qwen3VlVisionProbe, 1) | (Self::DenseQwen3, 30) | (Self::Qwen35Probe, 12) => {
+                Ok(0)
+            }
             (Self::DenseQwen3, 8) | (Self::Qwen35Probe, 14) => Ok(1),
             (Self::Qwen3VlProbe, _) => qwen3vl_matvec(kind)
                 .map(|(program, _)| program)
@@ -228,6 +241,7 @@ impl NativeExecutionProfile {
     fn rms_limit(self) -> usize {
         match self {
             Self::DenseQwen3 | Self::Qwen3VlProbe => kernels::MAX_ELEMENTS,
+            Self::Qwen3VlVisionProbe => 0,
             Self::Qwen35Probe => 5120,
         }
     }
@@ -403,8 +417,10 @@ impl NativeRecordingFootprint {
             // The owner Vec can reallocate while a batch is recorded. Counting
             // all retained slots again bounds its largest old backing store.
             array::<Arc<Allocation>>(retained_slots)?,
-            // One scalar key/descriptor per semantic command at most; the shared
-            // workspace's zero staging is already part of payload staging.
+            // Each ordinary command contributes at most one scalar. All
+            // GELUs in the batch share two dummy keys, so at most commands
+            // + 1 distinct keys fit inside the 2 * commands + 4 allowance.
+            // Workspace zero staging belongs to the separate payload budget.
             array::<(u32, BufferRegion)>(command_slots)?,
             arc::<CompletedSubmission>(),
         ]
@@ -720,6 +736,21 @@ struct NativeBatch {
 }
 
 enum PlannedCommand {
+    Add {
+        output: BufferRegion,
+        input: BufferRegion,
+        scale: f32,
+        allocations: [Arc<Allocation>; 2],
+    },
+    LayerNorm {
+        bindings: [BufferRegion; 3],
+        allocations: [Arc<Allocation>; 3],
+    },
+    Gelu {
+        output: BufferRegion,
+        kind: Gelu,
+        allocations: [Arc<Allocation>; 1],
+    },
     EmbeddingRow {
         program: usize,
         weight: BufferRegion,
@@ -795,6 +826,9 @@ impl PlannedCommand {
 
     fn retain_operands(&self, resources: &mut RecordingResources) {
         let allocations: &[Arc<Allocation>] = match self {
+            Self::Add { allocations, .. } => allocations,
+            Self::LayerNorm { allocations, .. } => allocations,
+            Self::Gelu { allocations, .. } => allocations,
             Self::EmbeddingRow { allocations, .. }
             | Self::SwiGlu { allocations, .. }
             | Self::RmsNorm { allocations, .. } => allocations,
@@ -1223,9 +1257,99 @@ impl NativeExecutionDevice {
         ))
     }
 
+    fn plan_image(&self, op: &VisionOp) -> Result<PlannedCommand, ExecutionError> {
+        op.validate()?;
+        if self.profile() != NativeExecutionProfile::Qwen3VlVisionProbe
+            && !(self.profile() == NativeExecutionProfile::Qwen3VlProbe
+                && matches!(op, VisionOp::Add { .. }))
+        {
+            return Err(backend("image command unavailable in this native profile"));
+        }
+        let (out, output) = self.tensor_region(op.dst(), "image output")?;
+        if op.dst().len() > 4608 {
+            return Err(backend("native image row exceeds 4608 elements"));
+        }
+        match op {
+            VisionOp::Add { src, scale, .. } => {
+                let (operand, input) = self.tensor_region(src, "residual input")?;
+                if overlaps(output, input) || src.len() > kernels::MAX_ELEMENTS {
+                    return Err(backend(
+                        "scaled add requires disjoint views of at most 4096 elements",
+                    ));
+                }
+                Ok(PlannedCommand::Add {
+                    output,
+                    input,
+                    scale: *scale,
+                    allocations: [out.allocation.clone(), operand.allocation.clone()],
+                })
+            }
+            VisionOp::Norm { src, affine, .. } => {
+                let (x, input) = self.tensor_region(src, "LayerNorm input")?;
+                let (ab, params) = self.tensor_region(affine, "LayerNorm affine")?;
+                if overlaps(output, input) || overlaps(output, params) || overlaps(input, params) {
+                    return Err(backend("native LayerNorm requires disjoint views"));
+                }
+                Ok(PlannedCommand::LayerNorm {
+                    bindings: [input, params, output],
+                    allocations: [
+                        x.allocation.clone(),
+                        ab.allocation.clone(),
+                        out.allocation.clone(),
+                    ],
+                })
+            }
+            VisionOp::Activate { kind, .. } => Ok(PlannedCommand::Gelu {
+                output,
+                kind: *kind,
+                allocations: [out.allocation.clone()],
+            }),
+            VisionOp::Attend {
+                dst,
+                q,
+                k,
+                v,
+                heads,
+            } => {
+                // A single query at the end of the visibility window sees
+                // every key. Position is already encoded by axial RoPE.
+                let rows = k.len() / q.len();
+                let dim = q.len() / heads;
+                self.plan(&Command::IncrementalCausalAttention {
+                    output: dst.clone(),
+                    q: q.clone(),
+                    k_cache: k.clone(),
+                    v_cache: v.clone(),
+                    config: IncrementalAttentionConfig {
+                        n_query_positions: 1,
+                        query_start: rows - 1,
+                        n_kv_positions: rows,
+                        n_heads: *heads,
+                        n_kv_heads: *heads,
+                        head_dim: dim,
+                        scale: (dim as f32).sqrt().recip(),
+                    },
+                })
+            }
+        }
+    }
+
     // Validation does not allocate arena ranges or touch transport memory. The
     // complete command list is planned before lowering its first command.
     fn plan(&self, command: &Command) -> Result<PlannedCommand, ExecutionError> {
+        if let Command::Vision(op) = command {
+            return self.plan_image(op);
+        }
+        if self.profile() == NativeExecutionProfile::Qwen3VlVisionProbe
+            && !matches!(
+                command,
+                Command::Linear { .. }
+                    | Command::Rope { .. }
+                    | Command::IncrementalCausalAttention { .. }
+            )
+        {
+            return Err(backend("unsupported operation in native vision profile"));
+        }
         if let Command::EmbeddingRow {
             output,
             weight,
@@ -1548,13 +1672,21 @@ impl NativeExecutionDevice {
             offset: u64::from(packed.allocation.span.offset),
             length: weight.byte_len() as u32,
         };
+        // The wider F16 shader may overwrite a 4,608-wide row. The
+        // separate scaled residual shader still accepts at most 4,096.
+        let groups =
+            if self.profile() == NativeExecutionProfile::Qwen3VlVisionProbe && scale.is_none() {
+                kernels::vision_f16::dispatch_groups(packed.rows)
+            } else {
+                kernels::dispatch_groups(packed.rows)
+            }
+            .map_err(|message| ExecutionError::Shape(message.into()))?;
         Ok(PlannedCommand::Linear {
             command: NativeDispatch {
                 program: self.inner.profile.linear_program(weight.kind())?,
                 bindings: [weight_region, input_region, output_region],
                 scalars: [packed.cols as u32, packed.rows as u32],
-                groups: kernels::dispatch_groups(packed.rows)
-                    .map_err(|message| ExecutionError::Shape(message.into()))?,
+                groups,
             },
             allocations: [
                 Arc::clone(&packed.allocation),
@@ -1585,6 +1717,44 @@ impl NativeExecutionDevice {
         // its workspace before reading it, and submit fences each dispatch before
         // the next operator may reuse that workspace. Parameters never overlap it.
         match plan {
+            PlannedCommand::Add {
+                output,
+                input,
+                scale,
+                ..
+            } => {
+                let parameter = resources.parameter(self, scale)?;
+                commands.push(NativeDispatch {
+                    program: 3,
+                    bindings: [parameter, input, output],
+                    scalars: [output.length / 4, 1],
+                    groups: kernels::dispatch_groups(output.length as usize / 4)
+                        .map_err(backend)?,
+                });
+            }
+            PlannedCommand::LayerNorm { bindings, .. } => {
+                commands.push(NativeDispatch {
+                    program: 1,
+                    scalars: [bindings[2].length / 4, 1],
+                    bindings,
+                    groups: 1,
+                });
+            }
+            PlannedCommand::Gelu { output, kind, .. } => {
+                // HAG requires three disjoint, nonempty descriptors even for
+                // an in-place unary operator. The two dummies are never read.
+                let a = resources.parameter(self, 0.)?;
+                let b = resources.parameter(self, 1.)?;
+                commands.push(NativeDispatch {
+                    program: match kind {
+                        Gelu::Tanh => 2,
+                        Gelu::Gaussian => 4,
+                    },
+                    bindings: [a, b, output],
+                    scalars: [output.length / 4, 1],
+                    groups: (output.length / 4).div_ceil(kernels::THREADS[0]),
+                });
+            }
             PlannedCommand::EmbeddingRow {
                 program,
                 weight,
@@ -2029,6 +2199,10 @@ impl ExecutionDevice for NativeExecutionDevice {
 mod tests;
 
 #[cfg(test)]
+#[path = "native_vision_tests.rs"]
+mod native_vision_tests;
+
+#[cfg(test)]
 mod profile_tests {
     use super::*;
 
@@ -2038,6 +2212,7 @@ mod profile_tests {
         for (profile, slot) in [
             (NativeExecutionProfile::Qwen35Probe, 17),
             (NativeExecutionProfile::Qwen3VlProbe, 13),
+            (NativeExecutionProfile::Qwen3VlVisionProbe, 5),
         ] {
             assert_eq!(profile.finite_program(), Some(slot));
             assert_eq!(
@@ -2119,7 +2294,7 @@ mod profile_tests {
         }
     }
 
-    fn recorder(profile: NativeExecutionProfile) -> NativeExecutionDevice {
+    pub(super) fn recorder(profile: NativeExecutionProfile) -> NativeExecutionDevice {
         let config = NativeExecutionConfig {
             weight_capacity_bytes: 256 * 1024,
             tensor_capacity_bytes: 256 * 1024,
@@ -2184,16 +2359,17 @@ mod profile_tests {
             config.allocation_bytes_for_profile(Qwen35Probe).unwrap(),
             charge
         );
-        for profile in [DenseQwen3, Qwen35Probe, Qwen3VlProbe] {
+        for profile in [DenseQwen3, Qwen35Probe, Qwen3VlProbe, Qwen3VlVisionProbe] {
             let device = recorder(profile);
             assert_eq!(device.profile(), profile);
-            for kind in [0, 8, 12, 13, 14, 20, 23, 30] {
+            for kind in [0, 1, 8, 12, 13, 14, 20, 23, 30] {
                 assert_eq!(
                     device.supports(GgmlType(kind)),
                     match profile {
                         DenseQwen3 => matches!(kind, 8 | 30),
                         Qwen35Probe => matches!(kind, 12 | 14),
                         Qwen3VlProbe => matches!(kind, 12 | 13 | 14 | 23),
+                        Qwen3VlVisionProbe => kind == 1,
                     }
                 );
             }

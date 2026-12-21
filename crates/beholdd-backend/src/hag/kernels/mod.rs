@@ -6,6 +6,8 @@
 
 pub(crate) mod kquant;
 pub(crate) mod qwen35_state;
+pub(crate) mod vision_f16;
+pub(crate) mod vision_ops;
 
 pub(crate) const MAX_ROWS: usize = 4096;
 pub(crate) const MAX_COLS: usize = 4096;
@@ -181,6 +183,25 @@ pub(crate) fn qwen3vl_program_bytes() -> [Vec<u8>; QWEN3VL_PROGRAM_COUNT] {
         kquant::q5_program(),
         kquant::iq4_program(),
         qwen35_state::finite_check_bytes(),
+    ]
+}
+
+/// Isolated visual encoder library. IDs 3 and 6..=9 retain their usual
+/// meanings. This library never serves a language projection.
+pub(crate) const VISION_PROGRAM_COUNT: usize = 10;
+pub(crate) fn vision_program_bytes() -> [Vec<u8>; VISION_PROGRAM_COUNT] {
+    let [norm, tanh, gaussian] = vision_ops::program_bytes();
+    [
+        vision_f16::program_bytes(),
+        norm,
+        tanh,
+        scaled_add_bytes(),
+        gaussian,
+        qwen35_state::finite_check_bytes(),
+        rope_bytes(),
+        attention_score_bytes(),
+        attention_softmax_bytes(),
+        attention_value_bytes(),
     ]
 }
 

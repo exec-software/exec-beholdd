@@ -350,6 +350,7 @@ mod tests {
                 NativeExecutionProfile::DenseQwen3 => None,
                 NativeExecutionProfile::Qwen35Probe => Some(17),
                 NativeExecutionProfile::Qwen3VlProbe => Some(13),
+                NativeExecutionProfile::Qwen3VlVisionProbe => Some(5),
             },
             bytes: vec![0; capacity as usize],
             statuses: [0; STATUS_WORDS],
