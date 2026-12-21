@@ -181,12 +181,14 @@ fn streamed_queue_cost(_: &TextPlan) -> Result<Value> {
     Ok(json!({"unavailable": "build on Linux with --features hag-native for the queue charge"}))
 }
 
-// Each command loads one packed tile, submits it once and waits for retirement.
+// Each application of a packed tile has a separate submission and fence.
+// Concurrent prompt rows reuse the same upload, except for embeddings.
 // Body projections zero their temporary views then write input and sentinel.
 // The persistent head views are zeroed only once, outside per-position costs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 struct Traffic {
     packed_read_and_upload_bytes: u64,
+    uploaded_tiles: u64,
     fenced_dispatches: u64,
     host_write_bytes: u64,
     host_read_bytes: u64,
@@ -194,11 +196,22 @@ struct Traffic {
 
 impl Traffic {
     fn body(cost: BodyCost) -> Self {
+        // The first selected embedding row is already in the scalar cost.
+        Self::prefill(cost, 0, 1)
+    }
+
+    // This report is limited to the validated 8B inventory and chunk widths
+    // 1, 2 and 4. Every additional row repeats the tensor transfers, dummy
+    // lookup parameter and selected embedding, but no other weight bytes.
+    fn prefill(cost: BodyCost, embedding_bytes: u64, width: u64) -> Self {
+        let packed = cost.packed_bytes + (width - 1) * embedding_bytes;
         Self {
-            packed_read_and_upload_bytes: cost.packed_bytes,
-            fenced_dispatches: cost.tiles,
-            host_write_bytes: cost.packed_bytes + 2 * cost.allocated_bytes,
-            host_read_bytes: cost.readback_bytes,
+            packed_read_and_upload_bytes: packed,
+            uploaded_tiles: cost.tiles + width - 1,
+            fenced_dispatches: cost.tiles * width,
+            // The embedding dispatch writes one four-byte dummy per row.
+            host_write_bytes: packed + (2 * cost.allocated_bytes + 4) * width,
+            host_read_bytes: cost.readback_bytes * width,
         }
     }
 
@@ -206,6 +219,7 @@ impl Traffic {
         let packed = rows.row_range(0..rows.rows())?.nbytes();
         Ok(Self {
             packed_read_and_upload_bytes: packed,
+            uploaded_tiles: rows.rows().div_ceil(rows.tile_rows()) as u64,
             fenced_dispatches: rows.rows().div_ceil(rows.tile_rows()) as u64,
             host_write_bytes: packed + 4 * (rows.rows() + rows.cols()) as u64,
             host_read_bytes: 4 * rows.rows() as u64,
@@ -216,6 +230,7 @@ impl Traffic {
         Self {
             packed_read_and_upload_bytes: self.packed_read_and_upload_bytes
                 + other.packed_read_and_upload_bytes,
+            uploaded_tiles: self.uploaded_tiles + other.uploaded_tiles,
             fenced_dispatches: self.fenced_dispatches + other.fenced_dispatches,
             host_write_bytes: self.host_write_bytes + other.host_write_bytes,
             host_read_bytes: self.host_read_bytes + other.host_read_bytes,
@@ -225,7 +240,7 @@ impl Traffic {
 
 fn streamed_text(model: &QwenModel, text: &Gguf, inventory: &Coverage) -> Result<Value> {
     // The isolated head remains inspectable even on an unrecognized body.
-    let plan = match TextPlan::bind(model, text) {
+    let mut plan = match TextPlan::bind(model, text) {
         Ok(plan) => plan,
         Err(error) => {
             return Ok(json!({"profile": "Qwen3VlProbe", "unavailable": error.to_string()}))
@@ -258,19 +273,42 @@ fn streamed_text(model: &QwenModel, text: &Gguf, inventory: &Coverage) -> Result
                 == Some(total.packed_read_and_upload_bytes),
         "streamed text plan and packed matrix inventory disagree"
     );
+    let scalar_queue = streamed_queue_cost(&plan)?;
+    let mut chunks = Vec::new();
+    for width in [1, 2, 4] {
+        plan = plan.with_prefill_size(width)?;
+        let peak = plan.memory();
+        chunks.push(json!({
+            "positions": width,
+            "body": Traffic::prefill(plan.body_cost(), row_bytes, width as u64),
+            "peak_tensor_bytes": peak.tensor_bytes,
+            "peak_host_row_bytes": peak.host_row_bytes,
+            "queue": streamed_queue_cost(&plan)?,
+        }));
+    }
+    let initialization = head.memory(HeadSchedule::Streamed).tensor_bytes;
+    let mut probe = Traffic::prefill(plan.body_cost(), row_bytes, 2)
+        .plus(logits)
+        .plus(total);
+    probe.host_write_bytes += initialization;
     Ok(json!({
         "profile": "Qwen3VlProbe", "gpu_qualified": false, "full_graph_available": false,
         "matrix_tensors": matrices, "matrix_payload_bytes": packed, "by_encoding": formats,
-        "schedule": "One streamed tile per fenced submission. The embedding transfers one selected row.",
+        "schedule": "Scalar costs are per position. Prefill shares projection uploads within each chunk. Every token uses its own embedding and fences.",
+        "prefill_chunks": chunks,
+        "block_probe": {
+            "prompt_positions": 2, "cached_positions": 1, "sampled_rows": 2,
+            "includes_head_initialization": true, "traffic": probe
+        },
         "selected_embedding_bytes": row_bytes,
-        "persistent_head_initialization_bytes": head.memory(HeadSchedule::Streamed).tensor_bytes,
+        "persistent_head_initialization_bytes": initialization,
         "per_evaluated_position": body, "extra_per_sampled_row": logits,
         "position_with_logits": total,
         "peak_source_read_bytes": memory.source_tile_bytes,
         "peak_host_row_bytes": memory.host_row_bytes,
         "peak_packed_bytes": memory.packed_bytes,
         "peak_tensor_bytes": memory.tensor_bytes,
-        "streamed_queue": streamed_queue_cost(&plan)?,
+        "streamed_queue": scalar_queue,
         "cpu_operations": "Normalization, rotary positions, attention, KV, SwiGLU, residuals and sampling.",
     }))
 }
@@ -545,10 +583,32 @@ mod tests {
         assert_eq!(combined.packed_read_and_upload_bytes, 144 + 513 * 210);
         assert_eq!(
             combined.host_write_bytes,
-            144 + 2048 + 513 * 210 + 4 * (256 + 513)
+            144 + 2048 + 4 + 513 * 210 + 4 * (256 + 513)
         );
         assert_eq!(combined.host_read_bytes, 1024 + 4 * 513);
         Ok(())
+    }
+
+    #[test]
+    fn prefill_reuses_uploads_but_keeps_embedding_rows_and_fences() {
+        let cost = BodyCost {
+            packed_bytes: 144 + 513 * 210,
+            tiles: 3,
+            allocated_bytes: 1024 + 4 * (256 + 513),
+            readback_bytes: 1024 + 4 * 513,
+        };
+        assert_eq!(Traffic::prefill(cost, 144, 1), Traffic::body(cost));
+        for width in [2, 4] {
+            let chunk = Traffic::prefill(cost, 144, width);
+            assert_eq!(chunk.uploaded_tiles, 2 + width);
+            assert_eq!(chunk.fenced_dispatches, 3 * width);
+            assert_eq!(chunk.packed_read_and_upload_bytes, width * 144 + 513 * 210);
+            assert_eq!(
+                chunk.host_write_bytes,
+                width * (144 + 2 * cost.allocated_bytes + 4) + 513 * 210
+            );
+            assert_eq!(chunk.host_read_bytes, width * cost.readback_bytes);
+        }
     }
 
     #[test]

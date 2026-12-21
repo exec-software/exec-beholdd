@@ -1,9 +1,10 @@
-//! Development only. Run one explicit Qwen3-VL-8B output-head schedule under
+//! Development only. Run one explicit Qwen3-VL-8B head or text schedule under
 //! external memory, thermal and lifetime supervision. No discovery, fallback,
 //! serving registration or whole-graph qualification. See docs/qwen3vl-hag-coverage.md.
 
 #[cfg(all(target_os = "linux", feature = "hag-native"))]
-mod probe {
+mod hag_qwen3vl_head_probe {
+    mod blocks;
     use std::{
         ffi::{OsStr, OsString},
         fs,
@@ -55,6 +56,23 @@ mod probe {
         projector: PathBuf,
     }
 
+    fn render_minor(node: &OsStr, trace: Option<&OsStr>) -> Result<u8> {
+        let path = node.to_str().context(USAGE)?;
+        let minor = path
+            .strip_prefix("/dev/dri/renderD")
+            .and_then(|n| n.parse::<u8>().ok())
+            .context(USAGE)?;
+        ensure!(
+            minor >= 128 && path == format!("/dev/dri/renderD{minor}"),
+            USAGE
+        );
+        ensure!(
+            trace == Some(OsStr::new("0")),
+            "set HAG_TRACE_SUBMISSION exactly to 0"
+        );
+        Ok(minor)
+    }
+
     fn parse(args: &[OsString], trace: Option<&OsStr>) -> Result<Options> {
         let [flag, node, schedule, text, projector] = args else {
             anyhow::bail!(USAGE)
@@ -69,22 +87,10 @@ mod probe {
             Some("resident") => HeadSchedule::Resident,
             _ => anyhow::bail!(USAGE),
         };
-        let path = node.to_str().context(USAGE)?;
-        let minor = path
-            .strip_prefix("/dev/dri/renderD")
-            .and_then(|n| n.parse::<u8>().ok())
-            .context(USAGE)?;
-        ensure!(
-            minor >= 128 && path == format!("/dev/dri/renderD{minor}"),
-            USAGE
-        );
+        let minor = render_minor(node, trace)?;
         ensure!(
             Path::new(text).is_absolute() && Path::new(projector).is_absolute(),
             USAGE
-        );
-        ensure!(
-            trace == Some(OsStr::new("0")),
-            "set HAG_TRACE_SUBMISSION exactly to 0"
         );
         Ok(Options {
             text_prompt,
@@ -108,14 +114,14 @@ mod probe {
         }))
     }
 
-    fn verify_node(options: &Options) -> Result<()> {
+    fn verify_node(node: &Path, minor: u8) -> Result<()> {
         // For DRM major 226 and an 8-bit render minor, Linux's dev_t layout
         // is exactly major << 8 | minor. Reject aliases to other nodes.
-        let metadata = fs::symlink_metadata(&options.node)?;
+        let metadata = fs::symlink_metadata(node)?;
         ensure!(
             metadata.file_type().is_char_device()
-                && metadata.rdev() == ((226_u64 << 8) | u64::from(options.minor))
-                && fs::canonicalize(&options.node)? == options.node,
+                && metadata.rdev() == ((226_u64 << 8) | u64::from(minor))
+                && fs::canonicalize(node)? == node,
             "expected the named DRM render device"
         );
         Ok(())
@@ -267,10 +273,15 @@ mod probe {
     }
 
     pub fn run() -> Result<Value> {
-        let opts = parse(
-            &std::env::args_os().skip(1).collect::<Vec<_>>(),
-            std::env::var_os("HAG_TRACE_SUBMISSION").as_deref(),
-        )?;
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        let trace = std::env::var_os("HAG_TRACE_SUBMISSION");
+        if matches!(
+            args.first().and_then(|arg| arg.to_str()),
+            Some("--cpu-blocks" | "--native-blocks")
+        ) {
+            return blocks::run(&args, trace.as_deref());
+        }
+        let opts = parse(&args, trace.as_deref())?;
         let start = Instant::now();
         let mut check = || -> Result<()> {
             ensure!(
@@ -381,7 +392,7 @@ mod probe {
         );
         check_available(charge, recording, mixed)?;
         check()?;
-        verify_node(&opts)?;
+        verify_node(&opts.node, opts.minor)?;
         let budget = MemoryBudget::new(ceiling);
         let result = (|| -> Result<Value> {
             // HAG rechecks the opened fd's driver, PCI ID, family, compute IP
@@ -390,7 +401,7 @@ mod probe {
             let device =
                 NativeExecutionDevice::open_with_profile(&opts.node, &budget, config, PROFILE)?;
             let open_us = open_start.elapsed().as_micros();
-            verify_node(&opts)?;
+            verify_node(&opts.node, opts.minor)?;
             ensure!(
                 device.profile() == PROFILE
                     && budget.current_bytes() == charge
@@ -632,7 +643,7 @@ mod probe {
 
 #[cfg(all(target_os = "linux", feature = "hag-native"))]
 fn main() -> anyhow::Result<()> {
-    let report = probe::run()?;
+    let report = hag_qwen3vl_head_probe::run()?;
     serde_json::to_writer_pretty(std::io::stdout().lock(), &report)?;
     println!();
     Ok(())
