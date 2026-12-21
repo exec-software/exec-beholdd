@@ -289,13 +289,12 @@ def main():
     require(1 <= len(args.tokens) <= MAX_TOKENS, f"expected 1 to {MAX_TOKENS} text token IDs")
     require(all(0 <= t < VOCAB and not 151652 <= t <= 151656 for t in args.tokens),
             "invalid or visual token ID")
-    require(not args.output.exists() or not args.output.samefile(args.model),
-            "refusing to overwrite source checkpoint")
+    require(not args.output.exists(), "choose a new output file")
     with args.model.open("rb") as source, np.errstate(over="raise", invalid="raise", divide="raise"):
         meta, tensors = read_index(source)
         check_index(source, meta, tensors)
         result = forward(source, meta, tensors, args.tokens)
-    with args.output.open("wb") as target:
+    with args.output.open("xb") as target:
         np.savez(target, **result)
     logits = result["logits"]
     for rank, token in enumerate(np.argsort(-logits, kind="stable")[:5], 1):
