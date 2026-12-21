@@ -76,7 +76,7 @@ impl HeadPlan {
     }
 
     // Private so that reduced synthetic matrices cannot stand in for a bound model.
-    fn from_tensor(head: &GgufTensor) -> Result<Self> {
+    pub(crate) fn from_tensor(head: &GgufTensor) -> Result<Self> {
         ensure!(head.kind() == Q6_K, "8B output projection requires Q6_K");
         let rows = PackedRowPlan::new(
             head,

@@ -472,3 +472,55 @@ fn interrupted_layers_and_callbacks_discard_kv_and_allow_reuse() -> Result<()> {
     assert_eq!(source.cleanups.load(Ordering::Relaxed), 5);
     Ok(())
 }
+
+#[test]
+fn prompt_chunks_share_uploads_without_changing_cached_scores() -> Result<()> {
+    let gguf = checkpoint()?;
+    let device = CpuExecutionDevice::new();
+    for (width, prompt_passes) in [(1, 7), (2, 4), (4, 3)] {
+        let (model, scalar) = fixture(&gguf)?;
+        let max = scalar.memory();
+        let plan = scalar.with_prefill_size(width)?;
+        let source = Source::new(&gguf);
+        if width > 1 {
+            assert!(plan
+                .prepare_streamed(&device, &source, max, &mut || Ok(()))
+                .is_err());
+        }
+        let mut prepared =
+            plan.prepare_streamed(&device, &source, plan.memory(), &mut || Ok(()))?;
+        let prompt = [0, 1, 1, 0, 0, 1, 0];
+        let reference =
+            model.greedy_decode(&Cpu::new(), &ResidentSource::new(&gguf), &prompt, 2, false)?;
+        let mut rows = Vec::new();
+        let output = prepared.generate_with_scores(
+            &model,
+            &prompt,
+            2,
+            &[],
+            plan.working_bytes(&model, prompt.len(), 2)?,
+            || Ok(()),
+            |_| Ok(()),
+            |row| {
+                rows.extend_from_slice(row);
+                Ok(())
+            },
+        )?;
+        assert_eq!(output.generated, reference.generated);
+        assert_eq!(rows, reference.step_logits);
+        let stats = prepared.body_stats();
+        // Seven prompt lookups, one decode lookup, and one set of seven
+        // projection uploads per chunk and for the single cached position.
+        assert_eq!(stats.read_attempts, 8 + 7 * (prompt_passes + 1));
+        assert_eq!(stats.completed_tiles, stats.read_attempts);
+        assert_eq!(stats.submission_attempts, 8 * 8);
+        assert_eq!(
+            source.packed_reads.load(Ordering::Relaxed) as u64,
+            stats.read_attempts + 2
+        );
+    }
+    for invalid in [0, 3, 5, usize::MAX] {
+        assert!(fixture(&gguf)?.1.with_prefill_size(invalid).is_err());
+    }
+    Ok(())
+}

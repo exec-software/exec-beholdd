@@ -33,6 +33,7 @@ pub mod phi4mini;
 pub mod qwen35;
 pub mod qwen35moe;
 pub mod qwen3moe;
+pub mod qwen3vl_body;
 pub mod qwen3vl_head;
 pub mod qwen3vl_vision;
 pub mod tokenizer;
