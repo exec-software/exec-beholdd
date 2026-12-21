@@ -290,6 +290,14 @@ pub(super) async fn chat(
         request.temperature,
         request.max_tokens,
     )?;
+    // Reject malformed turns and URLs without waiting for a long prefill.
+    // The upload slot follows the compressed bytes through parsing, queueing
+    // and execution. Only the admitted worker may expand them into pixels.
+    let model = request.model.clone();
+    let (question, upload) =
+        tokio::task::spawn_blocking(move || parse(request).map(|question| (question, upload)))
+            .await
+            .map_err(ApiError::join)??;
     let permit = state
         .admission
         .acquire_owned()
@@ -297,7 +305,6 @@ pub(super) async fn chat(
         .map_err(ApiError::admission)?;
     let cancelled = Arc::new(AtomicBool::new(false));
     let mut cancel_on_drop = CancelOnDrop::new(cancelled.clone());
-    let model = request.model.clone();
     let id = model.clone();
     let worker = tokio::task::spawn_blocking(move || {
         let (_permit, _upload) = (permit, upload);
@@ -308,8 +315,6 @@ pub(super) async fn chat(
                 Ok(())
             }
         };
-        control().map_err(ApiError::runtime)?;
-        let question = parse(request)?;
         control().map_err(ApiError::runtime)?;
         state
             .runtime
@@ -545,6 +550,36 @@ mod tests {
         )
         .await;
         assert_eq!(response["error"]["code"], "image_too_large");
+        assert!(pair.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_image_turns_return_while_inference_is_busy() {
+        let pair = Arc::new(Pair::default());
+        let state = AppState::new(pair.clone());
+        let app = router_with_state(state.clone());
+        let _busy = state.admission.acquire().await.unwrap();
+        let mut remote = payload();
+        remote["messages"][1]["content"][1]["image_url"]["url"] = json!("https://invalid.invalid/");
+        let mut streaming = payload();
+        streaming["stream"] = json!(true);
+        for (request, code) in [
+            (remote, "unsupported_content_type"),
+            (streaming, "unsupported_value"),
+        ] {
+            let response = tokio::time::timeout(
+                Duration::from_secs(3),
+                send(
+                    app.clone(),
+                    serde_json::to_vec(&request).unwrap(),
+                    StatusCode::BAD_REQUEST,
+                ),
+            )
+            .await
+            .expect("invalid image turn waited for inference admission");
+            assert_eq!(response["error"]["code"], code);
+            assert_eq!(state.uploads.available_permits(), 2);
+        }
         assert!(pair.0.lock().unwrap().is_empty());
     }
 
