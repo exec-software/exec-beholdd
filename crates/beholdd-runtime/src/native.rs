@@ -264,6 +264,9 @@ impl NativeRuntime {
         if prompt.is_empty() {
             return Err(RequestError::EmptyPrompt.into());
         }
+        model
+            .validate_text_tokens(&prompt)
+            .map_err(|_| RequestError::UnsupportedMedia)?;
         phases.emit(native_phase::Phase::MetadataEnd);
 
         let availability = available_memory().context("discovering memory available to beholdd")?;
@@ -374,7 +377,7 @@ impl InferenceRuntime for NativeRuntime {
             // RuntimeConfig rejects HAG unless the executable contains its implementation.
             execution_backends.push("hag");
         }
-        let mut architectures = vec!["qwen3", "qwen3moe"];
+        let mut architectures = vec!["qwen3", "qwen3moe", "qwen3vl"];
         if self
             .config
             .models
@@ -614,6 +617,29 @@ impl InferenceRuntime for NativeRuntime {
         } else if default_max_new_tokens == 0 {
             return Err(RequestError::InvalidOutputLimit.into());
         }
+        // Preserve lazy planning for normal prompts. For a literal visual
+        // marker check the actual architecture before opening an SSE stream.
+        // Other tokenizers and byte models may use that text as ordinary data.
+        if entry.config.demiurge.is_none()
+            && entry.config.execution_backend == ExecutionBackend::Cpu
+            && crate::contains_visual_control(prompt)
+        {
+            let _admission = lock_runtime_execution(&self.execution, control)?;
+            let resident = entry
+                .loaded
+                .lock()
+                .map_err(|_| anyhow!("model {model:?} residency lock is poisoned"))?
+                .as_ref()
+                .map(|m| Arc::clone(&m.checkpoint));
+            let metadata = match resident {
+                Some(checkpoint) => checkpoint,
+                None => checkpoint_metadata(&entry.config, control)?,
+            };
+            control()?;
+            if metadata.arch() == Some("qwen3vl") {
+                return Err(RequestError::UnsupportedMedia.into());
+            }
+        }
         let resolved = if limits.max_evaluated_tokens.is_some() {
             // Serialize metadata work with native execution, including embedded callers.
             // Planning never evicts, publishes a model, resets KV or opens a GPU.
@@ -745,6 +771,9 @@ impl InferenceRuntime for NativeRuntime {
                 memory_budget_bytes,
             } => {
                 let model = loaded.model.qwen3()?;
+                model
+                    .validate_text_tokens(&prompt)
+                    .map_err(|_| RequestError::UnsupportedMedia)?;
                 let execution_plan = plan_for_request(
                     model,
                     &entry.config,
@@ -975,10 +1004,7 @@ fn plan_for_request(
     let weight_memory = model.weight_memory()?;
     let generate_buffer_bytes =
         model.greedy_generate_buffer_bytes(prompt_tokens, max_new_tokens)?;
-    let cpu_scratch_bytes = weight_memory
-        .largest_matvec_elements()
-        .checked_mul(std::mem::size_of::<f32>() as u64)
-        .context("CPU dequantized-weight scratch byte count overflows")?;
+    let cpu_scratch_bytes = Cpu::MATVEC_SCRATCH_BYTES;
     let runtime_headroom_bytes = config
         .runtime_headroom_bytes
         .unwrap_or(default_runtime_headroom_bytes);
@@ -1154,6 +1180,10 @@ mod tests {
         }
 
         fn with_value(value: Option<(u32, Vec<u8>)>) -> Result<Self> {
+            Self::with_metadata("tokenizer.chat_template", value)
+        }
+
+        fn with_metadata(key: &str, value: Option<(u32, Vec<u8>)>) -> Result<Self> {
             use std::io::Write;
             use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1168,7 +1198,6 @@ mod tests {
             bytes.extend_from_slice(&0u64.to_le_bytes()); // No tensors or payload.
             bytes.extend_from_slice(&u64::from(value.is_some()).to_le_bytes());
             if let Some((kind, value)) = value {
-                let key = "tokenizer.chat_template";
                 bytes.extend_from_slice(&(key.len() as u64).to_le_bytes());
                 bytes.extend_from_slice(key.as_bytes());
                 bytes.extend_from_slice(&kind.to_le_bytes());
@@ -1289,6 +1318,43 @@ models:
             Some(RequestError::ContextCapacity { capacity: 64, .. })
         ));
         assert!(!runtime.models()?[0].loaded);
+        Ok(())
+    }
+
+    #[test]
+    fn vl_raw_planning_rejects_visual_controls_before_streaming_only_for_vl() -> Result<()> {
+        for arch in ["qwen3vl", "qwen3", "qwen3moe"] {
+            let mut value = (arch.len() as u64).to_le_bytes().to_vec();
+            value.extend_from_slice(arch.as_bytes());
+            let fixture =
+                TemplateMetadataFixture::with_metadata("general.architecture", Some((8, value)))?;
+            let runtime = fixture.runtime();
+            runtime.plan_request("template", "Hello!", Some(1), 16)?;
+            for marker in [
+                "vision_start",
+                "vision_end",
+                "vision_pad",
+                "image_pad",
+                "video_pad",
+            ] {
+                let result = runtime.plan_request(
+                    "template",
+                    &format!("prefix<|{marker}|>suffix"),
+                    Some(1),
+                    16,
+                );
+                if arch == "qwen3vl" {
+                    let error = result.unwrap_err();
+                    assert_eq!(
+                        error.downcast_ref::<RequestError>(),
+                        Some(&RequestError::UnsupportedMedia)
+                    );
+                } else {
+                    result?;
+                }
+            }
+            assert!(!runtime.models()?[0].loaded);
+        }
         Ok(())
     }
 
@@ -1877,7 +1943,10 @@ models:
         .unwrap();
         assert_eq!(runtime.descriptor().runtime, RuntimeKind::Native);
         assert_eq!(runtime.descriptor().execution_backends, ["cpu"]);
-        assert_eq!(runtime.descriptor().architectures, ["qwen3", "qwen3moe"]);
+        assert_eq!(
+            runtime.descriptor().architectures,
+            ["qwen3", "qwen3moe", "qwen3vl"]
+        );
         assert_eq!(runtime.descriptor().model_formats, ["gguf"]);
         assert!(runtime.descriptor().operations.unload);
         runtime.unload("owner/model").unwrap();

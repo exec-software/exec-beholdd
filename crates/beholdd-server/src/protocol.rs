@@ -523,17 +523,7 @@ fn render_qwen3(
     }
     // Check the rendered text too, since markers can span normalized parts
     // or arrive in a tool definition, argument string or historical result.
-    if history == QwenHistory::Literal
-        && [
-            "<|vision_start|>",
-            "<|vision_end|>",
-            "<|vision_pad|>",
-            "<|image_pad|>",
-            "<|video_pad|>",
-        ]
-        .iter()
-        .any(|marker| prompt.contains(marker))
-    {
+    if history == QwenHistory::Literal && beholdd_runtime::contains_visual_control(&prompt) {
         return Err(ProtocolError::unsupported_message_content(
             "Qwen3-VL text completion does not accept vision placeholders",
         ));

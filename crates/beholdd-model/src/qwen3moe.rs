@@ -122,6 +122,8 @@ pub enum QwenArchitecture {
     Qwen3Moe,
 }
 
+const VL_CHAT_START: usize = 151_644;
+const VL_CHAT_MARKERS: [&str; 2] = ["<|im_start|>", "<|im_end|>"];
 const VISION_START: u32 = 151_652;
 const VISION_CONTROLS: [&str; 5] = [
     "<|vision_start|>",
@@ -423,32 +425,61 @@ fn validate_vl_tokenizer(g: &Gguf, vocab: usize) -> Result<()> {
     {
         bail!("qwen3vl text execution requires a qwen2 GPT-2 tokenizer");
     }
-    let controls = |key: &str| {
-        let entries = meta
-            .get(key)
+    validate_vl_boundaries(
+        meta.get("tokenizer.ggml.eos_token_id"),
+        meta.get("tokenizer.ggml.add_bos_token"),
+        meta.get("tokenizer.ggml.add_eos_token"),
+    )?;
+    let entries = |key: &str| {
+        meta.get(key)
             .and_then(Value::as_arr)
             .filter(|entries| entries.len() == vocab)
-            .with_context(|| format!("missing or mismatched qwen3vl {key}"))?;
-        let start = VISION_START as usize;
-        entries
-            .get(start..start + VISION_CONTROLS.len())
-            .with_context(|| format!("qwen3vl {key} lacks visual control slots"))
+            .with_context(|| format!("missing or mismatched qwen3vl {key}"))
     };
-    validate_vl_controls(
-        controls("tokenizer.ggml.tokens")?,
-        controls("tokenizer.ggml.token_type")?,
-    )
+    let names = entries("tokenizer.ggml.tokens")?;
+    let kinds = entries("tokenizer.ggml.token_type")?;
+    for (start, expected) in [
+        (VL_CHAT_START, &VL_CHAT_MARKERS[..]),
+        (VISION_START as usize, &VISION_CONTROLS[..]),
+    ] {
+        let slots = start..start + expected.len();
+        validate_vl_controls(
+            names
+                .get(slots.clone())
+                .context("missing qwen3vl control slots")?,
+            kinds.get(slots).context("missing qwen3vl control types")?,
+            expected,
+        )?;
+    }
+    Ok(())
 }
 
-fn validate_vl_controls(names: &[Value], kinds: &[Value]) -> Result<()> {
+fn validate_vl_boundaries(
+    eos: Option<&Value>,
+    add_bos: Option<&Value>,
+    add_eos: Option<&Value>,
+) -> Result<()> {
+    // The pinned template already frames each turn. Automatic BOS/EOS
+    // insertion would change both the prefix and the generated stop boundary.
+    if eos.and_then(Value::as_u64) != Some((VL_CHAT_START + 1) as u64)
+        || ![add_bos, add_eos]
+            .iter()
+            .all(|flag| matches!(flag, None | Some(Value::Bool(false))))
+    {
+        bail!("qwen3vl requires <|im_end|> as EOS and no automatic BOS/EOS insertion");
+    }
+    Ok(())
+}
+
+fn validate_vl_controls(names: &[Value], kinds: &[Value], expected: &[&str]) -> Result<()> {
     // Bind the guard to the tokenizer's actual control slots, not just to the
     // architecture tag. A different vocabulary needs a separate profile.
-    if !names.iter().map(Value::as_str).eq(VISION_CONTROLS.map(Some))
-        || kinds.len() != VISION_CONTROLS.len()
+    if !names.iter().map(Value::as_str).eq(expected.iter().copied().map(Some))
+        || kinds.len() != expected.len()
         // Both GGUF control and user-defined tokens are parsed as special IDs.
         || !kinds.iter().all(|kind| matches!(kind.as_u64(), Some(3 | 4)))
     {
-        bail!("unexpected qwen3vl visual control IDs or token types");
+        bail!("unexpected qwen3vl control IDs or token types");
     }
     Ok(())
 }
@@ -1387,17 +1418,35 @@ mod tests {
     }
 
     #[test]
+    fn qwen3vl_requires_template_boundaries_and_stop_id() {
+        let eos = Value::U(151_645);
+        let off = Value::Bool(false);
+        assert!(validate_vl_boundaries(Some(&eos), None, Some(&off)).is_ok());
+        assert!(validate_vl_boundaries(None, None, None).is_err());
+        assert!(validate_vl_boundaries(Some(&Value::U(151_643)), None, None).is_err());
+        for bad in [Value::Bool(true), Value::U(0)] {
+            assert!(validate_vl_boundaries(Some(&eos), Some(&bad), None).is_err());
+            assert!(validate_vl_boundaries(Some(&eos), None, Some(&bad)).is_err());
+        }
+        let mut names = VL_CHAT_MARKERS.map(|name| Value::Str(name.to_owned()));
+        let kinds = [Value::U(3), Value::U(3)];
+        assert!(validate_vl_controls(&names, &kinds, &VL_CHAT_MARKERS).is_ok());
+        names.swap(0, 1);
+        assert!(validate_vl_controls(&names, &kinds, &VL_CHAT_MARKERS).is_err());
+    }
+
+    #[test]
     fn qwen3vl_refuses_media_ids_and_mismatched_tokenizer_slots() {
         let mut names = VISION_CONTROLS.map(|name| Value::Str(name.to_owned()));
         let mut kinds = vec![Value::I(3); names.len()];
-        assert!(validate_vl_controls(&names, &kinds).is_ok());
+        assert!(validate_vl_controls(&names, &kinds, &VISION_CONTROLS).is_ok());
         kinds[2] = Value::U(4);
-        assert!(validate_vl_controls(&names, &kinds).is_ok());
+        assert!(validate_vl_controls(&names, &kinds, &VISION_CONTROLS).is_ok());
         kinds[2] = Value::I(1);
-        assert!(validate_vl_controls(&names, &kinds).is_err());
+        assert!(validate_vl_controls(&names, &kinds, &VISION_CONTROLS).is_err());
         kinds[2] = Value::I(3);
         names.swap(3, 4);
-        assert!(validate_vl_controls(&names, &kinds).is_err());
+        assert!(validate_vl_controls(&names, &kinds, &VISION_CONTROLS).is_err());
         let vl = QwenArchitecture::Qwen3VlText;
         assert!(vl.validate_text_tokens(&[151_651, 151_657]).is_ok());
         for id in 151_652..=151_656 {

@@ -19,6 +19,7 @@ mod native;
 #[cfg(feature = "managed-workers")]
 pub mod video;
 
+pub use beholdd_model::qwen3moe::contains_visual_control;
 #[cfg(feature = "managed-workers")]
 pub use byte_model::{ByteModelConfig, ConfiguredRuntime};
 pub use config::{
@@ -177,6 +178,9 @@ pub enum RequestError {
     /// A completion requires at least one encoded prompt token.
     #[error("generation requires a nonempty prompt")]
     EmptyPrompt,
+    /// The text-only Qwen3-VL route was asked to consume a visual placeholder.
+    #[error("Qwen3-VL text completion does not accept vision placeholders")]
+    UnsupportedMedia,
     /// An explicit or default output limit must permit at least one token.
     #[error("max_new_tokens must be greater than zero")]
     InvalidOutputLimit,

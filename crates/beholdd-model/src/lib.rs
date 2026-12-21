@@ -9,7 +9,7 @@
 //!   2. composed    -- Rust assembling published operators
 //!   3. novel op    -- a new kernel, which then becomes available to levels 1 and 2
 //!
-//! Dense `qwen3` and routed `qwen3moe` are level-2 architectures sharing one strict
+//! Dense `qwen3`, `qwen3vl` text and routed `qwen3moe` share one strict
 //! attention/tokenizer core and distinct feed-forward binders.
 //!
 //! Does NOT own: where weights come from.
@@ -28,6 +28,7 @@ pub mod mimo2;
 pub mod nomic;
 pub mod qwen35;
 pub mod qwen3moe;
+pub mod qwen3vl_vision;
 pub mod tokenizer;
 
 pub use qwen3moe::{

@@ -740,7 +740,7 @@ fn registration_listing_limits_and_idempotent_unload_never_open_missing_checkpoi
     .unwrap();
     assert_eq!(
         runtime.descriptor().architectures,
-        ["qwen3", "qwen3moe", "qwen35"]
+        ["qwen3", "qwen3moe", "qwen3vl", "qwen35"]
     );
     assert_eq!(runtime.descriptor().execution_backends, ["cpu", "hag"]);
     let models = runtime.models().unwrap();

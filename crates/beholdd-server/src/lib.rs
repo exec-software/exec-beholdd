@@ -1349,6 +1349,7 @@ impl ApiError {
         if let Some(request) = error.downcast_ref::<RequestError>() {
             let (param, code) = match request {
                 RequestError::EmptyPrompt => ("messages", "invalid_value"),
+                RequestError::UnsupportedMedia => ("prompt", "unsupported_content_type"),
                 RequestError::InvalidOutputLimit => ("max_tokens", "invalid_value"),
                 RequestError::ContextCapacity { .. } => ("max_tokens", "context_length_exceeded"),
             };

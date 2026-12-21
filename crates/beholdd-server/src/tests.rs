@@ -653,7 +653,7 @@ async fn native_info_is_metadata_free_and_does_not_claim_checkpoint_compatibilit
             "generation": 2,
             "runtime": "native",
             "execution_backends": ["cpu"],
-            "architectures": ["qwen3", "qwen3moe"],
+            "architectures": ["qwen3", "qwen3moe", "qwen3vl"],
             "model_formats": ["gguf"],
             "operations": {"unload": true},
             "video": {"enabled": false},
