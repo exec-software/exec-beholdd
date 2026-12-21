@@ -129,11 +129,63 @@ checkpoint page cache, driver-private allocations, all other activations and
 KV state need separate budgets. A single HAG weight arena is bounded at 1 GiB.
 Even the text checkpoint alone exceeds that limit.
 
-The next hardware test should compare both projected score vectors and
-greedy IDs against the CPU reference, check repeated input changes and
-fences, and record upload, score readback and per-token latency before
-choosing a production route. A passing small-model lifecycle gate cannot
-qualify this head.
+## Deferred native output-head check
+
+The Linux-only [development probe](../crates/beholdd-model/examples/hag_qwen3vl_head_probe.rs)
+uses the real `Qwen35Probe` queue. The coverage example and its CPU
+rehearsal have no route to this entry point. No live qualification is
+claimed. Freeze the build revision, binary and both GGUF digests externally.
+The probe checks the binding identities, shapes, tensor counts and encoded
+extents. It also checks that both files retain the same device, inode, size
+and timestamps across the CPU and GPU traversals. Those checks do not
+authenticate the files.
+
+Use the [development supervisor](development.md#optional-linux-resource-supervisor)
+for the whole process. Set `BEHOLDD_HAG_RENDER_NODE` to the specific
+approved `/dev/dri/renderDNNN` path. The probe rejects aliases, missing
+arguments and tracing settings other than exactly `0`. HAG checks the
+opened descriptor for AMDGPU, PCI device `0x1586`, family 150, GC 11.5.1
+and compute ring 0. It never searches for an alternative device. The
+180-second cooperative limit cannot interrupt an in-flight native wait.
+The supervisor must enforce the hard deadline, temperature and memory caps.
+
+Build separately and run the CPU rehearsal above before the hardware pass.
+
+```sh
+python3 tools/run_dev_guarded.py -- env CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+  cargo build --locked --release -p beholdd-model --features hag-native \
+  --example hag_qwen3vl_head_probe
+python3 tools/run_dev_guarded.py -- env HAG_TRACE_SUBMISSION=0 \
+  "$CARGO_TARGET_DIR/release/examples/hag_qwen3vl_head_probe" \
+  --native "${BEHOLDD_HAG_RENDER_NODE:?set an explicit render node}" streamed \
+  "$BEHOLDD_QWEN3_VL_MODEL" "$BEHOLDD_QWEN3_VL_PROJECTOR"
+```
+
+Review a successful streamed receipt before issuing a separate run with
+`resident` in place of `streamed`. Stop on any refusal, mismatch, timeout or
+cleanup failure. The queue budget is 4 MiB for streaming and 512 MiB for
+residency. Recording metadata is capped at 1 MiB. The process checks host
+and cgroup headroom before computing the two CPU references and again before
+opening the queue. Its forecast includes the packed head in file cache,
+queue charge, source and transfer buffers, recording, input and score vectors,
+and another 512 MiB for overhead.
+
+Each run uses two synthetic inputs whose CPU greedy IDs must differ. A
+64-row CPU traversal computes all scores before the first device check.
+The GPU projects both inputs in 512-row tiles. Each pass must match all
+151,936 finite scores bit for bit and preserve the first maximum. The probe
+checks uploads, reads, tensor initialization and sentinel writes, arena
+usage and queue health at each stage. Two passes must complete 594 fenced
+dispatches with 594 streamed submissions or two resident submissions.
+A zero queue budget after drop is required for success.
+
+The JSON receipt includes CPU reference time, queue open and preparation
+times, and wall time for each complete projection in microseconds.
+Projection time includes writes, dispatches, waits and score readback.
+Streaming also includes source reads and uploads. Resident upload time is
+part of preparation. Transfer byte counts are reported separately. A pass
+covers this single output head only. Serving and full-graph qualification
+remain separate.
 
 ## Q5_K shader candidate
 
