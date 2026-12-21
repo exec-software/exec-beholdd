@@ -618,7 +618,10 @@ mod tests {
                         );
                     }
                 }
-                2 => payload.resize(payload.len() + elements / 32 * 18, 0),
+                2 | 3 | 6 | 7 | 9 => {
+                    let (block, bytes) = ggml_block_geometry(*kind).unwrap();
+                    payload.resize(payload.len() + elements / block * bytes, 0);
+                }
                 _ => panic!("unimplemented fixture format"),
             }
             payload.resize(payload.len().next_multiple_of(32), 0);
@@ -818,11 +821,29 @@ mod tests {
     }
 
     #[test]
+    fn classic_down_matrices_prepare_in_both_cpu_plans() {
+        for kind in [2, 3, 6, 7] {
+            let fixture = make_fixture(true, kind);
+            let model = QwenModel::load(&fixture.checkpoint).unwrap();
+            let source = CountingSource::new(&fixture.checkpoint);
+            let device = CpuExecutionDevice::new();
+            let ffn = model.dense_ffn_plan(0).unwrap();
+            ffn.prepare(&device, &source, limits(&ffn)).unwrap();
+            assert_eq!(source.reads.lock().unwrap().len(), 3);
+            let block = model.dense_ffn_block_plan(0).unwrap();
+            block
+                .prepare(&device, &source, block_limits(&block))
+                .unwrap();
+            assert_eq!(source.reads.lock().unwrap().len(), 7);
+        }
+    }
+
+    #[test]
     fn routed_architecture_and_unsupported_format_are_refused() {
         let routed = make_fixture(false, 8);
         let model = QwenModel::load(&routed.checkpoint).unwrap();
         assert!(model.dense_ffn_plan(0).is_err());
-        let unsupported = make_fixture(true, 2);
+        let unsupported = make_fixture(true, 9); // Q8_1 has storage geometry but no CPU weight kernel.
         let model = QwenModel::load(&unsupported.checkpoint).unwrap();
         let plan = model.dense_ffn_plan(0).unwrap();
         let source = CountingSource::new(&unsupported.checkpoint);
@@ -981,7 +1002,7 @@ mod tests {
         let routed = make_fixture(false, 8);
         let model = QwenModel::load(&routed.checkpoint).unwrap();
         assert!(model.dense_ffn_block_plan(0).is_err());
-        let unsupported = make_fixture(true, 2);
+        let unsupported = make_fixture(true, 9); // Q8_1 has storage geometry but no CPU weight kernel.
         let source = CountingSource::new(&unsupported.checkpoint);
         let model = QwenModel::load(&unsupported.checkpoint).unwrap();
         let plan = model.dense_ffn_block_plan(0).unwrap();
