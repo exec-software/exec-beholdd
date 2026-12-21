@@ -1,6 +1,8 @@
 # Qwen3-VL-8B GPU migration
 
-The first candidate is the untied output head after the final language
+The [streamed text path](#stream-the-language-matrices) covers all 254 packed
+language matrices in development. The isolated head path below can still
+exercise just the untied output projection after the final language
 RMSNorm. It takes one 4,096-element vector and produces 151,936 scores. It
 has no KV state, image coordinates or dependencies on earlier GPU operators.
 The existing `Qwen35Probe` library can express its Q6_K matrix in row tiles.
@@ -100,13 +102,129 @@ the streamed pass and both resident replays. Repeat it through the new
 binding before using those results to assess a device. GPU numerical
 accuracy and timing need live measurements.
 
+## Stream the language matrices
+
+[TextPlan](../crates/beholdd-model/src/qwen3vl_body.rs) sends the selected
+Q4_K embedding row, every query, key, value, attention output, gate, up
+and down projection, and the untied Q6_K head to a caller-selected
+execution device. The dedicated `Qwen3VlProbe` HAG library adds Q5_K and
+IQ4_XS matvec programs. These additions are confined to the development
+profile. The older `Qwen35Probe` and dense serving profile keep their own
+format checks and program slots.
+
+The schedule covers all 254 packed language matrices in the pinned 8B
+UD-Q4_K_XL export. CPU code still performs normalization, rotary positions,
+attention, KV updates, SwiGLU, residuals and greedy selection. There is no
+image input to this diagnostic. Neither the HTTP nor embedded serving path
+opens this profile. No live GPU performance or accuracy result is available.
+
+1. Call `TextPlan::bind(&model, &language)` with the same open GGUF used
+   to construct the model. Binding validates the language geometry,
+   tensor inventory, matrix shapes and encoding counts by operator.
+2. Use `with_prefill_size(2)` or `with_prefill_size(4)` to reuse uploads
+   across consecutive prompt tokens. The default is one. A three-token
+   tail uses two positions followed by one. Embeddings and cached decode
+   always process a single row at a time.
+3. Check `memory()`, `working_bytes()` and, for HAG, `hag_requirements()`.
+   Budget the source cache, native staging, caller-owned data, allocator
+   and driver overhead separately. Set up an explicit, serialized queue.
+4. Call `prepare_streamed` with the source, queue, ceilings and cancellation
+   callback, then `generate_with_scores`. The score observer sees every
+   selected row including a matched stop. The emitter only sees content
+   IDs. Calls share the prepared device and use independent CPU KV caches.
+
+The scheduler avoids CPU matrix prefetch for offloaded layers. Each packed
+tile is read and uploaded once per chunk. Scalar applications have disjoint
+input and output views. Each application waits for its own fence before the
+next dispatch. Scratch destinations start with NaNs and are checked for
+finite results before use. A cancelled read, recording error, failed wait,
+invalid score or callback failure ends the request. No CPU retry is issued.
+The normal device quarantine policy still applies.
+
+### Planned transfers
+
+The table gives calculated logical costs for this checkpoint. A body pass
+covers all 36 blocks. Only positions that select a token need a head pass.
+The report's `streamed_text` field keeps these counts separate from the
+earlier Qwen35 operator inventory. Its `prefill_chunks` array compares
+one, two and four rows per upload. The `block_probe.traffic` totals include
+both head passes and the one-time initialization of the persistent views.
+
+| Work | Packed bytes read and uploaded | Distinct tiles | Fenced applications |
+| --- | ---: | ---: | ---: |
+| One position, including embedding | 4,280,944,896 | 3,349 | 3,349 |
+| Two prompt positions sharing projection tiles | 4,280,947,200 | 3,350 | 6,698 |
+| One output head | 510,504,960 | 297 | 297 |
+| Two-token prefill and one cached position, with two head passes | 9,582,902,016 | 7,293 | 10,641 |
+
+A 4,096-column matrix uses 512-row tiles. A 12,288-column down projection
+uses 170-row tiles to keep the decoded equivalent within 8 MiB. The largest
+packed tile is 1,720,320 bytes. Two persistent head views use 624,128 bytes.
+Each concurrent body position needs at most another 65,536 bytes of device
+tensor capacity. The selected-row dispatch also binds a four-byte dummy
+parameter. The HAG arena plan reserves one auxiliary page.
+
+The two-token prefill saves one 4,280,942,592-byte upload of the body
+projections. Fence count is unchanged. Peak footprint and actual throughput
+must be measured separately. The next larger transfer reduction would
+come from retaining more weights or activations on the device.
+
+### Deferred packed language checks
+
+Use the [development supervisor](development.md#optional-linux-resource-supervisor)
+and the device and checkpoint requirements in the [head procedure](#deferred-native-output-head-check).
+The commands below are for later qualification on an approved host.
+Build the examples first. Use a common target directory for all commands.
+
+```sh
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/beholdd/target}"
+python3 tools/run_dev_guarded.py -- env CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+  cargo build --locked --offline --release --no-default-features -p beholdd-model \
+  --features hag-native --example hag_qwen3vl_quant_probe \
+  --example hag_qwen3vl_head_probe --example qwen3vl_hag_coverage
+examples="$CARGO_TARGET_DIR/release/examples"
+python3 tools/run_dev_guarded.py -- "$examples/hag_qwen3vl_quant_probe" --cpu
+python3 tools/run_dev_guarded.py -- "$examples/hag_qwen3vl_head_probe" --cpu-blocks \
+  "$BEHOLDD_QWEN3_VL_MODEL" "$BEHOLDD_QWEN3_VL_PROJECTOR"
+```
+
+The [quantization probe](../crates/beholdd-model/examples/hag_qwen3vl_quant_probe.rs)
+uses no checkpoints. It checks 16 synthetic cases with 1, 63, 64 and 65
+rows at widths 4,096 and 12,288, two inputs per recording and canaries
+around each destination. The CPU-only modes never inspect a render node.
+The [block comparison](../crates/beholdd-model/examples/hag_qwen3vl_head_probe/blocks.rs)
+uses two prompt IDs and requests two selections. It compares the streamed
+schedule against ordinary CPU decode, including both complete vocabulary
+rows, callback order and termination. The matching F16 projector is bound
+for identity. No vision weights are executed.
+
+Review the CPU results, then run each native command separately. Stop
+after any failure. Use only the explicit guarded render node.
+
+```sh
+python3 tools/run_dev_guarded.py -- env HAG_TRACE_SUBMISSION=0 \
+  "$examples/hag_qwen3vl_quant_probe" --native "${BEHOLDD_HAG_RENDER_NODE:?}"
+python3 tools/run_dev_guarded.py -- env HAG_TRACE_SUBMISSION=0 \
+  "$examples/hag_qwen3vl_head_probe" --native-blocks "${BEHOLDD_HAG_RENDER_NODE:?}" \
+  "$BEHOLDD_QWEN3_VL_MODEL" "$BEHOLDD_QWEN3_VL_PROJECTOR"
+```
+
+The synthetic check expects 1,544 bitwise matches and 32 fenced dispatches.
+The block check uses two-row prefill and requires bitwise equality for
+303,872 finite logits, matching greedy IDs, 10,641 physical dispatches,
+9,650,343,180 host-write bytes and 18,074,624 host-read bytes. The checks
+also enforce queue counters, zero live resources after teardown and a
+released memory budget. Their queue ceilings are 2 and 4 MiB respectively.
+The respective 60- and 240-second cooperative limits cannot interrupt an
+in-flight device wait. Keep external hard time, thermal and memory limits.
+
 ## Operator inventory
 
 The language checkpoint contains 399 tensors totaling 5,142,740,992 encoded
 bytes. The projector contains 352 tensors totaling 1,159,009,216 bytes.
 These counts exclude GGUF headers and alignment.
 
-| Component | Tensors | Encoded bytes | Current operator coverage |
+| Component | Tensors | Encoded bytes | Qwen35Probe operator coverage |
 | --- | ---: | ---: | --- |
 | Text Q4_K | 153 | 2,808,446,976 | Tiled matrix products and selected embedding row |
 | Text Q6_K | 56 | 1,418,833,920 | Tiled matrix products, including output |
@@ -116,7 +234,7 @@ These counts exclude GGUF headers and alignment.
 | Vision F16 | 118 | 1,146,544,128 | Missing F16 projections and patch filters |
 | Vision F32 | 234 | 12,465,088 | Position table, normalization and bias parameters |
 
-The profile can cover 209 of the 254 language matrices, totaling
+The older Qwen35Probe profile can cover 209 of the 254 language matrices, totaling
 4,227,280,896 encoded bytes. One position
 using a vocabulary projection would read 3,877,222,656 bytes for the eligible
 operators under the proposed streamed schedule, including only one embedding
@@ -126,10 +244,9 @@ Covering a large fraction of bytes does not imply the same fraction of
 execution time.
 
 The resident dense model planner requires `qwen3` with a tied Q8_0 vocabulary.
-It rejects this graph. DenseQwen3's BF16 shader cannot decode F16. Completing
-the language graph also requires the missing quantizers, slicing the
-12,288-wide SwiGLU activation, interleaved multimodal rotary coordinates and
-DeepStack additions. A GPU encoder needs F16 patch and linear operations,
+It rejects this graph. DenseQwen3's BF16 shader cannot decode F16. A device-resident language graph still needs
+normalization, attention and KV, the 12,288-wide SwiGLU activation,
+multimodal rotary coordinates, residuals and DeepStack additions. A GPU encoder needs F16 patch and linear operations,
 position interpolation, affine LayerNorm, GELU and noncausal attention.
 
 ## Isolated head costs
@@ -256,7 +373,7 @@ bytes and 128 low-plane bytes. Each of eight groups reads a different
 bit from the same high plane. One lane owns a complete row and adds the
 products in increasing column order.
 
-The candidate is kept in test code. The profile continues to reject Q5_K.
+Only the explicit Qwen3VlProbe development profile accepts Q5_K matvecs.
 The scalar check sweeps all 32 code values at every column in two adjacent
 blocks and compares with the CPU packed dot product. The LLVM check assembles
 the source, compares all 904 bytes including instruction-fetch padding and
@@ -284,8 +401,7 @@ qualification pass.
 ## IQ4_XS shader candidate
 
 The [IQ4_XS matvec](../crates/beholdd-backend/src/hag/kernels/iq4_xs_matvec_gfx1151.s)
-targets the other 20 language matrices. Like Q5_K it is compiled only
-for tests. Each 136-byte block contains one half-precision factor, eight
+targets the other 20 language matrices through Qwen3VlProbe. Each 136-byte block contains one half-precision factor, eight
 six-bit scales biased by 32 and 128 bytes of nonlinear codes. The kernel
 selects a signed byte from four packed scalar registers using the four-bit
 index. It reads the low nibbles before the high nibbles to keep additions
@@ -303,6 +419,5 @@ python3 tools/run_dev_guarded.py -- env BEHOLDD_QWEN3_VL_MODEL="$BEHOLDD_QWEN3_V
   real_qwen3vl_iq4_candidate -- --ignored
 ```
 
-With both prototypes, every packed language matrix format has shader
-source. The current profile can still schedule only the original 209
-matrices. Neither prototype is registered for device dispatch.
+Both shaders are registered for explicit development dispatch. Keep them
+out of serving until the supervised comparisons and lifecycle checks pass.

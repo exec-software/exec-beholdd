@@ -433,9 +433,10 @@ The experimental Qwen3.6 path combines a 40-layer hybrid decoder with its
 own BF16 projector. [Product replacement](docs/research/native-qwen36-vision.md)
 still needs independent reference and end-to-end evidence for that exact pair
 before changing Antimatter. The [GPU migration](docs/qwen3vl-hag-coverage.md)
-has an explicit 8B output-head probe for isolated projection and for CPU
-text generation with a prepared HAG head. Hardware checks are pending.
-Image serving remains on CPU.
+covers the isolated head and a streamed schedule for all 254 packed
+language matrices, with one-, two- and four-token prefill chunks. Hardware
+qualification and device-resident activations, KV and attention remain open.
+Qwen3-VL serving stays on CPU.
 
 ---
 

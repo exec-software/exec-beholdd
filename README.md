@@ -20,8 +20,8 @@ Nano 4B, Qwen3-Coder-Next and Qwen3.6-35B-A3B without a projector.
 All six await qualification.
 HAG is an explicitly selected experimental backend, including scoped dense-Qwen3
 qualification and ongoing OpenMythos development. CPU remains the default.
-See the [8B GPU operator inventory](docs/qwen3vl-hag-coverage.md) for the
-first projection to move and the kernels still needed. Vulkan and HIP
+The [8B HAG development probe](docs/qwen3vl-hag-coverage.md#stream-the-language-matrices)
+streams all 254 packed language matrices. Qwen3-VL serving stays on CPU. Vulkan and HIP
 operator benchmarks are separate from serving qualification.
 
 The public source history starts at rolling version **v1**. Cargo's `0.0.1`
