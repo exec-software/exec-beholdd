@@ -271,3 +271,172 @@ fn cancellation_and_nonfinite_results_do_not_publish_or_poison_the_next_call() -
     assert_eq!(output, expected.map(|value| -value));
     Ok(())
 }
+
+#[test]
+fn prefill_reuses_each_tile_and_preserves_token_order() -> Result<()> {
+    let device = CpuExecutionDevice::new();
+    for (kind, code) in [(12, 1.), (13, 17.), (14, -32.), (23, 1.)] {
+        let gguf = fixture(kind, 256, 513)?;
+        let tensor = gguf.get("w").unwrap();
+        let projection = Projection::bind(tensor)?;
+        let source = ResidentSource::new(&gguf);
+        for tokens in [1, 2, 4] {
+            let mut x = vec![0.; tokens * 256];
+            let values = [1., -0.5, 2., -4.];
+            for i in 0..tokens {
+                x[i * 256 + i] = values[i];
+            }
+            let mut y = vec![f32::NAN; tokens * 513];
+            let mut stats = StreamStats::default();
+            let mut chunk = ChunkStreamStats::default();
+            projection.project_chunk(
+                &device,
+                &source,
+                &x,
+                &mut y,
+                &mut || Ok(()),
+                &mut stats,
+                &mut chunk,
+            )?;
+            for (value, row) in values.iter().zip(y.chunks_exact(513)) {
+                for (i, output) in row.iter().enumerate() {
+                    assert_eq!(*output, *value * code * (1. + i as f32 / 1024.));
+                }
+            }
+            assert_eq!(stats.read_attempts, 2);
+            assert_eq!(stats.returned_read_bytes, tensor.nbytes());
+            assert_eq!(stats.uploaded_bytes, tensor.nbytes());
+            assert_eq!(stats.completed_tiles, 2);
+            assert_eq!(stats.submission_attempts, 2 * tokens as u64);
+            assert_eq!(chunk.completed_applications, 2 * tokens as u64);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_or_incomplete_prefill_never_exposes_a_prefix() -> Result<()> {
+    let gguf = fixture(13, 256, 513)?;
+    let projection = Projection::bind(gguf.get("w").unwrap())?;
+    let device = CpuExecutionDevice::new();
+    let source = ResidentSource::new(&gguf);
+    let mut x = vec![1.; 4 * 256];
+    let mut y = vec![9.; 4 * 513];
+    let mut stats = StreamStats::default();
+    let mut chunk = ChunkStreamStats::default();
+    for (input, output) in [(0, 0), (257, 513), (768, 3 * 513), (512, 513)] {
+        assert!(projection
+            .project_chunk(
+                &device,
+                &source,
+                &x[..input],
+                &mut y[..output],
+                &mut || Ok(()),
+                &mut stats,
+                &mut chunk
+            )
+            .is_err());
+    }
+    x[1023] = f32::NAN;
+    assert!(projection
+        .project_chunk(
+            &device,
+            &source,
+            &x,
+            &mut y,
+            &mut || Ok(()),
+            &mut stats,
+            &mut chunk
+        )
+        .is_err());
+    assert_eq!(stats, StreamStats::default());
+    assert_eq!(chunk, ChunkStreamStats::default());
+    x[1023] = 1.;
+
+    // A failure reading the second tile comes after four complete matvecs.
+    assert!(projection
+        .project_chunk(
+            &device,
+            &ShortTail(&gguf),
+            &x,
+            &mut y,
+            &mut || Ok(()),
+            &mut stats,
+            &mut chunk
+        )
+        .is_err());
+    assert_eq!(stats.completed_tiles, 1);
+    assert_eq!(chunk.completed_applications, 4);
+    assert!(y.iter().all(|&value| value == 9.));
+
+    // Only the last token overflows. Even the first three valid rows stay private.
+    x[1023] = f32::MAX;
+    assert!(projection
+        .project_chunk(
+            &device,
+            &source,
+            &x,
+            &mut y,
+            &mut || Ok(()),
+            &mut stats,
+            &mut chunk
+        )
+        .is_err());
+    assert!(y.iter().all(|&value| value == 9.));
+    Ok(())
+}
+
+#[test]
+fn late_chunk_cancellation_during_readback_keeps_destination_and_allows_reuse() -> Result<()> {
+    let gguf = fixture(23, 256, 3)?;
+    let projection = Projection::bind(gguf.get("w").unwrap())?;
+    let device = CpuExecutionDevice::new();
+    let source = ResidentSource::new(&gguf);
+    let mut stats = StreamStats::default();
+    let mut chunk = ChunkStreamStats::default();
+    let mut y = [0.; 12];
+    let mut polls = 0;
+    projection.project_chunk(
+        &device,
+        &source,
+        &[1.; 1024],
+        &mut y,
+        &mut || {
+            polls += 1;
+            Ok(())
+        },
+        &mut stats,
+        &mut chunk,
+    )?;
+    let previous = y;
+    projection
+        .project_chunk(
+            &device,
+            &source,
+            &[-1.; 1024],
+            &mut y,
+            &mut || {
+                polls -= 1;
+                ensure!(polls != 1, "cancel before last readback");
+                Ok(())
+            },
+            &mut stats,
+            &mut chunk,
+        )
+        .unwrap_err();
+    assert_eq!(y, previous);
+    assert_eq!(chunk.completed_applications, 8);
+    assert_eq!(stats.completed_tiles, 2);
+    projection.project_chunk(
+        &device,
+        &source,
+        &[-1.; 1024],
+        &mut y,
+        &mut || Ok(()),
+        &mut stats,
+        &mut chunk,
+    )?;
+    assert_eq!(y, previous.map(|value| -value));
+    assert_eq!(chunk.completed_applications, 12);
+    Ok(())
+}
