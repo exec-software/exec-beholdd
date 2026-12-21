@@ -13,8 +13,10 @@ CPU serving supports `qwen3`, `qwen3moe` and
 [Image chat](docs/serving.md#image-chat) accepts one inline PNG or JPEG on
 an explicitly paired CPU model. The [offline command](docs/serving.md#offline-image-questions)
 also reads local PPM and BMP files. The 8B Instruct profile uses an F16
-projector. The experimental Qwen3.6-35B-A3B profile requires its own Q8_0
-language model and BF16 projector.
+projector. Qwen3.6-35B-A3B image chat requires its own Q8_0 language model
+and BF16 projector. Four [experimental CPU text profiles](docs/serving.md#experimental-text-profiles)
+cover Phi-4 14B, Phi-4 Reasoning Plus 14B, Nemotron 3 Nano 4B and
+Qwen3.6-35B-A3B without a projector. All four await qualification.
 HAG is an explicitly selected experimental backend, including scoped dense-Qwen3
 qualification and ongoing OpenMythos development. CPU remains the default.
 See the [8B GPU operator inventory](docs/qwen3vl-hag-coverage.md) for the
@@ -52,6 +54,8 @@ appropriate memory budget. For a smaller bring-up fixture, use
 [config.dev.example.yaml](config.dev.example.yaml) with Qwen3-0.6B Q8_0.
 For Qwen3-VL-8B-Instruct text requests, use
 [config.qwen3vl-text.example.yaml](config.qwen3vl-text.example.yaml).
+For the four unqualified Q8_0 text profiles, start with
+[config.experimental-text.example.yaml](config.experimental-text.example.yaml).
 For text generation and embeddings on one listener, use
 [config.embedding.example.yaml](config.embedding.example.yaml).
 For native [Demiurge byte completion](docs/demiurge.md), use
@@ -92,8 +96,8 @@ Both run without a llama.cpp executable or linked llama library. GGUF is the
 input format. The source tree retains historical reference comparisons and
 [attribution for IQ codebook data](crates/beholdd-kernel/src/iquant_tables.rs). The optional [legacy byte worker](docs/demiurge.md), [image](docs/image-generation.md),
 [video](docs/wan-video.md) and [audio](docs/audio-generation.md) workers have
-separate dependencies. Image and video inputs and other embedding
-architectures remain outside the native text build.
+separate dependencies. The standalone build includes native still-image
+input for the two supported pairs. Video input remains unsupported.
 
 For a reproducible [CPU smoke test](docs/development.md#standalone-cpu-smoke-test),
 use the pinned small checkpoint with an empty executable search path. For
@@ -112,7 +116,8 @@ before moving traffic. A legacy backend name alone cannot select native HAG.
 | Vulkan | Experimental packed operators and bounded routed-MoE qualification |
 | HAG | Explicit experimental Linux AMDGPU serving; model/device/context-specific qualification |
 | HIP/rocWMMA | Isolated research benchmarks, not a serving backend |
-| Other architectures | OpenMythos/Qwen3.5 experimental HAG profile; MiMo correctness work and Nemotron planning |
+| Experimental text | Phi-4, Phi-4 Reasoning Plus, Nemotron 3 Nano 4B and Qwen3.6-35B-A3B on CPU |
+| Other architectures | OpenMythos/Qwen3.5 experimental HAG profile, MiMo correctness work and Nemotron Super preparation |
 | Other operating systems | Not currently implemented and validated |
 
 Backend compilation does not establish model support. HAG qualification is tied

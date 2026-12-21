@@ -8,7 +8,8 @@ claim of production throughput or a clean service-lifecycle test.
 
 The current native boundary is intentionally narrow:
 
-- GGUF checkpoints with exact `general.architecture` tags `qwen3`, `qwen3moe` or the `qwen3vl` 8B text profile;
+- GGUF checkpoints with exact `general.architecture` tags `qwen3`, `qwen3moe` or the `qwen3vl` 8B text profile,
+  plus the explicit [experimental text profiles](#experimental-text-profiles) and [image pairs](#image-chat) below,
 - CPU execution by default, with explicit experimental HAG selection for the
   bounded dense Qwen3-0.6B graph described below;
 - exact resident or exact streamed checkpoint bytes, selected explicitly;
@@ -92,6 +93,8 @@ Each `models` entry accepts exactly these fields:
 | `id` | required | Stable string used by the API and embedded requests. IDs must be unique, nonempty, and have no surrounding whitespace. |
 | `path` | required | GGUF file, first shard of a split GGUF, or the pinned Demiurge checkpoint. Relative paths resolve beside the YAML file. |
 | `demiurge` | optional | Select [native byte completion](demiurge.md#standalone-cpu-serving). Requires `display_name`, `sha256`, CPU, resident weights, exact fit and no prefetch. |
+| `experimental_text` | absent | Select one pinned [experimental CPU text profile](#experimental-text-profiles). Single-file exact streaming only. |
+| `vision_projector_path` | absent | Pair a supported language checkpoint with its own visual projector for [image chat](#image-chat). Mutually exclusive with `experimental_text`. |
 | `task` | default `completion` | Select `embedding` for the Nomic v1.5 F16 encoder. This task requires CPU, resident weights, exact fit, zero streaming caches and no prefetch. |
 | `execution_backend` | default `cpu` | `cpu` or explicit experimental `hag`; HAG requires Linux and the `hag-native` build feature. |
 | `hag` | absent | Required only for HAG: strict object with absolute `device: /dev/dri/renderD<number>`, positive `memory_budget_bytes` for GPU allocation, and optional `context_capacity` from 1 through 16384 (default 2048 evaluated positions). CPU entries reject this object. |
@@ -140,7 +143,8 @@ strict real-checkpoint bind and stable native decode gate on Qwen3-0.6B-Q8_0;
 its independent f64 result agrees with beholdd but does not select
 the same first token as llama.cpp's activation-requantized Q8_0 CPU path, so no llama.cpp
 token-parity claim is made. See the [dense Qwen3 gate record](research/native-qwen3-dense.md).
-Qwen3.6 (`qwen35moe`) needs the separate experimental [paired route](#image-chat).
+Qwen3.6 (`qwen35moe`) has a text-only profile below and a separate
+[paired route](#image-chat) for images.
 Qwen3-Coder-Next (`qwen3next`), dense Qwen3.5 (`qwen35`), and
 GPT-OSS (`gpt-oss`) are different architectures and are rejected today. Nemotron 3
 Super (`nemotron_h_moe`) is also rejected today and is the next explicit native
@@ -148,6 +152,57 @@ architecture target. Its hybrid SSM/attention state and latent/shared MoE requir
 separate binder and execution path; recognizing its GGUF header must not publish a model
 or capability. The frozen Q4_K_M fixture, staged gates, and Q4/Q8/BF16 provenance are in
 the [native Nemotron plan](research/native-nemotron-h-moe.md).
+
+## Experimental text profiles
+
+Use [the example registry](../config.experimental-text.example.yaml) for
+development. Each entry selects a single Q8_0 GGUF with a known chat template.
+Set paths to local copies and omit any entries you do not need.
+The server never selects a profile from the model ID or filename.
+Registration stays lazy. The runtime checks geometry, tensor layout, tokenizer
+and the exact chat template before accepting an experimental decoder.
+A profile match does not verify the payload or establish numerical parity.
+
+| `experimental_text` | Checkpoint | GGUF architecture | Maximum evaluated positions in file |
+| --- | --- | --- | ---: |
+| `phi4` | [Phi-4 14B](research/native-phi4.md) | `phi3` | 16,384 |
+| `phi4-reasoning-plus` | [Phi-4 Reasoning Plus 14B](research/native-phi4.md) | `phi3` | 32,768 |
+| `nemotron-3-nano-4b` | [Nemotron 3 Nano 4B](research/native-nemotron-nano.md) | `nemotron_h` | 1,048,576 |
+| `qwen3.6-35b-a3b` | [Qwen3.6-35B-A3B](research/native-qwen36-vision.md) | `qwen35moe` | 262,144 |
+
+These are file limits. Actual requests must fit available memory and the
+configured execution budget, including at least 512 MiB of headroom.
+The example allows 1.5 GiB total for short requests. Use CPU completion
+with exact streaming and leave all weight caches and prefetch disabled.
+The plan counts prompt tokens plus the output limit minus one, checks working
+memory before SSE and checks it again for each generation. A bound profile
+advertises completion only. The configuration refuses HAG, projectors,
+managed byte models or embedding tasks on the same entry.
+
+Both raw completions and text chat support greedy JSON and SSE responses.
+For Phi and Nano, send an optional leading system message followed by
+alternating user and assistant text ending with a user turn. Omit tools,
+reasoning metadata and thinking options. Nano also accepts
+`enable_thinking: false`. Its renderer inserts an empty system turn when
+absent and closes the initial empty thinking block. The two Phi profiles
+have distinct turn markers. Reasoning Plus retains the checkpoint's fixed
+system turn. Generated text is literal for all three, including any
+model-produced reasoning tags. Qwen3.6 retains the existing text chat
+subset with separate reasoning handling. No profile evaluates checkpoint
+Jinja, accepts image parts or grants tool execution.
+
+For a later smoke check, start the server with this registry, then request
+a single token. Increase the limit only after checking latency and memory.
+
+```sh
+curl --fail-with-body http://127.0.0.1:6768/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"phi-4","messages":[{"role":"user","content":"Hello"}],"temperature":0,"max_tokens":1}'
+```
+
+The [qualification checklist](development.md#experimental-text-qualification)
+covers token identity, numerical comparisons and lifecycle checks.
+Phi-4 Mini, Nemotron Super and other exports require separate work.
 
 ## Qwen3-VL-8B text only
 
@@ -227,7 +282,7 @@ holds its execution slot until it exits. Unloading releases both checkpoints.
 The embedded `describe_image` call takes compressed bytes directly. Use
 `describe_image_controlled` to supply a cancellation callback.
 
-The experimental Qwen3.6-35B-A3B profile requires the LM Studio Q8_0 language
+The experimental Qwen3.6-35B-A3B image pair requires the LM Studio Q8_0 language
 GGUF and its matching BF16 merger. Use a separate ID and replace both paths.
 It uses hybrid attention and a single visual feature array. The image prompt
 uses the template's closed thinking block. This path has separate [product

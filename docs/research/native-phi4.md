@@ -52,3 +52,27 @@ for each export. Compare a cached continuation with a fresh replay of the
 extended prefix. Verify the tokenizer and prompt format separately, then
 exercise cancellation, unload, reuse and memory limits through the opt-in
 route. Checkpoint inference, timing and product qualification remain open.
+
+## Capture a short continuation
+
+The `phi4_trace` example accepts a local GGUF, a new file, one to four
+decode steps, and one to sixteen already framed numeric input IDs. Run
+each variant separately. To compare a cached continuation with a replay,
+append the first selected ID to the input and capture one fewer step.
+Use identical checkpoints and stop IDs for every comparison.
+
+```sh
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/beholdd/target}"
+python3 tools/run_dev_guarded.py -- env CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+  cargo build --release --locked -p beholdd-model --example phi4_trace
+out="$(mktemp -d)"
+python3 tools/run_dev_guarded.py -- "$CARGO_TARGET_DIR/release/examples/phi4_trace" \
+  "$BEHOLDD_PHI4_MODEL" "$out/scores.bin" 2 100264 882 100266 9906 100265 100264 78191 100266
+```
+
+Captures start with ASCII `PHI4v001` and four little-endian u32 fields
+giving the file context length, input count, row count and vocabulary size.
+The input IDs follow as u32. Each row contains a selected u32 ID and 100,352
+little-endian F32 scores. A selected stop ID is included as the final row.
+Reject short or overlong captures and compare the full rows against an
+independent reference. No inference measurements accompany this example.

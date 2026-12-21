@@ -65,14 +65,31 @@ Both upstream license files retain the notice: Copyright 2024 Alibaba Cloud.
   does not qualify a checkpoint for native execution or establish its vocabulary
   stop IDs; those are separate runtime admission requirements.
 
-The Rust renderer is intentionally explicit rather than a general Jinja engine.
+The experimental profiles recognize the SHA-256 of the complete UTF-8
+template from each local Q8_0 GGUF. The repository stores the digests below.
+The [text renderer](../protocol/experimental_text.rs) reads the fixed
+Reasoning Plus system turn as literal text only after a full digest match.
+
+| Profile | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Phi-4 14B | 462 | `fe4120415a3858b873955c92ce3a103a95bc97c2cb00b72e62659aaf0f891ee5` |
+| Phi-4 Reasoning Plus 14B | 1,767 | `4e88dcaabb2b09ddb706f789a9ca66bc60dc4cb05fc142ae20b418b46198829e` |
+| Nemotron 3 Nano 4B | 10,504 | `ab7813c3abdd9cb655905a410728b26c7884eca45ddfab8d9f931553485a7862` |
+| Qwen3.6-35B-A3B | 7,764 | `e84f32a23fdda27689f868aa4a1a5621f41133e51a48d7f3efcbea2839574259` |
+
+Phi and Nano emit literal chat text. Both Phi variants reject thinking
+options. Nano accepts omitted thinking options or `enable_thinking: false`.
+The Qwen3.6 subset uses the OpenMythos reasoning grammar and excludes tools,
+developer messages and the history preservation option.
+
+The Rust renderer never evaluates checkpoint-provided Jinja.
 Unknown or missing native templates are refused. The existing Coder rendering
 is preserved; this does not extend its supported tool-schema subset.
 
 Tool definitions and Qwen3 JSON arguments reject duplicate keys and integer
 literals outside the exact i64/u64 range. Floating-point numbers must be finite;
 integer `-0` follows Python JSON normalization to `0`, while `-0.0` stays a float.
-Only OpenMythos accepts explicit `reasoning_content`. The original Qwen3 template
+OpenMythos and the Qwen3.6 text subset accept assistant `reasoning_content`. The original Qwen3 template
 accepts `enable_thinking` and the Coder and VL templates reject both thinking options. OpenMythos admits signed-i64 integers and
 finite floats in `[-2^63,2^63)` for its pinned renderer's numeric conversion domain.
 Its six-significant-digit prompt formatting does not modify the request JSON or

@@ -537,6 +537,48 @@ token counts, elementwise error, cosine similarity and vector norms. Supplying
 both checkpoints also exercises task mismatch errors and model eviction on a
 single listener. Neither test requires a GPU or an external inference server.
 
+### Experimental text qualification
+
+The [four CPU profiles](serving.md#experimental-text-profiles) are opt-in.
+Compile the standalone targets first. The following commands are for later
+qualification on a guarded host with the relevant local checkpoints.
+
+```sh
+python3 tools/run_dev_guarded.py -- cargo check --locked --workspace --all-targets --no-default-features
+python3 tools/run_dev_guarded.py -- cargo test --locked -p beholdd-runtime --lib native_text::
+python3 tools/run_dev_guarded.py -- cargo test --locked -p beholdd-server --lib experimental_text::
+python3 tools/run_dev_guarded.py -- cargo test --locked -p beholdd-model --lib tokenizer::
+python3 tools/run_dev_guarded.py -- env BEHOLDD_EXPERIMENTAL_CONFIG="$CONFIG" \
+  cargo test --locked -p beholdd-runtime --lib bind_experimental_text_profiles -- --ignored
+python3 tools/run_dev_guarded.py -- env BEHOLDD_EXPERIMENTAL_MODEL="$MODEL" \
+  cargo test --locked -p beholdd-server --lib real_experimental_checkpoint_requires_the_exact_template -- --ignored
+```
+
+Set `CONFIG` to a copy of the example registry containing only staged models.
+Set `MODEL` to one Phi or Nano file for the final command and repeat for each.
+Binding reads metadata and validates the execution plan. It neither reads
+matrix payloads nor proves a decode result. Preserve the exact input bytes,
+token IDs and model hashes with the eventual comparison record.
+
+* Compare encoded prompts and detokenization with a trusted implementation,
+  including BOS, alternate end markers, multi-digit numbers, contractions,
+  combining marks and split UTF-8 output. The native splitter uses runs of up
+  to three numbers for DBRX and Pixtral. Pixtral tries a whole piece before
+  merge ranks. See the pinned [GGUF splitting rules](https://github.com/ggml-org/llama.cpp/blob/4da6337767f973e2b4d0797e5b323d77d8565e4a/src/llama-vocab.cpp#L263-L286)
+  and [profile mapping](https://github.com/ggml-org/llama.cpp/blob/4da6337767f973e2b4d0797e5b323d77d8565e4a/src/llama-vocab.cpp#L2014-L2025).
+* Compare complete score rows and greedy continuations with an independent
+  reference. Follow the [Phi-4](research/native-phi4.md), [Nano](research/native-nemotron-nano.md)
+  and [Qwen3.6](research/native-qwen36-vision.md) notes. Check the literal
+  Reasoning Plus end markers as well as token-level stop behavior.
+* Replay each fixed prompt through embedded, HTTP and SSE clients. Compare
+  text, usage and finish reasons. Cancel early, reuse the model, unload it,
+  switch profiles and verify that an invalid request opens no stream.
+* Measure prefill and decode separately. Qwen3-VL CPU prefill can share an
+  unpacked Q4_K, Q5_K, Q6_K or IQ4_XS block across up to eight positions.
+  Compare cached and fresh prompts on both sides of the eight-position
+  boundary, then repeat the paired image requests before claiming a speedup.
+  The [HAG head procedure](qwen3vl-hag-coverage.md) is a separate hardware check.
+
 ### Qwen3-VL-8B text and patch checks
 
 Use the existing single-file Qwen3-VL-8B-Instruct UD-Q4_K_XL checkpoint
