@@ -20,6 +20,21 @@ fn routes<const N: usize, const K: usize>(mut logits: Vec<f32>) -> Result<([usiz
     Ok((selected, selected.map(|id| logits[id] / sum)))
 }
 
+pub(super) enum Reduction {
+    RouterRank,
+    ExpertId,
+}
+
+impl Reduction {
+    fn ordered<const K: usize>(self, ids: [usize; K], weights: [f32; K]) -> [(usize, f32); K] {
+        let mut pairs = std::array::from_fn(|i| (ids[i], weights[i]));
+        if matches!(self, Self::ExpertId) {
+            pairs.sort_unstable_by_key(|&(id, _)| id);
+        }
+        pairs
+    }
+}
+
 fn interval<const N: usize>(expert: usize, bytes: u64, kind: u32) -> Result<std::ops::Range<u64>> {
     // A single 2048 x 512 expert, in either direction. The validated
     // matrix is contiguous in the outer expert dimension.
@@ -66,18 +81,19 @@ impl Run<'_> {
     }
 
     pub(super) fn moe(&mut self, ffn: &Experts, x: &[f32]) -> Result<(Vec<f32>, [usize; TOP])> {
-        self.moe_sized::<EXPERTS, TOP>(ffn, x)
+        self.moe_sized::<EXPERTS, TOP>(ffn, x, Reduction::RouterRank)
     }
 
     pub(super) fn moe_sized<const N: usize, const K: usize>(
         &mut self,
         ffn: &Experts,
         x: &[f32],
+        reduction: Reduction,
     ) -> Result<(Vec<f32>, [usize; K])> {
         let (ids, probabilities) = routes::<N, K>(self.linear(&ffn.router, x)?)?;
         let [gate, up, down] = &ffn.routed;
         let mut out = vec![0.; WIDTH];
-        for (index, scale) in ids.into_iter().zip(probabilities) {
+        for (index, scale) in reduction.ordered(ids, probabilities) {
             let mut activation = self.expert_linear::<N>(gate, index, x)?;
             Cpu.swiglu(&mut activation, &self.expert_linear::<N>(up, index, x)?, 0.)?;
             let projected = self.expert_linear::<N>(down, index, &activation)?;
@@ -130,6 +146,20 @@ impl Run<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expert_reduction_preserves_weight_pairs_and_route_rank() {
+        let ids = [511, 30, 40];
+        let weights = [0.5, 0.3, 0.2];
+        assert_eq!(
+            Reduction::ExpertId.ordered(ids, weights),
+            [(30, 0.3), (40, 0.2), (511, 0.5)]
+        );
+        assert_eq!(
+            Reduction::RouterRank.ordered(ids, weights),
+            [(511, 0.5), (30, 0.3), (40, 0.2)]
+        );
+    }
+
     #[test]
     fn stable_selection_and_conditional_normalization() -> Result<()> {
         let mut scores = vec![0.; EXPERTS];

@@ -118,7 +118,11 @@ impl NextBlock {
         };
         Cpu.add_in_place(x, &projection)?;
         let normalized = run.normalize(&self.post, x)?;
-        let (delta, _) = run.moe_sized::<EXPERTS, TOP>(&self.ffn, &normalized)?;
+        let (delta, _) = run.moe_sized::<EXPERTS, TOP>(
+            &self.ffn,
+            &normalized,
+            super::expert::Reduction::ExpertId,
+        )?;
         Cpu.add_in_place(x, &delta)?;
         finite(x)
     }
