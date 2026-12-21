@@ -210,7 +210,8 @@ def decode(raw, kind):
     return weights.reshape(-1)
 
 
-def forward(source, meta, tensors, tokens):
+def forward(source, meta, tensors, tokens, *, image=None):
+    """Full causal evaluation, optionally conditioned by a checked still image."""
     def tile(name, first, count):
         dims, kind, offset = tensors[name]
         stride = row_bytes(kind, dims[0])
@@ -238,7 +239,11 @@ def forward(source, meta, tensors, tokens):
     n = len(tokens)
     x = np.concatenate([tile("token_embd.weight", token, 1) for token in tokens])
     frequency = meta["qwen3vl.rope.freq_base"] ** (-np.arange(0, HEAD_DIM, 2) / HEAD_DIM)
-    angles = np.arange(n)[:, None, None] * frequency
+    if image is None:
+        angles = np.arange(n)[:, None, None] * frequency
+    else:
+        image.replace_embeddings(x)
+        angles = image.pair_positions()[:, None, :] * frequency
     cos, sin = np.cos(angles), np.sin(angles)
 
     def rotate(states):
@@ -270,6 +275,8 @@ def forward(source, meta, tensors, tokens):
         up = project(prefix + "ffn_up.weight", h)
         activated = gate * np.exp(-np.logaddexp(0.0, -gate)) * up
         x += project(prefix + "ffn_down.weight", activated)
+        if image is not None:
+            image.after_block(layer, x)
         layers[layer] = x[-1]
         if (layer + 1) % 6 == 0:
             print(f"completed {layer + 1}/{LAYERS} layers", flush=True)

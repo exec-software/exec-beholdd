@@ -10,6 +10,7 @@ supervisor. The full encoder and four mergers read over 1 GiB of weights.
 """
 
 import argparse
+from functools import cache
 import math
 import os
 from pathlib import Path
@@ -196,33 +197,67 @@ class Weights:
         return normalized * self.tile(name + ".weight") + self.tile(name + ".bias")
 
 
-def image_patches():
-    """Raster RGB8 pixels become four planar RGB patches in TL, TR, BL, BR order."""
+def pattern(height, width):
+    i = np.arange(height * width * 3)
+    return ((i * 37 + i // 11 + 13) % 256).astype(np.uint8).reshape(height, width, 3)
+
+
+def image_patches(rgb=None):
+    """Pack one planar RGB row per patch, grouped by 2x2 spatial neighborhood."""
+    if rgb is None:
+        rgb = pattern(32, 32)
+    require(rgb.ndim == 3 and rgb.shape[2] == 3 and rgb.dtype == np.uint8,
+            "expected RGB8 pixels")
     side = PATCH * MERGE
-    i = np.arange(side * side * 3)
-    pixels = ((i * 37 + i // 11 + 13) % 256) / 127.5 - 1.0
-    blocks = pixels.reshape(MERGE, PATCH, MERGE, PATCH, 3)
-    return blocks.transpose(0, 2, 4, 1, 3).reshape(GROUP, -1)
+    height, width = rgb.shape[:2]
+    # The reference computes full attention, so bound it to small test frames.
+    require(all(side <= d <= 128 and d % side == 0 for d in (height, width)),
+            "expected image dimensions divisible by 32 in 32..128")
+    pixels = rgb.astype(np.float64) / 127.5 - 1.0
+    blocks = pixels.reshape(height // side, MERGE, PATCH, width // side, MERGE, PATCH, 3)
+    return blocks.transpose(0, 3, 1, 4, 6, 2, 5).reshape(-1, 3 * PATCH * PATCH)
 
 
-def embed(weights):
-    pixels = image_patches()
+def patch_coordinates(rows, cols):
+    """Return (y, x) in the same merge order as the packed pixel rows."""
+    groups = np.indices((rows // MERGE, cols // MERGE)).reshape(2, -1).T
+    within = np.indices((MERGE, MERGE)).reshape(2, -1).T
+    return (MERGE * groups[:, None, :] + within).reshape(-1, 2)
+
+
+def positions(weights, rows, cols, coordinates):
+    # Map the outer samples to the learned grid's corners. Interpolate first
+    # across each contributing row, then between the two row values.
+    @cache
+    def sample(y, x):
+        return weights.tile("v.position_embd.weight", y * GRID + x)[0]
+
+    result = []
+    for y, x in (coordinates * (GRID - 1)) / np.array([rows - 1, cols - 1]):
+        y0, x0 = math.floor(y), math.floor(x)
+        y1, x1 = math.ceil(y), math.ceil(x)
+        dy, dx = y - y0, x - x0
+        top = (1.0 - dx) * sample(y0, x0) + dx * sample(y0, x1)
+        bottom = (1.0 - dx) * sample(y1, x0) + dx * sample(y1, x1)
+        result.append((1.0 - dy) * top + dy * bottom)
+    return np.stack(result)
+
+
+def embed(weights, pixels, learned):
     # A still image duplicates the frame along the two temporal filter slices.
     patches = weights.project("v.patch_embd.weight", pixels)
     patches += weights.project("v.patch_embd.weight.1", pixels)
     patches += weights.tile("v.patch_embd.bias")
-    # Bilinear resampling with aligned corners from 48x48 to 2x2 lands exactly
-    # on the four corner embeddings. Spatial RoPE uses the new grid below.
-    corners = (0, GRID - 1, GRID * (GRID - 1), GRID * GRID - 1)
-    return patches + np.vstack([weights.tile("v.position_embd.weight", i) for i in corners])
+    return patches + learned
 
 
-def rotary_factors():
+def rotary_factors(coordinates=None):
     # Eighteen frequencies per axis, row first. Pair columns i and i+36.
+    if coordinates is None:
+        coordinates = patch_coordinates(MERGE, MERGE)
     n = HEAD_DIM // 4
     frequency = 10000.0 ** (-np.arange(n, dtype=np.float64) / n)
-    coordinates = np.indices((MERGE, MERGE)).reshape(2, GROUP).T
-    angle = (coordinates[:, :, None] * frequency).reshape(GROUP, 1, 2 * n)
+    angle = (coordinates[:, :, None] * frequency).reshape(len(coordinates), 1, 2 * n)
     return np.cos(angle), np.sin(angle)
 
 
@@ -233,14 +268,14 @@ def rotate(x, cosine, sine):
 
 def attention(qkv, factors):
     # Every patch can attend to every other patch within this frame.
-    q, k, v = qkv.reshape(GROUP, 3, HEADS, HEAD_DIM).transpose(1, 0, 2, 3)
+    q, k, v = qkv.reshape(len(qkv), 3, HEADS, HEAD_DIM).transpose(1, 0, 2, 3)
     q = rotate(q, *factors).transpose(1, 0, 2)
     k = rotate(k, *factors).transpose(1, 2, 0)
     scores = (q @ k) / math.sqrt(HEAD_DIM)
     exp = np.exp(scores - scores.max(axis=-1, keepdims=True))
     probabilities = exp / exp.sum(axis=-1, keepdims=True)
     attended = probabilities @ v.transpose(1, 0, 2)
-    return attended.transpose(1, 0, 2).reshape(GROUP, WIDTH)
+    return attended.transpose(1, 0, 2).reshape(len(qkv), WIDTH)
 
 
 def encoder_gelu(x):
@@ -256,20 +291,25 @@ def merger_gelu(x):
 
 def merge(weights, x, layer=None):
     if layer is None:
-        z = weights.norm("v.post_ln", x).reshape(1, CONCAT)
+        z = weights.norm("v.post_ln", x).reshape(-1, CONCAT)
         up, down = "mm.0", "mm.2"
     else:
         prefix = f"v.deepstack.{layer}."
-        z = weights.norm(prefix + "norm", x.reshape(1, CONCAT))
+        z = weights.norm(prefix + "norm", x.reshape(-1, CONCAT))
         up, down = prefix + "fc1", prefix + "fc2"
     out = weights.linear(down, merger_gelu(weights.linear(up, z)))
-    require(out.shape == (1, OUTPUT) and np.isfinite(out).all(), f"invalid merger at {down}")
+    require(out.shape == (len(x) // GROUP, OUTPUT) and np.isfinite(out).all(), f"invalid merger at {down}")
     return out
 
 
-def forward(weights):
-    x = embed(weights)
-    factors = rotary_factors()
+def forward(weights, rgb=None):
+    if rgb is None:
+        rgb = pattern(32, 32)
+    pixels = image_patches(rgb)
+    rows, cols = rgb.shape[0] // PATCH, rgb.shape[1] // PATCH
+    coordinates = patch_coordinates(rows, cols)
+    x = embed(weights, pixels, positions(weights, rows, cols, coordinates))
+    factors = rotary_factors(coordinates)
     stack = []
     for layer in range(LAYERS):
         prefix = f"v.blk.{layer}."
