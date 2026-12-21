@@ -1,6 +1,6 @@
 //! Inspect an 8B Qwen3-VL GGUF pair without opening a GPU. The default path
 //! reads headers only, reporting the original Qwen35Probe operator subset
-//! and separate Qwen3VlProbe decoder and Qwen3VlVisionProbe encoder plans.
+//! and both split and unified single-image plans.
 //! --check-head rehearses only the packed output projection with CPU
 //! command submission, then checks each logit via a separate row walk.
 //!
@@ -497,6 +497,82 @@ mod image_hag {
         }))
     }
 
+    pub(super) fn unified(
+        model: &QwenModel,
+        text: &Gguf,
+        encoder: &Qwen3VlProjector,
+    ) -> Result<Value> {
+        const PROMPT: usize = 8;
+        const SAMPLES: usize = 2;
+        let profile = NativeExecutionProfile::Qwen3VlMultimodalProbe;
+        let text_plan = match TextPlan::bind(model, text) {
+            Ok(plan) => plan,
+            Err(error) => {
+                return Ok(
+                    json!({"profile": "Qwen3VlMultimodalProbe", "unavailable": error.to_string()}),
+                )
+            }
+        };
+        let plan =
+            text_plan
+                .with_prefill_size(4)?
+                .into_resident(model, text, PROMPT + SAMPLES - 1)?;
+        let vision = encoder.device_plan(64, 64)?;
+        let (config, recording) = plan.hag_unified_requirements(&vision)?;
+        let charge = config.allocation_bytes_for_profile(profile)?;
+        let at = |samples| plan.hag_unified_expected(&vision, charge, PROMPT, samples);
+        let encoded = at(None)?;
+        let ready = at(Some(0))?;
+        let first = at(Some(1))?;
+        let last = at(Some(SAMPLES))?;
+        let memory = vision.resident_memory();
+        let scores = 4 * (model.config().vocab() * SAMPLES) as u64;
+
+        // Compare the same prompt and samples across both schedules. Peak
+        // memory and page charges are phase-specific, so only sum traffic.
+        let v = vision.hag_expected(
+            vision
+                .hag_requirements()?
+                .0
+                .allocation_bytes_for_profile(NativeExecutionProfile::Qwen3VlVisionProbe)?,
+        )?;
+        let t = plan.hag_expected_image(
+            plan.hag_requirements()?
+                .0
+                .allocation_bytes_for_profile(NativeExecutionProfile::Qwen3VlProbe)?,
+            PROMPT,
+            vision.grid_width() * vision.grid_height(),
+            SAMPLES,
+        )?;
+        let split = NativeExecutionStats {
+            host_read_bytes: v.host_read_bytes + t.host_read_bytes,
+            host_write_bytes: v.host_write_bytes + t.host_write_bytes,
+            uploaded_weight_bytes: v.uploaded_weight_bytes + t.uploaded_weight_bytes,
+            dispatch_count: v.dispatch_count + t.dispatch_count,
+            logical_submissions: v.logical_submissions + t.logical_submissions,
+            ..Default::default()
+        };
+        ensure!(
+            encoded.tensor_live_bytes == memory.feature_bytes
+                && encoded.host_read_bytes + memory.feature_bytes == v.host_read_bytes
+                && last.host_read_bytes + memory.feature_bytes == split.host_read_bytes
+                && last.uploaded_weight_bytes == split.uploaded_weight_bytes,
+            "unified feature handoff disagrees with split queue traffic"
+        );
+        Ok(json!({
+            "profile": "Qwen3VlMultimodalProbe", "gpu_qualified": false, "gpu_serving": false,
+            "scope": "One 64×64 still, two four-token chunks and one cached position. All four feature matrices stay on the same device.",
+            "queue": queue(config, recording, charge)?,
+            "feature_bytes": memory.feature_bytes, "feature_readback_bytes": 0,
+            "encoder_host_bytes": memory.host_bytes,
+            "decoder_working_bytes_excluding_features": plan.working_bytes(model, PROMPT, SAMPLES)?,
+            "finite_checks": checks(profile, last, scores)?,
+            "after_encoding": counters(encoded), "after_preparation": counters(ready),
+            "after_first_score": counters(first), "expected_counters": counters(last),
+            "unified_minus_split": delta(last, split),
+        }))
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -521,6 +597,7 @@ mod image_hag {
         fn status_counts_exclude_feature_and_score_rows() -> Result<()> {
             for profile in [
                 NativeExecutionProfile::Qwen3VlVisionProbe,
+                NativeExecutionProfile::Qwen3VlMultimodalProbe,
                 NativeExecutionProfile::Qwen3VlProbe,
             ] {
                 let mut stats = NativeExecutionStats::default();
@@ -540,6 +617,12 @@ mod image_hag {
 mod image_hag {
     use super::*;
     use beholdd_model::qwen3vl_vision::DeviceVisionPlan;
+
+    pub(super) fn unified(_: &QwenModel, _: &Gguf, _: &Qwen3VlProjector) -> Result<Value> {
+        Ok(
+            json!({"unavailable": "build on Linux with --features hag-native for the unified image queue"}),
+        )
+    }
 
     pub(super) fn encoder(_: &DeviceVisionPlan<'_>) -> Result<Value> {
         Ok(
@@ -814,15 +897,16 @@ fn report(text: &Gguf, projector: &Gguf, check: bool) -> Result<Value> {
         "schema": 1, "gpu_opened": false, "gpu_qualified": false,
         "full_graph_available": false, "gpu_serving": false,
         "resident_dense_plan_refusal": dense_denial.to_string(),
-        "scope": "Eligibility counts and the isolated head use Qwen35Probe. Independent development plans use Qwen3VlVisionProbe for still images and Qwen3VlProbe for streamed text and single-image decoding. No GPU serving is enabled.",
+        "scope": "Eligibility counts and the isolated head use Qwen35Probe. Qwen3VlMultimodalProbe keeps image features on one queue. Qwen3VlVisionProbe and Qwen3VlProbe remain available for independent stage checks. No GPU serving is enabled.",
         "graph_gaps": [
             "DenseQwen3 uses a separate BF16/Q8_0 library and a tied Q8_0 vocabulary graph.",
-            "Encoder and decoder use separate queues. The merged features and three DeepStack taps pass through host memory.",
+            "The unified diagnostic still streams matrix tiles and reads vocabulary scores for host sampling.",
             "Native image operators and end-to-end generation await numerical, resource and timing qualification. Serving stays on CPU."
         ],
         "memory_scope": "Queue estimates describe separate alternatives. Host buffers, file cache, process and driver overhead require separate budgets.",
         "streamed_text": streamed,
         "device_vision": device_vision_report(&encoder)?,
+        "unified_image": image_hag::unified(&model, text, &encoder)?,
         "language": language, "vision": vision, "first_offload_target": target,
     }))
 }

@@ -439,9 +439,11 @@ The optional device FFN keeps intermediate activations on the queue
 and uses status-only finite checks. The resident text schedule adds
 device attention, KV, residuals, normalization and rotary transforms.
 The [single-image development path](docs/qwen3vl-hag-coverage.md#single-image-hag-path)
-runs the 27-block F16 encoder and all four mergers, then hands features
-through host memory to the resident decoder for multimodal rotary positions
-and DeepStack injection. Numerical and hardware qualification, wide-grid
+runs the 27-block F16 encoder and all four mergers. The
+[unified queue](docs/qwen3vl-hag-coverage.md#unified-image-queue) keeps
+these outputs on the device through decoding. The split path still reads
+them back for comparison. The host streams the packed weights and reads
+score rows for sampling. Numerical and hardware qualification, wide-grid
 performance measurements and serving integration remain open.
 Qwen3-VL serving stays on CPU.
 

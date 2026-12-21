@@ -340,8 +340,14 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
                     pair == identify()?,
                     "checkpoint changed during resident image encoding"
                 );
-                // The queue is already open. Recheck the remaining host headroom.
-                check_available(0, plan.recording, working + pixels)?;
+                // The native queue already reserved both arenas. CPU execution
+                // allocates its decoder storage lazily after this handoff.
+                let pending = if opts.native.is_some() {
+                    0
+                } else {
+                    MEMORY.tensor_bytes + MEMORY.packed_bytes
+                };
+                check_available(pending, plan.recording, working + pixels)?;
                 Ok(())
             },
             &mut check,

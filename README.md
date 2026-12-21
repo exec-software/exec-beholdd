@@ -27,6 +27,9 @@ The [resident text schedule](docs/qwen3vl-hag-coverage.md#resident-text-graph)
 also keeps attention, normalization, residuals and KV on the device.
 A [single-image diagnostic](docs/qwen3vl-hag-coverage.md#single-image-hag-path)
 pairs the F16 vision encoder with the resident language decoder.
+The [unified profile](docs/qwen3vl-hag-coverage.md#unified-image-queue)
+keeps the merged embedding and all three DeepStack matrices on one HAG queue.
+The split diagnostic can still compare intermediate features with CPU results.
 Qwen3-VL serving stays on CPU. Vulkan and HIP
 operator benchmarks are separate from serving qualification.
 

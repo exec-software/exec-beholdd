@@ -6,6 +6,8 @@ retains intermediate gate and up values through the down projection.
 The [resident text graph](#resident-text-graph) runs all decoder blocks
 and keeps the KV cache on the selected device. The [single-image path](#single-image-hag-path)
 adds an F16 visual encoder, multimodal rotary positions and DeepStack.
+The [unified queue](#unified-image-queue) passes the four feature matrices
+directly to the decoder on the same device.
 The isolated head path below can still
 exercise just the untied output projection after the final language
 RMSNorm. It takes one 4,096-element vector and produces 151,936 scores. It
@@ -424,6 +426,10 @@ must be multiples of 32 from 32 through 768. It uses the pinned Qwen3-VL-8B
 language file and F16 projector pair. Image decoding, resizing, chat formatting
 and serving remain separate. The default server still uses CPU.
 
+The following split procedure exposes the intermediate features for
+comparison. Use the [unified procedure](#unified-image-queue) to keep them
+on the device.
+
 1. Bind the pair with `Qwen3VlProjector::bind`. Call
    `device_plan(width, height)` and check the returned memory limits before
    reading projector weights. The [recorded encoder](../crates/beholdd-model/src/qwen3vl_vision/recorded.rs)
@@ -515,6 +521,90 @@ python3 tools/run_dev_guarded.py -- env HAG_TRACE_SUBMISSION=0 \
   "$examples/hag_qwen3vl_head_probe" --native-vision "${BEHOLDD_HAG_RENDER_NODE:?}" \
   "${BEHOLDD_QWEN3_VL_MODEL:?}" "${BEHOLDD_QWEN3_VL_PROJECTOR:?}" \
   --atol "${VISION_ATOL:?}" --rtol "${VISION_RTOL:?}"
+```
+
+### Unified image queue
+
+The `Qwen3VlMultimodalProbe` profile combines the language and vision
+programs and a bitwise F32 row copy. The original two profiles keep their
+own kernel tables. The unified profile is an explicit development option.
+
+1. Bind both plans to the same language checkpoint. Choose a prompt chunk
+   width and KV capacity before calling
+   `decoder.hag_unified_requirements(&vision)`. Reserve the returned
+   capacities, page-rounded profile charge and host recording estimate.
+   The KV capacity must fit all placeholders, both delimiters, any other
+   prompt tokens and subsequent cache appends.
+2. On the fresh device call `vision.encode_resident` with
+   `vision.resident_memory()` as the admission requirement. It allocates
+   one contiguous region for the four outputs before allocating scratch.
+   Each merger writes to its final view. The encoder checks the results
+   for finiteness and releases scratch and checker storage before returning.
+3. Prepare the decoder on the same device. Call
+   `generate_resident_image_with_scores` with a reference to the returned
+   features. Binding checks the checkpoint, raster size, image span and
+   device ownership before consuming any row. Each placeholder uses a
+   device copy. The first three blocks add their DeepStack rows directly.
+   Host and device inputs use the same multimodal rotary positions.
+4. Retain the features through the final score and drop them when finished.
+   The [planner](../crates/beholdd-model/src/qwen3vl_body/resident/unified.rs)
+   forecasts a single fresh pass. Its `hag_unified_expected` snapshots use
+   `None` after encoding, `Some(0)` after decoder preparation and
+   `Some(n)` after the nth score. A cancelled request may have completed
+   a prefix of the work. Discard its counters when comparing fresh passes.
+
+For the same 64×64 fixture, the header report's `unified_image` entry
+forecasts 4,718,592 weight bytes, 5,283,604 tensor bytes and 16,388
+auxiliary bytes. Including page rounding, the shader library, command page
+and guards, the queue charge is 10,067,968 bytes. The tensor capacity
+includes the 262,144-byte feature allocation once plus the larger of the
+two scratch and persistent storage requirements. Allocate the encoder
+outputs first so the space after them can be reused as one contiguous
+region. Host execution of this schedule uses host RAM for device storage.
+
+| Cumulative forecast through both score rows | Unified | Change from both split phases |
+| --- | ---: | ---: |
+| Packed upload bytes | 15,010,393,344 | 0 |
+| Host writes in bytes | 15,136,301,724 | +16 |
+| Host reads in bytes | 1,673,728 | −262,144 |
+| Logical submissions | 76,537 | +4 |
+| Physical dispatches | 165,579 | +4 |
+
+The encoder skips all four feature readbacks. The decoder skips the four
+matrices' worth of host uploads. Zero-initializing their storage costs
+the same number of writes as those uploads, and each of the four device
+copies needs a four-byte parameter. Explicit reads consist of 1,790
+status packets and two vocabulary rows. The host still supplies matrix
+tiles and rotary coefficients and selects tokens. These are predictions.
+Latency and numerical agreement require supervised runs.
+
+### Deferred unified checks
+
+Use the [split image checks](#deferred-single-image-checks) first for
+independent validation of the four feature matrices. Both unified modes
+use the same built-in pattern, prompt and CPU reference. They compare all
+303,872 scores and check the generated IDs, stop handling and callback
+order. The unified result records `vision.comparison` as `null` because
+there is no intermediate feature readback.
+
+```sh
+python3 tools/run_dev_guarded.py -- "$examples/hag_qwen3vl_head_probe" --cpu-unified \
+  "${BEHOLDD_QWEN3_VL_MODEL:?}" "${BEHOLDD_QWEN3_VL_PROJECTOR:?}"
+```
+
+Review the bitwise CPU result and choose native score tolerances before
+opening the render node. The [native diagnostic](../crates/beholdd-model/examples/hag_qwen3vl_head_probe/vision/unified.rs)
+checks cumulative traffic after encoding, decoder preparation and each
+score. It also checks that dropping the decoder leaves only the features,
+then that all allocations and the queue budget retire. The fixture keeps
+the 16 MiB queue ceiling and 240-second cooperative deadline. Use the
+external supervisor throughout.
+
+```sh
+python3 tools/run_dev_guarded.py -- env HAG_TRACE_SUBMISSION=0 \
+  "$examples/hag_qwen3vl_head_probe" --native-unified "${BEHOLDD_HAG_RENDER_NODE:?}" \
+  "${BEHOLDD_QWEN3_VL_MODEL:?}" "${BEHOLDD_QWEN3_VL_PROJECTOR:?}" \
+  --atol "${UNIFIED_ATOL:?}" --rtol "${UNIFIED_RTOL:?}"
 ```
 
 ## Operator inventory
