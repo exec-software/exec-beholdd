@@ -3,16 +3,22 @@
 //! This crate owns HTTP and checkpoint-selected chat and tool translation.
 //! Inference stays behind [`beholdd_runtime::InferenceRuntime`], which also makes
 //! every route testable without loading a model.
+//!
+//! The default `managed-workers` feature adds audio, image and video job routes.
+//! Disable default features for a server with only the core inference APIs.
 
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+#[cfg(feature = "managed-workers")]
 mod audio;
 mod completions;
 mod embeddings;
+#[cfg(feature = "managed-workers")]
 mod image;
 mod inference_metrics;
 mod protocol;
+#[cfg(feature = "managed-workers")]
 mod video;
 
 #[cfg(test)]
@@ -31,9 +37,8 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use beholdd_runtime::audio::AudioJobs;
-use beholdd_runtime::image::ImageJobs;
-use beholdd_runtime::video::VideoJobs;
+#[cfg(feature = "managed-workers")]
+use beholdd_runtime::{audio::AudioJobs, image::ImageJobs, video::VideoJobs};
 use beholdd_runtime::{
     EmbeddingError, FinishReason as RuntimeFinishReason, GenerateRequest, Generation,
     InferenceRuntime, ModelCapabilities, ModelCompatibility, ModelTask, RequestError, UnloadError,
@@ -67,19 +72,53 @@ const TOOL_MARKERS: &[&str] = &[
 struct AppState {
     runtime: Arc<dyn InferenceRuntime>,
     admission: Arc<Semaphore>,
+    #[cfg(feature = "managed-workers")]
     video: Option<Arc<VideoJobs>>,
+    #[cfg(feature = "managed-workers")]
     image: Option<Arc<ImageJobs>>,
+    #[cfg(feature = "managed-workers")]
     audio: Option<Arc<AudioJobs>>,
+}
+
+impl AppState {
+    fn new(runtime: Arc<dyn InferenceRuntime>) -> Self {
+        Self {
+            runtime,
+            admission: Arc::new(Semaphore::new(1)),
+            #[cfg(feature = "managed-workers")]
+            video: None,
+            #[cfg(feature = "managed-workers")]
+            image: None,
+            #[cfg(feature = "managed-workers")]
+            audio: None,
+        }
+    }
+
+    #[cfg(feature = "managed-workers")]
+    fn with_workers(
+        runtime: Arc<dyn InferenceRuntime>,
+        video: Option<Arc<VideoJobs>>,
+        image: Option<Arc<ImageJobs>>,
+        audio: Option<Arc<AudioJobs>>,
+    ) -> Self {
+        Self {
+            video,
+            image,
+            audio,
+            ..Self::new(runtime)
+        }
+    }
 }
 
 /// Build the OpenAI-compatible application around an inference runtime.
 pub fn router(runtime: Arc<dyn InferenceRuntime>) -> Router {
-    router_with_video(runtime, None)
+    router_with_state(AppState::new(runtime))
 }
 
 /// Build HTTP with an optional, separately configured video job runtime.
 ///
 /// Video models have their own discovery route and never enter the chat model list.
+#[cfg(feature = "managed-workers")]
 pub fn router_with_video(
     runtime: Arc<dyn InferenceRuntime>,
     video: Option<Arc<VideoJobs>>,
@@ -88,6 +127,7 @@ pub fn router_with_video(
 }
 
 /// Build HTTP with separately configured video and image job runtimes.
+#[cfg(feature = "managed-workers")]
 pub fn router_with_media(
     runtime: Arc<dyn InferenceRuntime>,
     video: Option<Arc<VideoJobs>>,
@@ -97,34 +137,31 @@ pub fn router_with_media(
 }
 
 /// Build HTTP with owned audio, image and video queues.
+#[cfg(feature = "managed-workers")]
 pub fn router_with_audio(
     runtime: Arc<dyn InferenceRuntime>,
     video: Option<Arc<VideoJobs>>,
     image: Option<Arc<ImageJobs>>,
     audio: Option<Arc<AudioJobs>>,
 ) -> Router {
-    router_with_state(AppState {
-        runtime,
-        admission: Arc::new(Semaphore::new(1)),
-        video,
-        image,
-        audio,
-    })
+    router_with_state(AppState::with_workers(runtime, video, image, audio))
 }
 
 fn router_with_state(state: AppState) -> Router {
-    Router::new()
+    let app = Router::new()
         .route("/health", get(health))
         .route("/v1/beholdd/info", get(runtime_info))
         .route("/v1/models", get(models))
         .route("/v1/models/:id/unload", post(unload_model))
         .route("/v1/completions", post(completions::complete))
         .route("/v1/embeddings", post(embeddings::embed))
-        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/chat/completions", post(chat_completions));
+    #[cfg(feature = "managed-workers")]
+    let app = app
         .merge(video::routes())
         .merge(image::routes())
-        .merge(audio::routes())
-        .with_state(state)
+        .merge(audio::routes());
+    app.with_state(state)
 }
 
 /// Serve the OpenAI-compatible application on an already-bound listener.
@@ -132,10 +169,11 @@ pub async fn serve(
     listener: TcpListener,
     runtime: Arc<dyn InferenceRuntime>,
 ) -> anyhow::Result<()> {
-    serve_with_video(listener, runtime, None).await
+    serve_with_shutdown(listener, runtime, std::future::pending()).await
 }
 
 /// Serve HTTP with video jobs whose lifecycle remains owned by the caller.
+#[cfg(feature = "managed-workers")]
 pub async fn serve_with_video(
     listener: TcpListener,
     runtime: Arc<dyn InferenceRuntime>,
@@ -145,6 +183,7 @@ pub async fn serve_with_video(
 }
 
 /// Serve HTTP while the caller owns both media queues and their shutdown.
+#[cfg(feature = "managed-workers")]
 pub async fn serve_with_media(
     listener: TcpListener,
     runtime: Arc<dyn InferenceRuntime>,
@@ -155,6 +194,7 @@ pub async fn serve_with_media(
 }
 
 /// Serve all configured media architectures.
+#[cfg(feature = "managed-workers")]
 pub async fn serve_with_audio(
     listener: TcpListener,
     runtime: Arc<dyn InferenceRuntime>,
@@ -179,10 +219,11 @@ pub async fn serve_with_shutdown(
     runtime: Arc<dyn InferenceRuntime>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    serve_with_audio_and_shutdown(listener, runtime, None, None, None, shutdown).await
+    serve_with_state(listener, AppState::new(runtime), shutdown).await
 }
 
 /// Drain admitted HTTP work before the caller shuts down its media workers.
+#[cfg(feature = "managed-workers")]
 pub async fn serve_with_audio_and_shutdown(
     listener: TcpListener,
     runtime: Arc<dyn InferenceRuntime>,
@@ -191,14 +232,17 @@ pub async fn serve_with_audio_and_shutdown(
     audio: Option<Arc<AudioJobs>>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    let admission = Arc::new(Semaphore::new(1));
-    let app = router_with_state(AppState {
-        runtime,
-        admission: Arc::clone(&admission),
-        video,
-        image,
-        audio,
-    });
+    let state = AppState::with_workers(runtime, video, image, audio);
+    serve_with_state(listener, state, shutdown).await
+}
+
+async fn serve_with_state(
+    listener: TcpListener,
+    state: AppState,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let admission = Arc::clone(&state.admission);
+    let app = router_with_state(state);
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await
@@ -218,6 +262,16 @@ async fn health() -> Json<Value> {
 
 async fn runtime_info(State(state): State<AppState>) -> Json<Value> {
     let descriptor = state.runtime.descriptor();
+    // Keep the discovery schema stable even when media routes are compiled out.
+    #[cfg(feature = "managed-workers")]
+    let (audio, image, video) = (
+        state.audio.as_ref().map(|jobs| jobs.descriptor()),
+        state.image.as_ref().map(|jobs| jobs.descriptor()),
+        state.video.as_ref().map(|jobs| jobs.descriptor()),
+    );
+    #[cfg(not(feature = "managed-workers"))]
+    let (audio, image, video) = (None, None, None);
+    let disabled = || json!({"enabled": false});
     Json(json!({
         "schema_version": 1,
         "service": "beholdd",
@@ -227,11 +281,9 @@ async fn runtime_info(State(state): State<AppState>) -> Json<Value> {
         "architectures": descriptor.architectures,
         "model_formats": descriptor.model_formats,
         "operations": descriptor.operations,
-        "audio": state.audio.as_ref().map(|audio| audio.descriptor()).unwrap_or_else(|| json!({"enabled":false})),
-        "image": state.image.as_ref().map(|image| image.descriptor())
-            .unwrap_or_else(|| json!({"enabled": false})),
-        "video": state.video.as_ref().map(|video| video.descriptor())
-            .unwrap_or_else(|| json!({"enabled": false})),
+        "audio": audio.unwrap_or_else(disabled),
+        "image": image.unwrap_or_else(disabled),
+        "video": video.unwrap_or_else(disabled),
     }))
 }
 

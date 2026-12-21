@@ -603,6 +603,34 @@ async fn byte_chat_preserves_raw_prompts_metrics_and_usage_without_gguf_metadata
     }
 }
 
+#[cfg(not(feature = "managed-workers"))]
+#[tokio::test]
+async fn native_only_router_has_no_media_job_routes() {
+    let runtime = Arc::new(FakeRuntime::new("must not run", &[]));
+    let app = router(runtime.clone());
+    for (discovery, jobs) in [
+        ("/v1/audio/models", "/v1/audio/generations"),
+        ("/v1/images/models", "/v1/images"),
+        ("/v1/videos/models", "/v1/videos"),
+    ] {
+        for (method, path) in [
+            (Method::GET, discovery.to_owned()),
+            (Method::POST, jobs.to_owned()),
+            (Method::GET, format!("{jobs}/item")),
+            (Method::DELETE, format!("{jobs}/item")),
+            (Method::GET, format!("{jobs}/item/content")),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(request(method.clone(), &path, json!({})))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        }
+    }
+    assert!(runtime.requests.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn native_info_is_metadata_free_and_does_not_claim_checkpoint_compatibility() {
     let runtime = Arc::new(

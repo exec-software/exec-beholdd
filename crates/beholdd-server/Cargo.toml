@@ -6,6 +6,8 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+default = ["managed-workers"]
+managed-workers = ["beholdd-runtime/managed-workers", "dep:libc"]
 hag-openmythos = ["hag-native", "beholdd-runtime/hag-openmythos"]
 hag-native = ["beholdd-runtime/hag-native"]
 
@@ -14,16 +16,16 @@ anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
-beholdd-runtime = { path = "../beholdd-runtime" }
+beholdd-runtime = { path = "../beholdd-runtime", default-features = false }
 axum = { version = "=0.7.9", features = ["json", "tokio", "http1"] }
 tokio = { version = "=1.52.3", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-stream = "=0.1.18"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
-beholdd-embed = { path = "../beholdd-embed" }
+beholdd-embed = { path = "../beholdd-embed", default-features = false }
 beholdd-format = { path = "../beholdd-format" }
 beholdd-model = { path = "../beholdd-model" }
 http-body-util = "=0.1.3"
