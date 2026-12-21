@@ -20,9 +20,10 @@ use tower::ServiceExt;
 
 use super::{router, DEFAULT_MAX_TOKENS, MAX_TOKENS};
 
+mod completions;
+mod embeddings;
 #[path = "tests/openmythos.rs"]
 mod openmythos;
-mod completions;
 
 struct FakeRuntime {
     model: ModelInfo,

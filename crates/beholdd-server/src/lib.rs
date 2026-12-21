@@ -9,6 +9,7 @@
 
 mod audio;
 mod completions;
+mod embeddings;
 mod image;
 mod inference_metrics;
 mod protocol;
@@ -34,8 +35,8 @@ use beholdd_runtime::audio::AudioJobs;
 use beholdd_runtime::image::ImageJobs;
 use beholdd_runtime::video::VideoJobs;
 use beholdd_runtime::{
-    FinishReason as RuntimeFinishReason, GenerateRequest, Generation, InferenceRuntime,
-    ModelCapabilities, ModelCompatibility, RequestError, UnloadError,
+    EmbeddingError, FinishReason as RuntimeFinishReason, GenerateRequest, Generation,
+    InferenceRuntime, ModelCapabilities, ModelCompatibility, ModelTask, RequestError, UnloadError,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -118,6 +119,7 @@ fn router_with_state(state: AppState) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/models/:id/unload", post(unload_model))
         .route("/v1/completions", post(completions::complete))
+        .route("/v1/embeddings", post(embeddings::embed))
         .route("/v1/chat/completions", post(chat_completions))
         .merge(video::routes())
         .merge(image::routes())
@@ -281,6 +283,9 @@ async fn models(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
                 ModelCompatibility::Compatible(ModelCapabilities::CompletionOnly) => {
                     ("compatible", vec!["completion"])
                 }
+                ModelCompatibility::Compatible(ModelCapabilities::EmbeddingOnly) => {
+                    ("compatible", vec!["embedding"])
+                }
             };
             let mut entry = json!({
                 "id": model.id,
@@ -294,6 +299,10 @@ async fn models(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
             });
             if let Some(backend) = state.runtime.configured_backend(&model.id) {
                 entry["execution_backend"] = json!(backend);
+            }
+            // The configured task is known before the first successful bind.
+            if state.runtime.model_task(&model.id) == ModelTask::Embedding {
+                entry["task"] = json!("embedding");
             }
             if let Some(profile) = state.runtime.model_profile(&model.id) {
                 entry["display_name"] = json!(profile.display_name);
@@ -478,12 +487,7 @@ async fn plan_admitted_request<D: Send + 'static>(
     worker.map_err(ApiError::join)?
 }
 
-fn validate_request(
-    state: &AppState,
-    model: &str,
-    temperature: Option<f64>,
-    max_tokens: Option<usize>,
-) -> Result<(), ApiError> {
+fn validate_model_task(state: &AppState, model: &str, task: ModelTask) -> Result<(), ApiError> {
     if model.trim().is_empty() {
         return Err(ApiError::invalid(
             "model must not be empty",
@@ -491,6 +495,29 @@ fn validate_request(
             "invalid_model",
         ));
     }
+    let models = state.runtime.models().map_err(ApiError::runtime)?;
+    if !models.into_iter().any(|entry| entry.id == model) {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("model {:?} was not found", model),
+            "invalid_request_error",
+            Some("model"),
+            "model_not_found",
+        ));
+    }
+    if state.runtime.model_task(model) != task {
+        return Err(ApiError::runtime(EmbeddingError::WrongTask.into()));
+    }
+    Ok(())
+}
+
+fn validate_request(
+    state: &AppState,
+    model: &str,
+    temperature: Option<f64>,
+    max_tokens: Option<usize>,
+) -> Result<(), ApiError> {
+    validate_model_task(state, model, ModelTask::Completion)?;
     if temperature.is_some_and(|temperature| temperature != 0.0) {
         return Err(ApiError::invalid(
             "temperature is unsupported; omit it or set it to 0",
@@ -506,16 +533,6 @@ fn validate_request(
                 "invalid_value",
             ));
         }
-    }
-    let models = state.runtime.models().map_err(ApiError::runtime)?;
-    if !models.into_iter().any(|entry| entry.id == model) {
-        return Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            format!("model {:?} was not found", model),
-            "invalid_request_error",
-            Some("model"),
-            "model_not_found",
-        ));
     }
     Ok(())
 }
@@ -1268,6 +1285,15 @@ impl ApiError {
     }
 
     fn runtime(error: anyhow::Error) -> Self {
+        if let Some(embedding) = error.downcast_ref::<EmbeddingError>() {
+            let (param, code) = match embedding {
+                EmbeddingError::InvalidInput => ("input", "invalid_value"),
+                EmbeddingError::InvalidDimensions => ("dimensions", "invalid_value"),
+                EmbeddingError::ContextCapacity => ("input", "context_length_exceeded"),
+                EmbeddingError::WrongTask => ("model", "model_task_mismatch"),
+            };
+            return Self::invalid(embedding.to_string(), Some(param), code);
+        }
         if let Some(request) = error.downcast_ref::<RequestError>() {
             let (param, code) = match request {
                 RequestError::EmptyPrompt => ("messages", "invalid_value"),
