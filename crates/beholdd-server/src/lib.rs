@@ -985,7 +985,9 @@ fn stream_text_generation(
     let control_sender = sender.clone();
     let callback_id = response_id.to_owned();
     let callback_model = model.to_owned();
-    let mut guard = MarkupGuard::default();
+    // Literal text profiles have no tool grammar. Keep their SSE output
+    // identical to JSON even if a marker spans two callback chunks.
+    let mut guard = (!matches!(output_dialect, OutputDialect::Literal)).then(MarkupGuard::default);
     let result = {
         let mut control = move || -> anyhow::Result<()> {
             if control_sender.is_closed() {
@@ -995,8 +997,12 @@ fn stream_text_generation(
             }
         };
         let mut emit = |piece: &str| -> anyhow::Result<()> {
-            let Some(safe) = guard.push(piece)? else {
-                return Ok(());
+            let safe = match &mut guard {
+                Some(guard) => match guard.push(piece)? {
+                    Some(text) => text,
+                    None => return Ok(()),
+                },
+                None => piece.to_owned(),
             };
             callback_sender
                 .blocking_send(chunk_event(
@@ -1020,7 +1026,7 @@ fn stream_text_generation(
                 send_stream_error(sender, ApiError::generated_protocol(error));
                 return;
             }
-            if let Some(safe) = guard.finish() {
+            if let Some(safe) = guard.as_mut().and_then(MarkupGuard::finish) {
                 let _ = sender.blocking_send(chunk_event(
                     response_id,
                     created,

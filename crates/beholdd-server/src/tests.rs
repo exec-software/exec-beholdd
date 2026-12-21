@@ -2216,3 +2216,47 @@ async fn streaming_worker_panic_emits_an_error_without_panicking_the_watcher() {
     assert!(!body.contains("data: [DONE]"));
     assert!(!body.contains("\"usage\""));
 }
+
+#[tokio::test]
+async fn literal_text_stream_keeps_split_tool_like_text_and_terminal_usage() {
+    let runtime = Arc::new(FakeRuntime::new(
+        "<tool_call>example</tool_call>",
+        &["<tool_", "call>example</tool_call>"],
+    ));
+    let permit = Arc::new(tokio::sync::Semaphore::new(1))
+        .acquire_owned()
+        .await
+        .unwrap();
+    let response = super::streaming_response(
+        runtime,
+        permit,
+        super::PreparedRequest {
+            generation: GenerateRequest {
+                model: "qwen-test".into(),
+                prompt: "Q".into(),
+                max_new_tokens: 2,
+            },
+            output_dialect: super::OutputDialect::Literal,
+        },
+        "qwen-test".into(),
+        vec![],
+        "chat-literal".into(),
+        0,
+        None,
+    );
+    let body = body_text(response).await;
+    assert_terminal_usage(&body, "stop");
+    let mut text = String::new();
+    for line in body.lines().filter_map(|line| line.strip_prefix("data: ")) {
+        if line == "[DONE]" {
+            break;
+        }
+        let value: Value = serde_json::from_str(line).unwrap();
+        let delta = &value["choices"][0]["delta"];
+        assert!(delta.get("tool_calls").is_none());
+        if let Some(piece) = delta["content"].as_str() {
+            text.push_str(piece);
+        }
+    }
+    assert_eq!(text, "<tool_call>example</tool_call>");
+}

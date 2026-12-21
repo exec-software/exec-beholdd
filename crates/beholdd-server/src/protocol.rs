@@ -6,6 +6,8 @@ use beholdd_runtime::ChatTemplate;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+#[path = "protocol/experimental_text.rs"]
+mod experimental_text;
 #[path = "protocol/openmythos.rs"]
 pub(crate) mod openmythos;
 #[path = "protocol/ordered_json.rs"]
@@ -299,6 +301,12 @@ pub(crate) fn prepare_chat(
             },
         ));
     }
+    if let Some(renderer) = experimental_text::Renderer::select(template) {
+        return Ok((
+            renderer.render(messages, tools, enable_thinking, preserve_thinking)?,
+            OutputDialect::Literal,
+        ));
+    }
     let qwen3 =
         matches!(template, ChatTemplate::Checkpoint(Some(value)) if value == QWEN3_CHAT_TEMPLATE);
     if preserve_thinking.is_some() || (enable_thinking.is_some() && !qwen3) {
@@ -323,6 +331,9 @@ pub(crate) fn render_prompt_for_template(
     if matches!(template, ChatTemplate::Checkpoint(Some(value)) if value == OPENMYTHOS_CHAT_TEMPLATE)
     {
         return openmythos::render(messages, tools, openmythos::Options::default());
+    }
+    if let Some(renderer) = experimental_text::Renderer::select(template) {
+        return renderer.render(messages, tools, None, None);
     }
     match template {
         ChatTemplate::Legacy => render_prompt(messages, tools),
@@ -560,6 +571,7 @@ fn render_qwen3(
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum OutputDialect {
+    Literal,
     CoderXml,
     Qwen3Json,
     OpenMythos { thinking: bool },
@@ -568,6 +580,9 @@ pub(crate) enum OutputDialect {
 pub(crate) fn output_dialect_for_template(
     template: &ChatTemplate,
 ) -> Result<OutputDialect, ProtocolError> {
+    if experimental_text::Renderer::select(template).is_some() {
+        return Ok(OutputDialect::Literal);
+    }
     match template {
         ChatTemplate::Checkpoint(Some(template)) if template == OPENMYTHOS_CHAT_TEMPLATE => {
             Ok(OutputDialect::OpenMythos { thinking: true })
@@ -595,6 +610,11 @@ pub(crate) fn translate_output_for_dialect(
     dialect: OutputDialect,
 ) -> Result<TranslatedOutput, ProtocolError> {
     match dialect {
+        OutputDialect::Literal => Ok(TranslatedOutput {
+            content: Some(output.to_owned()),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+        }),
         OutputDialect::CoderXml => translate_output(output, tools),
         OutputDialect::Qwen3Json => qwen3_output::translate(output, tools),
         OutputDialect::OpenMythos { thinking } => openmythos::translate(output, tools, thinking),
@@ -2408,9 +2428,7 @@ mod tests {
                     "<tool_call>{}</tool_call>",
                     json!({"name":"bounded", "arguments":{"value":value}})
                 ),
-                // OpenMythos spells arguments through its own function-tag format,
-                // so it needs its own fixture rather than this encoder.
-                OutputDialect::OpenMythos { .. } => {
+                OutputDialect::OpenMythos { .. } | OutputDialect::Literal => {
                     unreachable!("this fixture iterates only CoderXml and Qwen3Json")
                 }
             };
