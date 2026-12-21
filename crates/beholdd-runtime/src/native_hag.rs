@@ -936,6 +936,22 @@ impl Drop for HagExecution {
     }
 }
 
+/// A different runtime may quarantine the process while this request resets
+/// or checks its deadline. Sample the shared latch after the final callback,
+/// while the session's unwind guard is still armed.
+pub(super) fn publish_after_cleanup<T>(
+    healthy: &AtomicBool,
+    output: T,
+    control: impl FnOnce() -> Result<()>,
+) -> Result<T> {
+    control().context("checking HAG control after request cleanup")?;
+    ensure!(
+        healthy.load(Ordering::Acquire),
+        "HAG health failed before request publication; restart the process"
+    );
+    Ok(output)
+}
+
 struct RequestSession<'a> {
     healthy: &'a AtomicBool,
     active: bool,
@@ -972,9 +988,7 @@ impl<'a> RequestSession<'a> {
             self.healthy.store(false, Ordering::Release);
         }
         let result = match (result, cleanup) {
-            (Ok(output), Ok(())) => control()
-                .context("checking HAG control after request cleanup")
-                .map(|()| output),
+            (Ok(output), Ok(())) => publish_after_cleanup(self.healthy, output, control),
             (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
             (Err(error), Err(cleanup)) => {
                 Err(error.context(format!("HAG request cleanup also failed: {cleanup:#}")))
@@ -1914,6 +1928,25 @@ mod tests {
         let (result, reset_ok) = retry.finish(Ok(7), || Ok(()), || Ok(()));
         assert_eq!(result.unwrap(), 7);
         assert!(reset_ok && healthy.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn dense_session_does_not_publish_after_late_process_quarantine() {
+        let healthy = AtomicBool::new(true);
+        let phases = Recorder::new(false);
+        let session = RequestSession::new(&healthy, &phases, || Ok(())).unwrap();
+        let (result, reset_ok) = session.finish(
+            Ok(42),
+            || Ok(()),
+            || {
+                // Simulate a second runtime reporting an uncertain retirement.
+                healthy.store(false, Ordering::Release);
+                Ok(())
+            },
+        );
+        assert!(reset_ok);
+        assert!(result.unwrap_err().to_string().contains("health failed"));
+        assert!(!healthy.load(Ordering::Acquire));
     }
 
     #[test]

@@ -29,7 +29,7 @@ use super::native_hag::checkpoint::hash_reader;
 use super::native_hag::checkpoint::{FileStamp, HASH_CHUNK};
 use super::{
     native_hag,
-    native_phase::{Phase, Recorder},
+    native_phase::{session_reset, Phase, Recorder},
 };
 use crate::ModelConfig;
 
@@ -434,14 +434,13 @@ struct Session<'a, O: TokenOwner> {
     phases: &'a Recorder,
 }
 impl<O: TokenOwner> Session<'_, O> {
-    fn finish(&mut self) -> Result<()> {
-        self.phases.emit(Phase::FinalResetStart);
-        // A cancelled request callback is deliberately NOT reused for cleanup.
+    fn cleanup(&mut self) -> Result<()> {
+        // Cleanup is independent of the request's cancellation or deadline.
         let deadline = Instant::now()
             .checked_add(self.cleanup_timeout)
             .context("OpenMythos cleanup deadline overflows")?;
         let healthy = self.healthy;
-        let result = self.owner.reset(&mut || {
+        let mut check = || {
             ensure!(
                 healthy.load(Ordering::Acquire),
                 "native health is latched failed"
@@ -451,19 +450,35 @@ impl<O: TokenOwner> Session<'_, O> {
                 "OpenMythos cleanup deadline exceeded"
             );
             Ok(())
-        });
-        self.phases.emit(if result.is_ok() {
-            Phase::FinalResetOk
-        } else {
-            Phase::FinalResetFailed
-        });
-        if result.is_err() {
+        };
+        self.owner.reset(&mut check)?;
+        // The final queue and state checks run after the owner's last poll.
+        check()
+    }
+
+    fn finish(
+        mut self,
+        result: Result<GenerateOutput>,
+        control: impl FnOnce() -> Result<()>,
+    ) -> Result<GenerateOutput> {
+        let phases = self.phases;
+        let cleanup = session_reset(false, || self.cleanup(), |phase| phases.emit(phase));
+        if cleanup.is_err() {
             self.healthy.store(false, Ordering::Release);
         }
-        // Keep the unwind guard armed until cleanup actually returns. A panic
-        // inside reset must lower the process latch just like a token/sink panic.
+        let outcome = match (result, cleanup) {
+            (Ok(output), Ok(())) => {
+                native_hag::publish_after_cleanup(self.healthy, output, control)
+            }
+            (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+            (Err(error), Err(cleanup)) => {
+                Err(error.context(format!("OpenMythos cleanup also failed: {cleanup:#}")))
+            }
+        };
+        // A returned cancellation permits reuse after successful cleanup. A
+        // panic in the publication callback must still trip the unwind guard.
         self.active = false;
-        result
+        outcome
     }
 }
 impl<O: TokenOwner> Drop for Session<'_, O> {
@@ -504,7 +519,7 @@ fn run_session(
     // Prepare bounded result storage before any model mutation.
     let mut generated = Vec::new();
     generated.try_reserve_exact(max_new_tokens)?;
-    let mut session = Session {
+    let session = Session {
         owner,
         healthy,
         cleanup_timeout,
@@ -609,19 +624,7 @@ fn run_session(
     if result.is_err() && !callback_failed.get() {
         healthy.store(false, Ordering::Release);
     }
-    let cleanup = session.finish();
-    match (result, cleanup) {
-        // Cleanup has its own deadline, but a request that expired during that
-        // cleanup must not publish a successful completion afterward.
-        (Ok(output), Ok(())) => {
-            checked_control()?;
-            Ok(output)
-        }
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Err(error), Err(cleanup)) => {
-            Err(error.context(format!("OpenMythos cleanup also failed: {cleanup:#}")))
-        }
-    }
+    session.finish(result, checked_control)
 }
 
 fn greedy_token(logits: &[f32]) -> Result<u32> {
