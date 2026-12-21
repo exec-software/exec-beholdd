@@ -15,17 +15,24 @@ else:
 
 def capture(path):
     with path.open("rb") as stream:
-        require(stream.read(8) == b"BHDQ36V1", "incorrect trace header")
-        size = stream.read(4)
-        require(len(size) == 4, "truncated trace length")
-        count = struct.unpack("<I", size)[0]
-        require(count in (2, 7), "expected the pinned text or visual trace")
+        header = stream.read(8)
+        require(header in (b"BHDQ36V1", b"BHDQ36E1"), "incorrect trace header")
 
         def array(dtype, *shape):
             size = int(np.prod(shape))
             data = np.fromfile(stream, dtype=dtype, count=size)
             require(data.size == size and np.isfinite(data).all(), "incomplete or invalid trace")
             return data.reshape(shape)
+
+        if header == b"BHDQ36E1":
+            result = {"encoder": array("<f4", 27, 16, 1152), "merged": array("<f4", 4, WIDTH)}
+            require(not stream.read(1), "unexpected trailing data")
+            return result
+
+        size = stream.read(4)
+        require(len(size) == 4, "truncated trace length")
+        count = struct.unpack("<I", size)[0]
+        require(count in (2, 7), "expected the pinned text or visual trace")
         result = {"tokens": array("<u4", count),
                   "routes": array("<u4", count, LAYERS, TOP).transpose(1, 0, 2),
                   "hidden": array("<f4", count, LAYERS, WIDTH).transpose(1, 0, 2),
@@ -74,7 +81,10 @@ def check(oracle, native):
             print(f"greedy={choices.tolist()}")
             require(np.array_equal(choices, expected.argmax(axis=1)), "greedy mismatch")
             require(maximum <= 0.02 and rms <= 0.002, "logits exceed absolute or RMS tolerance")
-    print("PASS: Qwen3.6 routes, layer activations, full logits, greedy choices and decoded bytes")
+    if "encoder" in native:
+        print("PASS: Qwen3.6 residuals at 27 visual blocks and final merged image features")
+    else:
+        print("PASS: Qwen3.6 routes, layer activations, full logits, greedy choices and decoded bytes")
 
 
 if __name__ == "__main__":

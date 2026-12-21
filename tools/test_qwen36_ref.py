@@ -66,6 +66,20 @@ class Qwen36Reference(unittest.TestCase):
             np.testing.assert_allclose(y[pos, 0, 32:35], np.sin(freq * coords))
         np.testing.assert_array_equal(y[..., 64:], x[..., 64:])
 
+    def test_encoder_capture_checks_each_visual_residual_even_if_merger_matches(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            path = Path(tmp) / "capture"
+            with path.open("wb") as file:
+                file.write(b"BHDQ36E1")
+                np.ones((27, 16, 1152), dtype="<f4").tofile(file)
+                np.ones((4, 2048), dtype="<f4").tofile(file)
+            native = compare.capture(path)
+            oracle = {k: v.astype(float) for k, v in native.items()}
+            compare.check(oracle, native)
+            native["encoder"][26, 15, -1] = 0
+            with self.assertRaisesRegex(ValueError, "relative error for encoder"):
+                compare.check(oracle, native)
+
     def test_trace_rejects_truncation_trailing_data_and_changed_results(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             path = Path(tmp) / "capture"

@@ -63,6 +63,27 @@ impl Qwen36Projector {
             device, source, width, height, rgb, control,
         )?))
     }
+
+    /// Diagnostic variant of [Self::encode_rgb8]. After both residual updates
+    /// in each block, the observer receives the zero-based block index and
+    /// borrowed 1,152-wide patch rows in 2×2 merge order. An observer error
+    /// aborts encoding before the next block or merger. The caller must budget
+    /// any storage retained by the observer separately from [Self::memory_plan].
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_rgb8_observed(
+        &self,
+        device: &Cpu,
+        source: &dyn WeightSource,
+        width: usize,
+        height: usize,
+        rgb: &[u8],
+        control: &mut (dyn FnMut() -> Result<()> + Send + '_),
+        observe: impl FnMut(usize, &[f32]) -> Result<()>,
+    ) -> Result<Qwen36Features> {
+        Ok(Qwen36Features(self.0.encode_rgb8_observed(
+            device, source, width, height, rgb, control, observe,
+        )?))
+    }
 }
 
 /// Reserved image, video and audio IDs. Only one renderer-owned still-image span is accepted.

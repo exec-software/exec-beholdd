@@ -74,6 +74,20 @@ impl Qwen3VlProjector {
         rgb: &[u8],
         control: &mut Control<'_>,
     ) -> Result<VisionFeatures> {
+        self.encode_rgb8_observed(device, source, width, height, rgb, control, |_, _| Ok(()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_rgb8_observed(
+        &self,
+        device: &dyn Device,
+        source: &dyn WeightSource,
+        width: usize,
+        height: usize,
+        rgb: &[u8],
+        control: &mut Control<'_>,
+        mut observe: impl FnMut(usize, &[f32]) -> Result<()>,
+    ) -> Result<VisionFeatures> {
         ensure!(
             source.checkpoint_id() == self.checkpoint_id(),
             "vision encoder source belongs to another checkpoint"
@@ -98,6 +112,7 @@ impl Qwen3VlProjector {
             encoder
                 .block(layer, &mut hidden, w, h)
                 .with_context(|| format!("encoding vision block {layer}"))?;
+            observe(layer, &hidden).with_context(|| format!("observing vision block {layer}"))?;
             if let Some(slot) = self.profile.taps().iter().position(|&index| index == layer) {
                 deepstack[slot] = encoder.merge(&hidden, Some(layer))?;
             }

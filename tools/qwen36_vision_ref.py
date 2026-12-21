@@ -1,6 +1,8 @@
 """Qwen3.6 BF16 merger and interleaved rotary reference used by qwen36_ref."""
 
+import argparse
 import math
+from pathlib import Path
 
 if __package__:
     from . import qwen35_block_ref as hybrid, qwen3vl_vision_ref as visual
@@ -46,7 +48,7 @@ class Projector(visual.Weights):
         return hybrid.finite(bits.view(np.float32).astype(np.float64).reshape(count, cols), name)
 
 
-def features(checkpoint):
+def features(checkpoint, observe=None):
     w = Projector(checkpoint)
     pixels = visual.image_patches(visual.pattern(64, 64))
     coords = visual.patch_coordinates(4, 4)
@@ -58,6 +60,8 @@ def features(checkpoint):
         x += w.linear(stem + "attn_out", visual.attention(qkv, factors))
         up = w.linear(stem + "ffn_up", w.norm(stem + "ln2", x))
         x += w.linear(stem + "ffn_down", visual.encoder_gelu(up))
+        if observe is not None:
+            observe(block, x)
     z = w.norm("v.post_ln", x).reshape(4, visual.CONCAT)
     return hybrid.finite(w.linear("mm.2", visual.merger_gelu(w.linear("mm.0", z))), "merged")
 
@@ -89,3 +93,31 @@ def full(w, c, x, emit):
     out = np.einsum("hts,shd->thd", probabilities, v[:, kv])
     out *= hybrid.sigmoid(qg[..., c.head_dim:])
     return w.project("attn_output.weight", out.reshape(n, -1))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Capture 27 BF16 encoder residual grids and merger")
+    parser.add_argument("projector", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    require(not args.output.exists(), "choose a fresh output")
+    checkpoint = hybrid.GGUF(args.projector)
+    grids = []
+
+    def observe(block, rows):
+        require(block == len(grids) and rows.shape == (16, 1152), "unexpected visual grid")
+        grids.append(hybrid.finite(rows, f"vision block {block}").copy())
+
+    try:
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            merged = features(checkpoint, observe)
+        require(len(grids) == 27 and merged.shape == (4, 2048), "incomplete encoder")
+        with args.output.open("xb") as out:
+            np.savez(out, encoder=np.stack(grids), merged=merged)
+        print("PASS: captured the float64 grids for all 27 Qwen3.6 vision blocks")
+    finally:
+        checkpoint.close()
+
+
+if __name__ == "__main__":
+    main()
