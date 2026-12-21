@@ -1,5 +1,6 @@
 //! Native text embeddings. The configured task is checked before any model work.
 
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -8,15 +9,58 @@ use axum::extract::{rejection::JsonRejection, Json, State};
 use beholdd_runtime::{
     EmbeddingError, Embeddings, ModelTask, EMBEDDING_WIDTH, MAX_EMBEDDING_BATCH,
 };
+use serde::de::{self, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{validate_model_task, ApiError, AppState, CancelOnDrop};
 
-#[derive(Deserialize)]
-#[serde(untagged)]
 enum Input {
-    Text(String),
     Batch(Vec<String>),
+    Oversized,
+}
+
+// Axum parses JSON before admission. Avoid buffering an untagged array or
+// allocating a String for every excess element of an oversized request.
+impl<'de> Deserialize<'de> for Input {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct InputVisitor;
+
+        impl<'de> Visitor<'de> for InputVisitor {
+            type Value = Input;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string or an array of strings")
+            }
+
+            fn visit_str<E: de::Error>(self, text: &str) -> Result<Input, E> {
+                self.visit_string(text.to_owned())
+            }
+
+            fn visit_string<E: de::Error>(self, text: String) -> Result<Input, E> {
+                Ok(Input::Batch(vec![text]))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Input, A::Error> {
+                let mut texts = Vec::new();
+                while texts.len() < MAX_EMBEDDING_BATCH {
+                    let Some(text) = seq.next_element::<String>()? else {
+                        return Ok(Input::Batch(texts));
+                    };
+                    texts.push(text);
+                }
+                if seq.next_element::<IgnoredAny>()?.is_none() {
+                    return Ok(Input::Batch(texts));
+                }
+                // Consume the tail so malformed JSON still fails parsing and
+                // well-formed oversized arrays receive the typed input error.
+                drop(texts);
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Input::Oversized)
+            }
+        }
+
+        deserializer.deserialize_any(InputVisitor)
+    }
 }
 
 // An omitted option has a default. Explicit null is not a format or dimension.
@@ -63,13 +107,10 @@ pub(super) async fn embed(
     payload: Result<Json<EmbeddingRequest>, JsonRejection>,
 ) -> Result<Json<EmbeddingList>, ApiError> {
     let request = payload.map_err(ApiError::json)?.0;
-    let inputs = match request.input {
-        Input::Text(text) => vec![text],
-        Input::Batch(batch) => batch,
+    let Input::Batch(inputs) = request.input else {
+        return Err(ApiError::runtime(EmbeddingError::InvalidInput.into()));
     };
-    if !(1..=MAX_EMBEDDING_BATCH).contains(&inputs.len())
-        || inputs.iter().any(|text| text.trim().is_empty())
-    {
+    if inputs.is_empty() || inputs.iter().any(|text| text.trim().is_empty()) {
         return Err(ApiError::runtime(EmbeddingError::InvalidInput.into()));
     }
     let width = request.dimensions.unwrap_or(EMBEDDING_WIDTH);

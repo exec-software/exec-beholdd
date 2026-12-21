@@ -222,6 +222,42 @@ async fn embedding_discovery_and_float_rows_preserve_order_exact_text_and_usage(
 }
 
 #[tokio::test]
+async fn oversized_batches_skip_excess_values_but_still_check_json_syntax() {
+    let runtime = Arc::new(Encoder::new());
+    let app = router(runtime.clone());
+    let prefix = r#""x","#.repeat(MAX_EMBEDDING_BATCH);
+    for (tail, expected_code) in [
+        (r#""one too many""#.to_owned(), "invalid_value"),
+        (r#""x","#.repeat(4096) + r#""last""#, "invalid_value"),
+        // Once oversized, the visitor skips the tail instead of attempting
+        // to deserialize it as more strings.
+        (r#"{"nested":[null,true]},42"#.to_owned(), "invalid_value"),
+        (r#""x",]"#.to_owned(), "invalid_json"),
+    ] {
+        let body = format!(r#"{{"model":"encoder","input":[{prefix}{tail}]}}"#);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/embeddings")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = body_json(response).await;
+        assert_eq!(error["error"]["code"], expected_code);
+        if expected_code == "invalid_value" {
+            assert_eq!(error["error"]["param"], "input");
+        }
+    }
+    assert!(runtime.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn refuses_malformed_unsupported_and_wrong_task_requests_before_inference() {
     let runtime = Arc::new(Encoder::new());
     let app = router(runtime.clone());
@@ -232,7 +268,6 @@ async fn refuses_malformed_unsupported_and_wrong_task_requests_before_inference(
         json!({"input":["ok",""]}),
         json!({"input":[1,2,3]}),
         json!({"input":["text",42]}),
-        json!({"input":vec!["x"; MAX_EMBEDDING_BATCH+1]}),
         json!({"dimensions":0}),
         json!({"dimensions":EMBEDDING_WIDTH+1}),
         json!({"dimensions":null}),
