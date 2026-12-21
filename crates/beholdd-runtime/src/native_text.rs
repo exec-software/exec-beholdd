@@ -5,6 +5,8 @@ use crate::ExperimentalText;
 use beholdd_model::{
     nemotron::{self, NanoModel},
     phi4::Phi4Model,
+    phi4mini::{self, MiniModel},
+    qwen35moe::coder_next::{self, CoderNextModel},
     qwen35moe::{self, Qwen36Model},
     GenerateOutput,
 };
@@ -15,6 +17,14 @@ impl ExperimentalText {
     /// Template recognition alone does not enable a decoder or grant capabilities.
     pub fn for_template(template: &str) -> Option<Self> {
         let (profile, expected) = match template.len() {
+            423 => (
+                Self::Phi4Mini,
+                "febf589225c9728ab791f52e8897d7607a823d45368f0a4c92fa68997b40cce9",
+            ),
+            6053 => (
+                Self::CoderNext,
+                "702779c11cc81aad7a7e2f3d4390570f8918f86cc46adf8985cb795ed5287435",
+            ),
             462 => (
                 Self::Phi4,
                 "fe4120415a3858b873955c92ce3a103a95bc97c2cb00b72e62659aaf0f891ee5",
@@ -34,7 +44,8 @@ impl ExperimentalText {
 
     pub(super) fn architecture(self) -> &'static str {
         match self {
-            Self::Phi4 | Self::Phi4ReasoningPlus => "phi3",
+            Self::Phi4 | Self::Phi4ReasoningPlus | Self::Phi4Mini => "phi3",
+            Self::CoderNext => "qwen3next",
             Self::NemotronNano => "nemotron_h",
             Self::Qwen36 => "qwen35moe",
         }
@@ -43,9 +54,19 @@ impl ExperimentalText {
     fn capacity(self) -> usize {
         match self {
             Self::Phi4 => 16_384,
+            Self::Phi4Mini => phi4mini::CONTEXT,
+            Self::CoderNext => coder_next::CONTEXT,
             Self::Phi4ReasoningPlus => 32_768,
             Self::NemotronNano => nemotron::CONTEXT,
             Self::Qwen36 => qwen35moe::CONTEXT,
+        }
+    }
+
+    pub(super) fn contains_media(self, text: &str) -> bool {
+        match self {
+            Self::Qwen36 => crate::vision::contains_media_control(text),
+            Self::CoderNext => crate::contains_visual_control(text),
+            _ => false,
         }
     }
 
@@ -76,6 +97,8 @@ impl ExperimentalText {
         // marker only for profiles that explicitly define one.
         match self {
             Self::Phi4 | Self::Phi4ReasoningPlus => &[100_265, 100_257],
+            Self::Phi4Mini => &[199_999, 200_020],
+            Self::CoderNext => &[151_645, 151_643, 151_662, 151_663, 151_664],
             Self::NemotronNano => &[11, 2],
             Self::Qwen36 => &[248_046, 248_044, 248_063, 248_064, 248_065],
         }
@@ -83,6 +106,8 @@ impl ExperimentalText {
 
     fn check_tokenizer(self, tokenizer: &Qwen2Tokenizer) -> Result<()> {
         let (pre, vocab, bos, pad, add_bos) = match self {
+            Self::Phi4Mini => ("gpt-4o", phi4mini::VOCAB, 199_999, 199_999, false),
+            Self::CoderNext => ("qwen2", coder_next::VOCAB, 151_643, 151_643, false),
             Self::Phi4 => ("dbrx", 100_352, 100_257, 100_257, false),
             Self::Phi4ReasoningPlus => ("dbrx", 100_352, 100_257, 100_349, false),
             Self::NemotronNano => ("pixtral", 131_072, 1, 0, true),
@@ -101,7 +126,8 @@ impl ExperimentalText {
         let markers: &[&str] = match self {
             Self::Phi4 | Self::Phi4ReasoningPlus => &["<|im_end|>", "<|endoftext|>"],
             Self::NemotronNano => &["<|im_end|>", "</s>"],
-            Self::Qwen36 => &[
+            Self::Phi4Mini => &["<|endoftext|>", "<|end|>"],
+            Self::Qwen36 | Self::CoderNext => &[
                 "<|im_end|>",
                 "<|endoftext|>",
                 "<|fim_pad|>",
@@ -142,6 +168,11 @@ impl ExperimentalText {
                 "<|im_start|><think></think><|im_end|>",
                 &[1, 10, 12, 13, 11],
             ),
+            Self::Phi4Mini => (
+                "<|system|><|user|><|assistant|><|end|>",
+                &[200_022, 200_021, 200_019, 200_020],
+            ),
+            Self::CoderNext => ("<|im_start|><|im_end|>", &[151_644, 151_645]),
             Self::Qwen36 => ("<|im_start|><|im_end|>", &[248_045, 248_046]),
         };
         ensure!(
@@ -159,6 +190,8 @@ pub(super) struct TextDecoder {
 
 enum Graph {
     Phi(Phi4Model),
+    Mini(MiniModel),
+    CoderNext(CoderNextModel),
     Nano(NanoModel),
     Hybrid(Qwen36Model),
 }
@@ -180,6 +213,8 @@ impl TextDecoder {
                 );
                 Graph::Phi(model)
             }
+            ExperimentalText::Phi4Mini => Graph::Mini(MiniModel::load(gguf)?),
+            ExperimentalText::CoderNext => Graph::CoderNext(CoderNextModel::load(gguf)?),
             ExperimentalText::NemotronNano => Graph::Nano(NanoModel::load(gguf)?),
             ExperimentalText::Qwen36 => Graph::Hybrid(Qwen36Model::load(gguf)?),
         };
@@ -205,6 +240,13 @@ impl TextDecoder {
             .limits()
             .resolve(prompt.len(), Some(output), 1)?;
         let buffers = match &self.graph {
+            Graph::Mini(m) => m.generate_buffer_bytes(prompt.len(), output)?,
+            Graph::CoderNext(m) => {
+                if prompt.iter().any(|id| (151_652..=151_656).contains(id)) {
+                    return Err(RequestError::UnsupportedMedia.into());
+                }
+                m.generate_buffer_bytes(prompt.len(), output)?
+            }
             Graph::Phi(m) => m.generate_buffer_bytes(prompt.len(), output)?,
             Graph::Nano(m) => m.generate_buffer_bytes(prompt.len(), output)?,
             Graph::Hybrid(m) => {
@@ -238,6 +280,12 @@ impl TextDecoder {
     ) -> Result<GenerateOutput> {
         let stops = self.profile.stops();
         match &self.graph {
+            Graph::Mini(m) => {
+                m.generate_with_scores(weights, prompt, output, stops, control, emit, |_| Ok(()))
+            }
+            Graph::CoderNext(m) => {
+                m.generate_with_scores(weights, prompt, output, stops, control, emit, |_| Ok(()))
+            }
             Graph::Phi(m) => {
                 m.generate_greedy_controlled(weights, prompt, output, stops, control, emit)
             }
@@ -262,16 +310,18 @@ mod tests {
         config.validate_standalone()?;
         let runtime = NativeRuntime::new(config)?;
         let models = runtime.models()?;
-        assert_eq!(models.len(), 4);
+        assert_eq!(models.len(), 6);
         assert!(models
             .iter()
             .all(|m| !m.loaded && m.compatibility == ModelCompatibility::Unverified));
         let archs = runtime.descriptor().architectures;
-        for arch in ["phi3", "nemotron_h", "qwen35moe"] {
+        for arch in ["phi3", "nemotron_h", "qwen35moe", "qwen3next"] {
             assert_eq!(archs.iter().filter(|&&a| a == arch).count(), 1);
         }
         for (id, capacity) in [
             ("phi-4", 16_384),
+            ("phi-4-mini-instruct", 131_072),
+            ("qwen3-coder-next", 262_144),
             ("phi-4-reasoning-plus", 32_768),
             ("nemotron-3-nano-4b", 1_048_576),
             ("qwen3.6-35b-a3b", 262_144),
@@ -287,10 +337,12 @@ mod tests {
             ));
             runtime.unload(id)?;
         }
-        let err = runtime
-            .plan_request("qwen3.6-35b-a3b", "<|image_pad|>", Some(1), 1)
-            .unwrap_err();
-        assert_eq!(err.downcast_ref(), Some(&RequestError::UnsupportedMedia));
+        for id in ["qwen3.6-35b-a3b", "qwen3-coder-next"] {
+            let err = runtime
+                .plan_request(id, "<|image_pad|>", Some(1), 1)
+                .unwrap_err();
+            assert_eq!(err.downcast_ref(), Some(&RequestError::UnsupportedMedia));
+        }
         assert_eq!(runtime.models()?, models);
         Ok(())
     }
@@ -318,7 +370,7 @@ mod tests {
             }
             assert!(changed.validate().is_err(), "accepted case {case}");
         }
-        for n in [0, 462, 1767, 7764, 10504] {
+        for n in [0, 423, 462, 1767, 6053, 7764, 10504] {
             assert_eq!(ExperimentalText::for_template(&"x".repeat(n)), None);
         }
         Ok(())

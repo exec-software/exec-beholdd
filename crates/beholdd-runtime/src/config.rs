@@ -372,7 +372,7 @@ pub enum ModelTask {
     Embedding,
 }
 
-/// Explicit CPU decoder selection for unqualified, single-file Q8_0 exports.
+/// Explicit CPU decoder selection for unqualified, pinned GGUF exports.
 /// A profile constrains the manifest, tokenizer and chat framing together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum ExperimentalText {
@@ -382,6 +382,12 @@ pub enum ExperimentalText {
     /// Microsoft Phi-4 Reasoning Plus 14B.
     #[serde(rename = "phi4-reasoning-plus")]
     Phi4ReasoningPlus,
+    /// Microsoft Phi-4 Mini Instruct with tied output and LongRoPE.
+    #[serde(rename = "phi4-mini-instruct")]
+    Phi4Mini,
+    /// Qwen3 Coder Next 80B, split Q6_K or Q8_0.
+    #[serde(rename = "qwen3-coder-next")]
+    CoderNext,
     /// NVIDIA Nemotron 3 Nano 4B, dense hybrid.
     #[serde(rename = "nemotron-3-nano-4b")]
     NemotronNano,

@@ -781,11 +781,13 @@ impl InferenceRuntime for NativeRuntime {
         } else if default_max_new_tokens == 0 {
             return Err(RequestError::InvalidOutputLimit.into());
         }
-        // A paired entry owns its media span. Reject literal delimiters even
-        // before a cold bind or when the backing files have moved.
+        // Reserve model-specific media delimiters even before a cold bind.
         if (entry.config.vision_projector_path.is_some()
-            || entry.config.experimental_text == Some(crate::ExperimentalText::Qwen36))
-            && crate::vision::contains_media_control(prompt)
+            && crate::vision::contains_media_control(prompt))
+            || entry
+                .config
+                .experimental_text
+                .is_some_and(|profile| profile.contains_media(prompt))
         {
             return Err(RequestError::UnsupportedMedia.into());
         }
@@ -912,9 +914,7 @@ impl InferenceRuntime for NativeRuntime {
             profile
                 .limits()
                 .resolve(1, Some(request.max_new_tokens), 1)?;
-            if profile == crate::ExperimentalText::Qwen36
-                && crate::vision::contains_media_control(&request.prompt)
-            {
+            if profile.contains_media(&request.prompt) {
                 return Err(RequestError::UnsupportedMedia.into());
             }
         }
@@ -1159,7 +1159,22 @@ fn checkpoint_metadata(
     let storage_override = check_model_storage(config)?;
     control().context("checking generation control before GGUF metadata")?;
     let checkpoint = Arc::new(
-        if config.vision_projector_path.is_some() || config.experimental_text.is_some() {
+        if config.experimental_text == Some(crate::ExperimentalText::CoderNext) {
+            use beholdd_model::qwen35moe::coder_next::CoderNextModel;
+            // Bound discovery to the two known splits. Preflight every sibling
+            // before parsing the first header, then recheck each opened path.
+            let paths = CoderNextModel::shard_paths(&config.path)?;
+            check_checkpoint_storage(&paths, storage_override)?;
+            Gguf::open_checked(&config.path, |i, path, _| {
+                control().context("checking generation control before Coder-Next shard")?;
+                ensure!(
+                    paths.get(i).map(|p| p.as_path()) == Some(path),
+                    "unexpected Coder-Next shard"
+                );
+                check_checkpoint_storage([path], storage_override)?;
+                Ok(())
+            })
+        } else if config.vision_projector_path.is_some() || config.experimental_text.is_some() {
             Gguf::open_single(&config.path)
         } else {
             Gguf::open(&config.path)
