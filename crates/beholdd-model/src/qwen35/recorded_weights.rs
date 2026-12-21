@@ -82,7 +82,9 @@ fn added(value: u64, increment: usize, label: &str) -> Result<u64> {
         .with_context(|| format!("qwen35 streamed {label} counter overflows"))
 }
 
-/// Constant-size row plan for an exact Q4_K/Q6_K matrix.
+/// Constant-size row plan for an exact packed matrix.
+/// The public Qwen3.5 constructor accepts Q4_K and Q6_K. The internal
+/// Qwen3-VL projection path also permits Q5_K and IQ4_XS for linear use.
 ///
 /// Native probe limits are enforced without opening a device: 256..=17408
 /// columns in whole 256-element blocks, and at most 4096 rows per tile. The
@@ -100,26 +102,39 @@ pub struct PackedRowPlan {
 }
 
 impl PackedRowPlan {
-    /// Validate geometry and limits using tensor metadata only.
+    /// Validate Qwen3.5 geometry and limits using tensor metadata only.
     pub fn new(tensor: &GgufTensor, limits: ReadLimits) -> Result<Self> {
-        ensure!(
-            limits.encoded_bytes > 0 && limits.decoded_bytes > 0 && limits.tile_rows > 0,
-            "qwen35 streamed read limits must be positive"
-        );
         ensure!(
             matches!(tensor.kind().0, 12 | 14),
             "qwen35 streamed weights require Q4_K or Q6_K"
         );
+        Self::from_packed_matrix(tensor, limits)
+    }
+
+    /// Only Qwen3-VL linear projections can opt into the two additional formats.
+    pub(crate) fn new_qwen3vl(tensor: &GgufTensor, limits: ReadLimits) -> Result<Self> {
+        ensure!(
+            matches!(tensor.kind().0, 12 | 13 | 14 | 23),
+            "Qwen3-VL projections require Q4_K, Q5_K, Q6_K or IQ4_XS"
+        );
+        Self::from_packed_matrix(tensor, limits)
+    }
+
+    fn from_packed_matrix(tensor: &GgufTensor, limits: ReadLimits) -> Result<Self> {
+        ensure!(
+            limits.encoded_bytes > 0 && limits.decoded_bytes > 0 && limits.tile_rows > 0,
+            "streamed read limits must be positive"
+        );
         ensure!(
             tensor.dims().len() == 2 && tensor.dims().iter().all(|&dim| dim > 0),
-            "qwen35 streamed matrix requires two positive dimensions"
+            "streamed matrix requires two positive dimensions"
         );
         let cols =
             usize::try_from(tensor.dims()[0]).context("streamed columns exceed host size")?;
         let rows = usize::try_from(tensor.dims()[1]).context("streamed rows exceed host size")?;
         ensure!(
             (256..=17408).contains(&cols) && cols.is_multiple_of(256),
-            "qwen35 streamed columns must be whole 256-element blocks in 256..=17408"
+            "streamed columns must be whole 256-element blocks in 256..=17408"
         );
         let (block, block_bytes) = ggml_block_geometry(tensor.kind().0)
             .context("unknown streamed weight block geometry")?;
@@ -364,6 +379,10 @@ impl PackedRowPlan {
         stats: &mut StreamStats,
         control: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
+        ensure!(
+            matches!(self.kind.0, 12 | 14),
+            "streamed embedding requires Q4_K or Q6_K"
+        );
         ensure!(
             row < self.rows,
             "streamed embedding token is outside the vocabulary"
