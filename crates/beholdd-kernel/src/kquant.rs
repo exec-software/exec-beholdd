@@ -1,8 +1,7 @@
-//! ggml block-quantised formats: Q8_0 and Q6_K.
+//! GGUF block quantization, including 32-weight Q4/Q5/Q8 and 256-weight K formats.
 //!
-//! These are what the local-inference ecosystem actually ships, and between them they
-//! account for **every quantised tensor in Qwen3-Coder-Next** (41.4 GB of Q6_K and
-//! 30.4 GB of Q8_0 out of 73.1 GB).
+//! Q8_0 and Q6_K account for **every quantised tensor in Qwen3-Coder-Next**
+//! (41.4 GB of Q6_K and 30.4 GB of Q8_0 out of 73.1 GB).
 //!
 //! Unlike MXFP4 and FP8, these are not simple element formats with a separate scale
 //! grid — each is a fixed-size *block* struct with its quants and scales interleaved in
@@ -20,6 +19,9 @@
 //! 2. **Round-trip.** Quantise a known signal, dequantise it, and require the error to
 //!    sit inside the format's own grid resolution. A layout error scrambles which scale
 //!    applies to which sub-block and blows that bound immediately.
+
+mod classic;
+pub use classic::{q4_0, q4_1, q5_0, q5_1};
 
 use beholdd_core::f16_to_f32;
 
@@ -310,7 +312,7 @@ pub mod q5_k {
 /// reading it as something else.
 pub fn block_geometry(ggml_type: u32) -> Option<(usize, usize)> {
     match ggml_type {
-        0 | 1 | 8 | 12 | 13 | 14 | 17 | 18 | 21 | 23 | 30 => {
+        0 | 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 17 | 18 | 21 | 23 | 30 => {
             beholdd_core::ggml_block_geometry(ggml_type)
         }
         _ => None,

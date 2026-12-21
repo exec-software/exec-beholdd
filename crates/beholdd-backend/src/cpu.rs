@@ -22,7 +22,7 @@
 //! Still not here: a persistent worker pool (each call spawns and joins fresh
 //! `std::thread::scope` workers; see `examples/bench_matvec_threads.rs` for whether that
 //! overhead matters at real call volumes), fused packed kernels for the remaining K
-//! formats (Q8_0 and BF16 are fused below), and parallelism across the routed-expert loop in
+//! formats, and parallelism across the routed-expert loop in
 //! `beholdd-model` (that axis needs a fixed-order, thread-completion-independent
 //! reduction into a shared accumulator, which row-splitting does not need).
 //!
@@ -120,6 +120,10 @@ impl Cpu {
                     *o = beholdd_core::bf16_to_f32(u16::from_le_bytes(c.try_into().unwrap()));
                 }
             }
+            2 => kquant::q4_0::dequant(w.bytes, out),
+            3 => kquant::q4_1::dequant(w.bytes, out),
+            6 => kquant::q5_0::dequant(w.bytes, out),
+            7 => kquant::q5_1::dequant(w.bytes, out),
             8 => kquant::q8_0::dequant(w.bytes, out),
             12 => kquant::q4_k::dequant(w.bytes, out),
             13 => kquant::q5_k::dequant(w.bytes, out),
@@ -398,6 +402,10 @@ impl Cpu {
         // Use block-sized decode scratch instead of expanding a whole expert matrix.
         // All packed kernels reduce in reference order, independent of worker count.
         let dot: Option<fn(&[u8], &[f32]) -> f32> = match w.kind.0 {
+            2 => Some(kquant::q4_0::dot),
+            3 => Some(kquant::q4_1::dot),
+            6 => Some(kquant::q5_0::dot),
+            7 => Some(kquant::q5_1::dot),
             8 => Some(kquant::q8_0::dot),
             17 => Some(iquant::iq2_xs::dot),
             18 => Some(iquant::iq3_xxs::dot),
@@ -1212,6 +1220,76 @@ mod tests {
     }
 
     #[test]
+    fn classic_q4_q5_matvec_matches_scalar_and_rejects_bad_storage_before_writes() {
+        let cpu = Cpu::new();
+        let (rows, cols) = (7, 96);
+        let x: Vec<_> = (0..cols).map(|i| (i as f32 - 42.0) / 13.0).collect();
+        for (kind, size) in [(2, 18), (3, 20), (6, 22), (7, 24)] {
+            let mut bytes: Vec<u8> = (0..rows * (cols / 32) * size)
+                .map(|i| (i * 29 + i / 13) as u8)
+                .collect();
+            for (i, block) in bytes.chunks_exact_mut(size).enumerate() {
+                let scale = if i % 2 == 0 { -0.25 } else { 1.5 };
+                block[..2].copy_from_slice(&f16_bits(scale).to_le_bytes());
+                if kind == 3 || kind == 7 {
+                    block[2..4].copy_from_slice(&f16_bits(-0.75).to_le_bytes());
+                }
+            }
+            let weight = Weight {
+                bytes: &bytes,
+                kind: GgmlType(kind),
+                rows,
+                cols,
+            };
+            let mut dense = vec![0.0; rows * cols];
+            cpu.dequantize(&mut dense, &weight).unwrap();
+            let mut reference = vec![0.0; rows];
+            Cpu::dot_rows(&mut reference, &x, &dense, cols, 1.0, false, 1);
+            for threads in [1, 3, 8] {
+                let mut output = vec![f32::NAN; rows];
+                cpu.matvec_with_threads(&mut output, &x, &weight, threads)
+                    .unwrap();
+                for (got, want) in output.iter().zip(&reference) {
+                    assert_eq!(got.to_bits(), want.to_bits(), "type {kind}");
+                }
+                output.fill(2.5);
+                cpu.matvec_add_with_threads(&mut output, &x, &weight, -0.375, threads)
+                    .unwrap();
+                for (got, want) in output.iter().zip(&reference) {
+                    assert_eq!(
+                        got.to_bits(),
+                        (2.5 + want * -0.375).to_bits(),
+                        "type {kind}"
+                    );
+                }
+            }
+
+            // The second matrix has the same total number of elements and bytes,
+            // but each of its rows ends in the middle of a block.
+            for malformed in [
+                Weight {
+                    bytes: &bytes[..bytes.len() - 1],
+                    ..weight
+                },
+                Weight {
+                    rows: rows * 2,
+                    cols: cols / 2,
+                    ..weight
+                },
+            ] {
+                let mut output = vec![2.5; malformed.rows];
+                assert!(cpu
+                    .matvec_add(&mut output, &x[..malformed.cols], &malformed, 0.5)
+                    .is_err());
+                assert_eq!(output, vec![2.5; malformed.rows]);
+                let mut decoded = vec![-3.0; rows * cols];
+                assert!(cpu.dequantize(&mut decoded, &malformed).is_err());
+                assert_eq!(decoded, vec![-3.0; rows * cols]);
+            }
+        }
+    }
+
+    #[test]
     fn importance_quantized_matvec_preserves_reference_reduction() {
         let cpu = Cpu::new();
         let (rows, cols) = (31, 2 * iquant::BLOCK_VALUES);
@@ -1342,7 +1420,7 @@ mod tests {
     #[test]
     fn supports_reports_the_formats_we_actually_decode() {
         let cpu = Cpu::new();
-        for code in [0u32, 1, 8, 12, 13, 14, 17, 18, 21, 23, 30] {
+        for code in [0u32, 1, 2, 3, 6, 7, 8, 12, 13, 14, 17, 18, 21, 23, 30] {
             assert!(cpu.supports(GgmlType(code)), "should support {code}");
         }
         for code in [16u32, 9999] {
