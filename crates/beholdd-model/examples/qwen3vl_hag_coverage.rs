@@ -238,6 +238,70 @@ impl Traffic {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "hag-native"))]
+fn device_ffn_report(
+    plan: TextPlan,
+    embedding_bytes: u64,
+    logits: Traffic,
+    head_initialization: u64,
+) -> Result<Value> {
+    use beholdd_backend::hag::native_execution::NativeExecutionProfile;
+    let mut plan = plan.with_device_ffn();
+    let check = NativeExecutionProfile::Qwen3VlProbe
+        .finite_check_spec()
+        .context("missing native Qwen3-VL finite check")?;
+    let extra = plan.device_ffn_cost().context("missing device FFN costs")?;
+    let ops = extra.operations;
+    let cost = plan.body_cost();
+    let body = |width: u64| {
+        let mut traffic = Traffic::prefill(cost, embedding_bytes, width);
+        // Limit parameter per activation, status packet per validation and
+        // the reused input tensor's poison before the down projection.
+        traffic.host_write_bytes += width
+            * (extra.reuse_write_bytes
+                + 4 * ops.swiglu_dispatches
+                + check.pending_write_bytes * ops.finite_checks);
+        traffic.host_read_bytes += width * check.status_read_bytes * ops.finite_checks;
+        traffic.fenced_dispatches +=
+            width * (ops.swiglu_dispatches + check.physical_dispatches * ops.finite_checks);
+        traffic
+    };
+    let mut chunks = Vec::new();
+    for width in [1, 2, 4] {
+        plan = plan.with_prefill_size(width)?;
+        let memory = plan.memory();
+        chunks.push(json!({
+            "positions": width,
+            "body": body(width as u64),
+            "peak_tensor_bytes": memory.tensor_bytes,
+            "peak_host_row_bytes": memory.host_row_bytes,
+            "queue": streamed_queue_cost(&plan)?,
+        }));
+    }
+    let mut probe = body(2).plus(logits).plus(body(1)).plus(logits);
+    probe.host_write_bytes += head_initialization + check.initialization_write_bytes;
+    Ok(json!({
+        "gpu_qualified": false, "native_swiglu_approximate": true,
+        "prefill_chunks": chunks,
+        "per_position": {
+            "finite_checks": ops.finite_checks, "swiglu_dispatches": ops.swiglu_dispatches,
+            "completed_ffn_rows": ops.completed_rows, "reused_input_poison_bytes": extra.reuse_write_bytes
+        },
+        "persistent_checker_bytes": check.resident_tensor_bytes,
+        "checker_initialization_write_bytes": check.initialization_write_bytes,
+        "block_probe": {
+            "prompt_positions": 2, "cached_positions": 1, "sampled_rows": 2,
+            "includes_head_and_checker_initialization": true, "traffic": probe
+        },
+        "cpu_operations": "Normalization, rotary positions, attention, KV, residuals and sampling."
+    }))
+}
+
+#[cfg(not(all(target_os = "linux", feature = "hag-native")))]
+fn device_ffn_report(_: TextPlan, _: u64, _: Traffic, _: u64) -> Result<Value> {
+    Ok(json!({"unavailable": "build on Linux with --features hag-native for device FFN traffic"}))
+}
+
 fn streamed_text(model: &QwenModel, text: &Gguf, inventory: &Coverage) -> Result<Value> {
     // The isolated head remains inspectable even on an unrecognized body.
     let mut plan = match TextPlan::bind(model, text) {
@@ -291,9 +355,11 @@ fn streamed_text(model: &QwenModel, text: &Gguf, inventory: &Coverage) -> Result
         .plus(logits)
         .plus(total);
     probe.host_write_bytes += initialization;
+    let ffn = device_ffn_report(plan, row_bytes, logits, initialization)?;
     Ok(json!({
         "profile": "Qwen3VlProbe", "gpu_qualified": false, "full_graph_available": false,
         "matrix_tensors": matrices, "matrix_payload_bytes": packed, "by_encoding": formats,
+        "device_ffn": ffn,
         "schedule": "Scalar costs are per position. Prefill shares projection uploads within each chunk. Every token uses its own embedding and fences.",
         "prefill_chunks": chunks,
         "block_probe": {
@@ -466,7 +532,7 @@ fn report(text: &Gguf, projector: &Gguf, check: bool) -> Result<Value> {
         "scope": "Language eligibility counts and the isolated head use Qwen35Probe. The separate streamed_text plan uses Qwen3VlProbe. Neither profile enables serving.",
         "graph_gaps": [
             "DenseQwen3 uses a separate BF16/Q8_0 library and a tied Q8_0 vocabulary graph.",
-            "The streamed plan keeps nonlinear operations and sequence state on CPU. Image-conditioned input needs DeepStack injection and multimodal rotary positions.",
+            "Device FFN can retain SwiGLU inputs and outputs. Attention, normalization, rotary positions and sequence state remain on CPU. Image-conditioned input needs DeepStack injection and multimodal rotary positions.",
             "The projector needs F16 patch and affine projections, positional interpolation, LayerNorm, GELU and bidirectional attention."
         ],
         "memory_scope": "Queue estimates describe separate alternatives. Host buffers, file cache, process and driver overhead require separate budgets.",
