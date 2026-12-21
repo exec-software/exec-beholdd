@@ -70,10 +70,25 @@ pub(super) fn commands(
     // share a descriptor.
     abi: &KernelAbi,
 ) -> Result<Vec<u8>, &'static str> {
-    if !alignment.is_power_of_two()
+    row_commands(shader, &[data], lengths, scalars, groups, alignment, abi)
+}
+
+/// Each row has a read-only weight and input, and a private output. A
+/// single row also preserves the serial ABI's three-way disjointness.
+pub(super) fn row_commands(
+    shader: u64,
+    rows: &[[u64; 3]],
+    lengths: [u32; 3],
+    scalars: [u32; 2],
+    groups: u32,
+    alignment: u32,
+    abi: &KernelAbi,
+) -> Result<Vec<u8>, &'static str> {
+    if !matches!(rows.len(), 1 | 2 | 4)
+        || !alignment.is_power_of_two()
         || !(4..=4096).contains(&alignment)
         || groups == 0
-        || groups > abi.max_groups()
+        || groups > abi.max_groups() / rows.len() as u32
         || scalars.iter().any(|value| !(1..=65536).contains(value))
     {
         return Err("invalid bounded compute dispatch geometry");
@@ -84,19 +99,30 @@ pub(super) fn commands(
     // Multiple immutable programs may share this executable page. Keep data
     // descriptors disjoint from the complete page, not just the selected entry.
     let shader_page = shader & !(PAGE - 1);
-    let mut ranges = vec![(shader_page, end(shader_page, PAGE as u32)?)];
-    for (address, length) in data.into_iter().zip(lengths) {
-        ranges.push((address, end(address, length)?));
+    let weight = rows[0][0];
+    let mut exclusive = Vec::with_capacity(2 + rows.len());
+    exclusive.push((shader_page, end(shader_page, PAGE as u32)?));
+    exclusive.push((weight, end(weight, lengths[0])?));
+    let mut inputs = Vec::with_capacity(rows.len());
+    for &[shared, input, output] in rows {
+        if shared != weight {
+            return Err("compute rows require a shared weight descriptor");
+        }
+        inputs.push((input, end(input, lengths[1])?));
+        exclusive.push((output, end(output, lengths[2])?));
     }
-    for (index, (start, stop)) in ranges.iter().enumerate() {
-        if ranges[..index]
+    // Inputs may share read-only bytes across rows. Every output must be
+    // disjoint from every input, including those of subsequent rows.
+    for (index, (start, stop)) in exclusive.iter().enumerate() {
+        if exclusive[..index]
             .iter()
+            .chain(&inputs)
             .any(|(other_start, other_stop)| start < other_stop && other_start < stop)
         {
             return Err("overlapping compute descriptor ranges");
         }
     }
-    let mut words = Vec::with_capacity(128);
+    let mut words = Vec::with_capacity(64 + rows.len() * 24);
     register(&mut words, 0x76, 0x204, &[0, 0, 0]);
     register(&mut words, 0x76, 0x218, &[0]);
     register(&mut words, 0x76, 0x222, &[0]);
@@ -117,19 +143,26 @@ pub(super) fn commands(
     register(&mut words, 0x76, 0x213, &[abi.program_resources[1]]);
     register(&mut words, 0x76, 0x207, &abi.threads);
     register(&mut words, 0x76, 0x228, &[abi.program_resources[2]]);
-    let mut parameters = Vec::with_capacity(14);
-    for (address, length) in data.into_iter().zip(lengths) {
-        parameters.extend([
-            address as u32,
-            (address >> 32) as u32,
-            length,
-            abi.raw_descriptor,
-        ]);
+    // Keep all program registers invariant. Refresh the user data for
+    // each DISPATCH_DIRECT and pad only the completed command stream.
+    let mut parameters = [0; 14];
+    parameters[12..].copy_from_slice(&scalars);
+    for &data in rows {
+        for (srd, (address, length)) in parameters[..12]
+            .chunks_exact_mut(4)
+            .zip(data.into_iter().zip(lengths))
+        {
+            srd.copy_from_slice(&[
+                address as u32,
+                (address >> 32) as u32,
+                length,
+                abi.raw_descriptor,
+            ]);
+        }
+        register(&mut words, 0x76, 0x240, &parameters);
+        register(&mut words, 0x76, 0x215, &[0]);
+        words.extend([packet(0x15, 3), groups, 1, 1, 1]);
     }
-    parameters.extend(scalars);
-    register(&mut words, 0x76, 0x240, &parameters);
-    register(&mut words, 0x76, 0x215, &[0]);
-    words.extend([packet(0x15, 3), groups, 1, 1, 1]);
     let alignment_words = alignment.max(32) as usize / 4;
     while words.len() % alignment_words != 0 {
         words.push(0xffff_1000);
@@ -181,6 +214,88 @@ mod tests {
             .windows(5)
             .any(|words| words == [0xc0031502, 1, 1, 1, 1]));
         assert_eq!(bytes.len() % 32, 0);
+    }
+
+    #[test]
+    fn grouped_ib_encodes_one_program_and_consecutive_row_packets_before_padding() {
+        let rows = [
+            [0x30000, 0x50000, 0x70000],
+            [0x30000, 0x50000, 0x70004],
+            [0x30000, 0x50080, 0x70008],
+            [0x30000, 0x50100, 0x7000c],
+        ];
+        let abi = GFX1151_SERIAL_ABI.with_vgprs(16).unwrap();
+        let decode = |bytes: Vec<u8>| {
+            bytes
+                .chunks_exact(4)
+                .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        for count in [2, 4] {
+            let groups = 64 / count as u32;
+            for alignment in [4, 32, 256, 4096] {
+                let batch = decode(
+                    row_commands(
+                        0x10200,
+                        &rows[..count],
+                        [34, 128, 4],
+                        [32, 1],
+                        groups,
+                        alignment,
+                        &abi,
+                    )
+                    .unwrap(),
+                );
+                let mut expected = Vec::new();
+                for row in &rows[..count] {
+                    let serial = decode(
+                        commands(0x10200, *row, [34, 128, 4], [32, 1], groups, 32, &abi).unwrap(),
+                    );
+                    let start = serial
+                        .windows(2)
+                        .position(|w| w == [0xc00e7602, 0x240])
+                        .unwrap();
+                    if expected.is_empty() {
+                        expected.extend_from_slice(&serial[..start]);
+                    }
+                    expected.extend_from_slice(&serial[start..start + 24]);
+                }
+                let padded = (expected.len() * 4).div_ceil(alignment.max(32) as usize)
+                    * alignment.max(32) as usize;
+                assert!(padded <= PAGE as usize);
+                expected.resize(padded / 4, 0xffff1000);
+                assert_eq!(batch, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_ib_checks_every_address_and_the_aggregate_library_limit() {
+        let abi = GFX1151_SERIAL_ABI.with_max_groups(131).unwrap();
+        let good = [[0x30000, 0x50000, 0x70000], [0x30000, 0x50002, LIMIT - 4]];
+        let encode = |rows: &[[u64; 3]], groups| {
+            row_commands(0x10200, rows, [4; 3], [1; 2], groups, 32, &abi)
+        };
+        assert!(encode(&good, 65).is_ok());
+        assert!(encode(&good, 66).is_err());
+        assert!(encode(&good, u32::MAX).is_err());
+        assert!(encode(&[], 1).is_err());
+        assert!(encode(&[good[0]; 3], 1).is_err());
+        for (slot, address) in [
+            (0, 0x30004), // different weight
+            (1, 0x10000), // same page as code
+            (1, 0x70003), // reads first output
+            (1, u64::MAX),
+            (2, 0x30003), // writes weight
+            (2, 0x4fffd), // writes first input
+            (2, 0x70003), // overlapping outputs
+            (2, LIMIT - 3),
+            (2, u64::MAX),
+        ] {
+            let mut rows = good;
+            rows[1][slot] = address;
+            assert!(encode(&rows, 1).is_err());
+        }
     }
 
     #[test]

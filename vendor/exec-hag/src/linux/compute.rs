@@ -160,7 +160,7 @@ impl KernelAbi {
         Some(derived)
     }
 
-    /// The highest workgroup count a dispatch under this ABI may launch.
+    /// The highest aggregate workgroup count a submission may launch.
     pub const fn max_groups(&self) -> u32 {
         self.max_groups
     }
@@ -519,6 +519,84 @@ impl ComputeQueue {
         unsafe { self.dispatch_regions(0, bindings, scalars, groups) }
     }
 
+    fn program_address(&self, program: usize) -> Result<u64, ProbeError> {
+        let offset = *self
+            .program_offsets
+            .get(program)
+            .ok_or_else(|| invalid("unknown immutable compute program"))?;
+        self.addresses[0]
+            .checked_add(u64::from(offset))
+            .ok_or_else(|| invalid("compute program address overflow"))
+    }
+
+    fn descriptor_address(&self, binding: BufferRegion) -> Result<u64, ProbeError> {
+        let payload_offset = self.range(binding.slot, binding.offset, binding.length as usize)?;
+        self.addresses[binding.slot + 2]
+            .checked_add(payload_offset)
+            .ok_or_else(|| invalid("compute descriptor address overflow"))
+    }
+
+    /// Submit two or four independent overwrite projections in one synchronous
+    /// command buffer. Each pair contains an input and output in that order.
+    /// All rows share a program, packed weight, descriptor lengths, scalar
+    /// arguments and per-row group count. The aggregate group count must fit
+    /// the library ABI. Inputs may overlap each other. Every output must be
+    /// disjoint from all other descriptors, and weight bytes must be separate
+    /// from the inputs. Queues with payload tracing enabled reject this call.
+    ///
+    /// The queue checks every row before changing its IB. A successful call
+    /// returns the one fence sequence covering all rows. No prefix is reported
+    /// on failure. Uncertain completion permanently poisons the entire queue.
+    ///
+    /// # Safety
+    /// The caller must satisfy the program contract of [`Self::dispatch_regions`]
+    /// for each row. The shader must only read the first two descriptors and
+    /// must overwrite the third without depending on prior contents or other
+    /// rows. No ordering or memory visibility between dispatches is promised.
+    pub unsafe fn dispatch_independent_rows(
+        &mut self,
+        program: usize,
+        weight: BufferRegion,
+        rows: &[[BufferRegion; 2]],
+        scalars: [u32; 2],
+        groups: u32,
+    ) -> Result<u64, ProbeError> {
+        self.ready()?;
+        if self.trace_submissions || !matches!(rows.len(), 2 | 4) {
+            return Err(invalid(
+                "independent compute needs two or four rows with tracing disabled",
+            ));
+        }
+        let shader = self.program_address(program)?;
+        let weight_address = self.descriptor_address(weight)?;
+        let lengths = [weight.length, rows[0][0].length, rows[0][1].length];
+        let mut addresses = [[0; 3]; 4];
+        for (row, &[input, output]) in addresses.iter_mut().zip(rows) {
+            if input.length != lengths[1] || output.length != lengths[2] {
+                return Err(invalid(
+                    "independent compute rows require identical extents",
+                ));
+            }
+            *row = [
+                weight_address,
+                self.descriptor_address(input)?,
+                self.descriptor_address(output)?,
+            ];
+        }
+        let commands = packets::row_commands(
+            shader,
+            &addresses[..rows.len()],
+            lengths,
+            scalars,
+            groups,
+            self.alignment,
+            &self.abi,
+        )
+        .map_err(invalid)?;
+        self.session.resources_mut().buffers[1].write(0, &commands)?;
+        self.submit_ib(commands.len() as u32)
+    }
+
     /// Run an immutable program against disjoint regions of resident data slots.
     ///
     /// Program selection and descriptor rebinding do not allocate, upload a shader,
@@ -540,10 +618,7 @@ impl ComputeQueue {
         groups: u32,
     ) -> Result<u64, ProbeError> {
         self.ready()?;
-        let program_offset = *self
-            .program_offsets
-            .get(program)
-            .ok_or_else(|| invalid("unknown immutable compute program"))?;
+        let shader = self.program_address(program)?;
         let lengths = bindings.map(|binding| binding.length);
         if lengths.contains(&0)
             || scalars.iter().any(|value| *value == 0 || *value > 65536)
@@ -554,14 +629,10 @@ impl ComputeQueue {
         }
         let mut data_addresses = [0; 3];
         for (index, binding) in bindings.iter().enumerate() {
-            let payload_offset =
-                self.range(binding.slot, binding.offset, binding.length as usize)?;
-            data_addresses[index] = self.addresses[binding.slot + 2]
-                .checked_add(payload_offset)
-                .ok_or_else(|| invalid("compute descriptor address overflow"))?;
+            data_addresses[index] = self.descriptor_address(*binding)?;
         }
         let commands = packets::commands(
-            self.addresses[0] + u64::from(program_offset),
+            shader,
             data_addresses,
             lengths,
             scalars,
@@ -613,11 +684,18 @@ impl ComputeQueue {
                 }
             }
         }
+        self.submit_ib(commands.len() as u32)
+    }
+
+    // Single and grouped dispatches share the exact same uncertainty,
+    // completion and guard boundary. The caller has populated the idle IB.
+    fn submit_ib(&mut self, ib_bytes: u32) -> Result<u64, ProbeError> {
+        let trace = self.trace_submissions;
         let deadline = probe::completion_deadline()?;
         let mut ib = abi::CsChunkIb {
             flags: abi::IB_FLAG_EMIT_MEM_SYNC,
             va_start: self.addresses[1],
-            ib_bytes: commands.len() as u32,
+            ib_bytes,
             ip_type: abi::HW_IP_COMPUTE,
             ..Default::default()
         };

@@ -44,10 +44,12 @@ with canaries; shader and IB storage start zeroed. Programs are immutable after
 upload. Shader and IB mappings are GPU read/execute; data is read/write and
 non-executable. No mapping is GPU RWX.
 
-Each dispatch submits once and waits synchronously for one fence. A valid fence,
-completed finite wait, healthy context and intact guards are required before
-reuse. Uncertain submission, completion or cleanup, and caught submission panic,
-permanently poison the queue. Later reads, writes and dispatches refuse.
+Each submission waits synchronously for one fence. The serial calls issue one
+dispatch and independent rows share one fence across two or four dispatches.
+A valid fence, completed finite wait, healthy context and intact guards are
+required before reuse. Uncertain submission, completion or cleanup and caught
+submission panics permanently poison the queue. Later reads, writes and
+dispatches refuse.
 Uncertain resources retain the complete ownership and budget chain until process
 exit; explicit `close()` reports cleanup failure and stops at the first uncertain
 release. A timeout or process exit is not a GPU cancellation guarantee.
@@ -85,6 +87,23 @@ any overlap with the complete shader allocation, are rejected before IB mutation
 Address arithmetic is checked against the descriptor's 48-bit address ceiling.
 Provider-specific alignment, shape and numerical constraints remain the caller's
 duty. `dispatch()` retains program zero and the three slot prefixes.
+
+`dispatch_independent_rows()` is an experimental Rust-only path for independent
+overwrite projections. The caller supplies one program, one read-only packed
+weight, two or four `[input, output]` pairs, one scalar pair and a per-row group
+count. Input lengths must match across rows, as must output lengths. Read-only
+inputs may overlap each other. Weight bytes must be separate from the inputs.
+Every output must be disjoint from the weight, every input and every other
+output. The shader must overwrite the output without reading its prior contents.
+There is no ordering or visibility guarantee between rows. Keep dependent work
+in separate submissions.
+
+The queue checks all extents and rejects payload tracing or a total group count
+above the library limit before writing the IB. The encoder sets up the program
+once, emits descriptors, scalars and a direct dispatch per row, then pads only
+the end of the single 4-KiB IB. One fence, context check and guard scan cover
+the entire submission. A failure never reports a completed prefix or retries
+any row. This transport has no hardware or numerical qualification.
 
 Completed outputs can feed later dispatches without host tensor staging.
 Ordinary dispatch checks guards and padding rather than numerical payloads.

@@ -64,6 +64,7 @@ struct State {
     ordinary: Vec<libc::c_ulong>,
     submits: u64,
     pending: bool,
+    pending_start: usize,
     allow_pending_diagnostic_query: bool,
     shader_snapshot: Vec<u8>,
     flexible_bindings: bool,
@@ -295,9 +296,9 @@ impl MockKernel {
                     .chunks_exact(4)
                     .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
                     .collect();
-                let parameters = command_words
-                    .windows(16)
-                    .find(|words| words[0] == 0xc00e7602 && words[1] == 0x240)
+                let parameter_start = command_words
+                    .windows(2)
+                    .position(|words| words == [0xc00e7602, 0x240])
                     .expect("three SRDs plus two scalars in the trusted command ABI");
                 let program = command_words
                     .windows(4)
@@ -312,39 +313,54 @@ impl MockKernel {
                     assert_eq!(shader_entry, shader_base);
                 }
                 state.shader_entries.push(shader_entry);
-                let mut lengths = [0; 3];
-                let mut locations = [(0, 0); 3];
-                for slot in 0..3 {
-                    let words = &parameters[2 + slot * 4..6 + slot * 4];
-                    let address = u64::from(words[0]) | (u64::from(words[1]) << 32);
-                    if !state.flexible_bindings {
-                        assert_eq!(
-                            address,
-                            state.allocations[&(slot as u32 + 3)].address + TEST_PAGE
-                        );
-                        assert!((1..=TEST_SIZES[slot]).contains(&words[2]));
+                state.pending_start = state.descriptor_locations.len();
+                let mut body = &command_words[parameter_start..];
+                while body.first() == Some(&0xc00e7602) {
+                    let (parameters, remaining) = body.split_at(24);
+                    body = remaining;
+                    assert_eq!(parameters[1], 0x240);
+                    assert_eq!(&parameters[16..20], &[0xc0017602, 0x215, 0, 0xc0031502]);
+                    assert_ne!(parameters[20], 0);
+                    assert_eq!(&parameters[21..], &[1, 1, 1]);
+                    let mut lengths = [0; 3];
+                    let mut locations = [(0, 0); 3];
+                    for slot in 0..3 {
+                        let words = &parameters[2 + slot * 4..6 + slot * 4];
+                        let address = u64::from(words[0]) | (u64::from(words[1]) << 32);
+                        if !state.flexible_bindings {
+                            assert_eq!(
+                                address,
+                                state.allocations[&(slot as u32 + 3)].address + TEST_PAGE
+                            );
+                            assert!((1..=TEST_SIZES[slot]).contains(&words[2]));
+                        }
+                        assert_eq!(words[3], 0x30016fac);
+                        assert_ne!(words[2], 0);
+                        let (&handle, allocation) = state
+                            .allocations
+                            .iter()
+                            .find(|(handle, allocation)| {
+                                **handle >= 3
+                                    && address >= allocation.address + TEST_PAGE
+                                    && address.checked_add(u64::from(words[2])).is_some_and(|end| {
+                                        end <= allocation.address
+                                            + TEST_PAGE
+                                            + u64::from(TEST_SIZES[**handle as usize - 3])
+                                    })
+                            })
+                            .expect("each descriptor stays within a logical data payload");
+                        locations[slot] = (handle, (address - allocation.address) as usize);
+                        lengths[slot] = words[2];
                     }
-                    assert_eq!(words[3], 0x30016fac);
-                    assert_ne!(words[2], 0);
-                    let (&handle, allocation) = state
-                        .allocations
-                        .iter()
-                        .find(|(handle, allocation)| {
-                            **handle >= 3
-                                && address >= allocation.address + TEST_PAGE
-                                && address.checked_add(u64::from(words[2])).is_some_and(|end| {
-                                    end <= allocation.address
-                                        + TEST_PAGE
-                                        + u64::from(TEST_SIZES[**handle as usize - 3])
-                                })
-                        })
-                        .expect("each descriptor stays within a logical data payload");
-                    locations[slot] = (handle, (address - allocation.address) as usize);
-                    lengths[slot] = words[2];
+                    state.descriptor_lengths.push(lengths);
+                    state.descriptor_locations.push(locations);
+                    state.scalar_pairs.push([parameters[14], parameters[15]]);
                 }
-                state.descriptor_lengths.push(lengths);
-                state.descriptor_locations.push(locations);
-                state.scalar_pairs.push([parameters[14], parameters[15]]);
+                assert!(matches!(
+                    state.descriptor_locations.len() - state.pending_start,
+                    1 | 2 | 4
+                ));
+                assert!(body.iter().all(|word| *word == 0xffff1000));
                 for (index, capacity) in TEST_SIZES.into_iter().enumerate() {
                     let allocation = &state.allocations[&(index as u32 + 3)];
                     assert_ne!(
@@ -406,26 +422,31 @@ impl MockKernel {
                     _ => {}
                 }
                 state.pending = false;
-                let locations = *state.descriptor_locations.last().unwrap();
-                let (input_handle, input_offset) = locations[1];
-                let input_allocation = &state.allocations[&input_handle];
-                let simulated_value =
-                    unsafe { *((input_allocation.pointer + input_offset) as *const u8) };
-                let (output_handle, output_offset) = locations[2];
-                let output = &state.allocations[&output_handle];
-                let bytes = unsafe {
-                    std::slice::from_raw_parts_mut(output.pointer as *mut u8, output.size)
-                };
-                let output_length = state.descriptor_lengths.last().unwrap()[2] as usize;
-                bytes[output_offset..output_offset + output_length].fill(simulated_value);
-                match fault {
-                    Fault::FrontGuard => bytes[0] ^= 1,
-                    Fault::Padding => {
-                        bytes[TEST_PAGE as usize
-                            + TEST_SIZES[output_handle as usize - 3] as usize] ^= 1
+                for row in state.pending_start..state.descriptor_locations.len() {
+                    let locations = state.descriptor_locations[row];
+                    let (input_handle, input_offset) = locations[1];
+                    let input_allocation = &state.allocations[&input_handle];
+                    let simulated_value =
+                        unsafe { *((input_allocation.pointer + input_offset) as *const u8) };
+                    let (output_handle, output_offset) = locations[2];
+                    let output = &state.allocations[&output_handle];
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts_mut(output.pointer as *mut u8, output.size)
+                    };
+                    let output_length = state.descriptor_lengths[row][2] as usize;
+                    bytes[output_offset..output_offset + output_length].fill(simulated_value);
+                    if row + 1 != state.descriptor_locations.len() {
+                        continue;
                     }
-                    Fault::RearGuard => bytes[output.size - 1] ^= 1,
-                    _ => {}
+                    match fault {
+                        Fault::FrontGuard => bytes[0] ^= 1,
+                        Fault::Padding => {
+                            bytes[TEST_PAGE as usize
+                                + TEST_SIZES[output_handle as usize - 3] as usize] ^= 1
+                        }
+                        Fault::RearGuard => bytes[output.size - 1] ^= 1,
+                        _ => {}
+                    }
                 }
                 value.status = 0;
             }
@@ -1036,6 +1057,189 @@ fn invalid_program_regions_and_writable_aliases_leave_all_storage_untouched() {
     dispatch(&mut queue).unwrap();
     queue.close().unwrap();
     assert_eq!(budget.current_bytes(), 0);
+}
+
+fn independent_rows() -> [[BufferRegion; 2]; 4] {
+    std::array::from_fn(|i| [region(1, (i * 4) as u64, 4), region(2, (i * 8) as u64, 8)])
+}
+
+#[test]
+fn independent_rows_share_one_ib_fence_and_context_check_per_call() {
+    let Fixture {
+        device,
+        owner,
+        kernel,
+        budget,
+    } = fixture(Fault::None);
+    let mut queue =
+        unsafe { ComputeQueue::from_programs(device, &budget, &[&[1; 4], &[2; 4]], TEST_SIZES) }
+            .unwrap();
+    kernel.state.lock().unwrap().flexible_bindings = true;
+    queue.trace_submissions = false;
+    let mut rows = independent_rows();
+    rows[3][0] = rows[0][0]; // read-only inputs can be reused
+    let weight = region(0, 1, 16);
+    let inputs = [11, 0, 0, 0, 22, 0, 0, 0, 33, 0, 0, 0, 44, 0, 0, 0];
+    queue.write(1, 0, &inputs).unwrap();
+    for (index, count) in [2, 4].into_iter().enumerate() {
+        queue.write(2, 0, &[0; 32]).unwrap();
+        let before = kernel.events().len();
+        let sequence = unsafe {
+            queue.dispatch_independent_rows(1, weight, &rows[..count], [4, 2], 64 / count as u32)
+        }
+        .unwrap();
+        assert_eq!(sequence, 17 + index as u64);
+        assert_eq!(
+            &kernel.events()[before..],
+            ["submit", "wait", "context-query"]
+        );
+        let mut actual = [0; 32];
+        queue.read(2, 0, &mut actual).unwrap();
+        let mut expected = [0; 32];
+        for [input, output] in &rows[..count] {
+            let start = output.offset as usize;
+            expected[start..start + 8].fill(inputs[input.offset as usize]);
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(budget.current_bytes(), TEST_CHARGE);
+    }
+    {
+        let state = kernel.state.lock().unwrap();
+        assert_eq!(state.submits, 2);
+        assert_eq!(state.shader_entries, [0x10100; 2]);
+        assert_eq!(state.descriptor_lengths, [[16, 4, 8]; 6]);
+        assert_eq!(state.scalar_pairs, [[4, 2]; 6]);
+        assert!(state
+            .descriptor_locations
+            .iter()
+            .all(|row| row[0] == (3, TEST_PAGE as usize + 1)));
+    }
+    // Following a batch with a shorter IB must not replay any old dispatch.
+    assert_eq!(dispatch(&mut queue).unwrap(), 19);
+    assert_eq!(kernel.state.lock().unwrap().descriptor_locations.len(), 7);
+    queue.close().unwrap();
+    assert_eq!(budget.current_bytes(), 0);
+    assert!(owner.upgrade().is_none());
+}
+
+#[test]
+fn independent_rows_refuse_invalid_batches_before_ib_mutation() {
+    let Fixture {
+        device,
+        kernel,
+        budget,
+        ..
+    } = fixture(Fault::None);
+    let mut queue = open_queue(device, &budget).unwrap();
+    kernel.state.lock().unwrap().flexible_bindings = true;
+    queue.trace_submissions = false;
+    let weight = region(0, 1, 16);
+    let rows = independent_rows();
+    let events = kernel.events();
+    let before = storage_snapshot(&kernel);
+    let mut reject = |program, packed, pairs: &[[BufferRegion; 2]], scalars, groups, trace| {
+        queue.trace_submissions = trace;
+        assert!(unsafe {
+            queue.dispatch_independent_rows(program, packed, pairs, scalars, groups)
+        }
+        .is_err());
+        assert!(!queue.is_poisoned());
+        assert_eq!(kernel.events(), events);
+        assert_eq!(storage_snapshot(&kernel), before);
+        assert_eq!(budget.current_bytes(), TEST_CHARGE);
+    };
+    for count in [0, 1, 3, 5] {
+        reject(0, weight, &[rows[0]; 5][..count], [4, 2], 1, false);
+    }
+    reject(0, weight, &rows, [4, 2], 16, true);
+    reject(1, weight, &rows, [4, 2], 16, false);
+    for invalid_weight in [
+        region(0, 0, 0),
+        region(0, 2, 16),
+        region(2, 24, 1),
+        region(1, 12, 1),
+    ] {
+        reject(0, invalid_weight, &rows, [4, 2], 16, false);
+    }
+    for scalars in [[0, 2], [4, 65537]] {
+        reject(0, weight, &rows, scalars, 16, false);
+    }
+    for groups in [0, 17, u32::MAX] {
+        reject(0, weight, &rows, [4, 2], groups, false);
+    }
+    reject(0, weight, &rows[..2], [4, 2], 33, false);
+    for (index, bad) in [
+        (0, region(1, 12, 3)), // inconsistent input length
+        (1, region(2, 24, 7)), // inconsistent output length
+        (0, region(usize::MAX, 0, 4)),
+        (1, region(2, u64::MAX, 8)),
+        (1, region(2, 25, 8)), // escapes the logical payload by one
+        (1, region(2, 23, 8)), // overlaps the previous output by one
+        (1, region(0, 0, 8)),  // writes into the weight
+        (1, region(1, 3, 8)),  // writes into earlier inputs
+        (0, region(2, 7, 4)),  // reads earlier outputs
+        (0, region(2, 25, 4)), // reads its own output
+    ] {
+        let mut malformed = rows;
+        malformed[3][index] = bad;
+        reject(0, weight, &malformed, [4, 2], 16, false);
+    }
+    assert_eq!(
+        unsafe { queue.dispatch_independent_rows(0, weight, &rows, [4, 2], 16) }.unwrap(),
+        17
+    );
+    queue.close().unwrap();
+    assert_eq!(budget.current_bytes(), 0);
+}
+
+#[test]
+fn uncertain_independent_rows_poison_all_rows_without_replay() {
+    for fault in [
+        Fault::SubmitInterrupted,
+        Fault::SubmitPanic,
+        Fault::ZeroSequence,
+        Fault::LatestSequence,
+        Fault::WaitBusy,
+        Fault::WaitInterrupted,
+        Fault::WaitLost,
+        Fault::ContextQuery,
+        Fault::ContextFlags,
+        Fault::FrontGuard,
+        Fault::Padding,
+        Fault::RearGuard,
+    ] {
+        let Fixture {
+            device,
+            owner,
+            kernel,
+            budget,
+        } = fixture(Fault::None);
+        let mut queue = open_queue(device, &budget).unwrap();
+        kernel.state.lock().unwrap().flexible_bindings = true;
+        queue.trace_submissions = false;
+        kernel.set_fault(fault);
+        let batch = |queue: &mut ComputeQueue| unsafe {
+            queue.dispatch_independent_rows(0, region(0, 1, 16), &independent_rows(), [4, 2], 16)
+        };
+        if fault == Fault::SubmitPanic {
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| batch(&mut queue)))
+                    .is_err()
+            );
+        } else {
+            assert!(batch(&mut queue).is_err(), "{fault:?}");
+        }
+        let after_failure = kernel.events();
+        assert_eq!(kernel.state.lock().unwrap().submits, 1);
+        assert_poisoned(&mut queue);
+        assert!(matches!(
+            batch(&mut queue),
+            Err(ProbeError::Transport(Error::Quarantined))
+        ));
+        assert!(queue.close().is_err());
+        assert_eq!(kernel.events(), after_failure);
+        assert_quarantined(&owner, &budget, TEST_CHARGE);
+    }
 }
 
 #[test]
