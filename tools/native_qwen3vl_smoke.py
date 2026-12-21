@@ -49,6 +49,15 @@ def refusals(port):
                              "messages": [{"role": "user", "content": PROMPT}]}, expected_status=400)
 
 
+def check_completion(probe, text, usage):
+    # A change to tokenization, chat framing or model computation can still
+    # return valid JSON and a nonempty string. Pin all three for this fixture.
+    expected, count = {"raw": (" I", 2), "chat": ("Hello", 10)}[probe]
+    cpu.require(text == expected and usage["prompt_tokens"] == count
+                and usage["completion_tokens"] == 1 and usage["total_tokens"] == count + 1,
+                f"unexpected {probe} completion {text!r}, usage={usage}")
+
+
 def run(binary, checkpoint, probe):
     tasks = {MODEL: "completion"}
     with cpu.isolated_server(binary, [model_entry(checkpoint)]) as port:
@@ -72,10 +81,9 @@ def run(binary, checkpoint, probe):
                 last = cpu.request(port, RAW, {**base, "prompt": PROMPT}, timeout=260)
                 text = last["choices"][0]["text"]
             usage = last["usage"]
-            cpu.require(last["model"] == MODEL and last["choices"][0]["finish_reason"] == "length"
-                        and usage["completion_tokens"] == 1 and usage["total_tokens"] == usage["prompt_tokens"] + 1
-                        and (usage["prompt_tokens"] > 2 if chat else usage["prompt_tokens"] == 2)
-                        and (bool(text) if chat else text == " I"), f"unexpected completion: {last}")
+            cpu.require(last["model"] == MODEL and last["choices"][0]["finish_reason"] == "length",
+                        f"unexpected completion: {last}")
+            check_completion(probe, text, usage)
             print(f"PASS: {probe} {text!r}, usage={usage}", flush=True)
             cpu.check_registry(port, tasks, MODEL)
             refusals(port)
