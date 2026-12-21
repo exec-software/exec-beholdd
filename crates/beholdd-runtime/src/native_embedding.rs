@@ -41,42 +41,54 @@ fn encode_inputs(
         .collect()
 }
 
-fn check_fit(
-    model: &NomicBert,
-    batch: &[Vec<usize>],
-    budget: u64,
-    headroom: u64,
-    evict: Option<(&NativeRuntime, &str)>,
-) -> Result<()> {
+/// Weight bytes already charged to an existing owner are not charged again.
+fn workspace_for(model: &NomicBert, batch: &[Vec<usize>]) -> Result<u64> {
     // Inputs are processed sequentially. The largest sequence bounds scratch.
     let longest = batch
         .iter()
         .map(Vec::len)
         .max()
         .context("empty embedding batch")?;
-    let workspace = model.workspace_bytes(longest)?;
-    let required = model
-        .weight_bytes()
+    model.workspace_bytes(longest)
+}
+
+fn fit_budget(
+    payload: u64,
+    workspace: u64,
+    headroom: u64,
+    configured: Option<u64>,
+    retire_previous: impl FnOnce() -> Result<()>,
+    available: impl FnOnce() -> Result<u64>,
+    cold: bool,
+) -> Result<u64> {
+    let required = payload
         .checked_add(workspace)
         .and_then(|v| v.checked_add(headroom))
         .context("embedding memory forecast overflow")?;
-    ensure!(
-        required <= budget,
-        "Nomic embedding requires {required} bytes, budget is {budget}"
-    );
-    // A request that cannot fit its configured budget must leave the warm
-    // model intact. Account for reclaimable bytes only after this check.
-    if let Some((runtime, id)) = evict {
-        runtime.evict_other_models(id)?;
+    let check = |budget: u64| -> Result<()> {
+        ensure!(
+            required <= budget,
+            "Nomic embedding requires {required} bytes, budget is {budget}"
+        );
+        Ok(())
+    };
+    // Preserve a healthy warm model if the request cannot fit an explicit limit.
+    if let Some(budget) = configured {
+        check(budget)?;
     }
-    let available = available_memory()?.effective_available_bytes();
-    // Reusing a warm owner must not charge its packed weights again.
-    let additional = if evict.is_some() { budget } else { workspace };
+    if cold {
+        retire_previous()?;
+    }
+    // Compute the implicit limit only after releasing any previous owner.
+    let available = available()?;
+    let budget = configured.unwrap_or(available / 2);
+    check(budget)?;
+    let additional = if cold { budget } else { workspace };
     ensure!(
         additional <= available,
         "Nomic embedding needs {additional} available bytes, only {available} remain"
     );
-    Ok(())
+    Ok(budget)
 }
 
 impl NativeRuntime {
@@ -112,9 +124,20 @@ impl NativeRuntime {
         };
         let resident = encoder_slot()?.clone();
         let cold = resident.is_none();
+        let fit = |model: &NomicBert, batch: &[Vec<usize>], headroom, limit| {
+            fit_budget(
+                model.weight_bytes(),
+                workspace_for(model, batch)?,
+                headroom,
+                limit,
+                || self.evict_other_models(id),
+                || Ok(available_memory()?.effective_available_bytes()),
+                cold,
+            )
+        };
         let (owner, batch) = if let Some(owner) = resident {
             let batch = encode_inputs(&owner.model, inputs, control)?;
-            check_fit(&owner.model, &batch, owner.budget, owner.headroom, None)?;
+            fit(&owner.model, &batch, owner.headroom, Some(owner.budget))?;
             (owner, batch)
         } else {
             let checkpoint = checkpoint_metadata(&entry.config, control)?;
@@ -126,12 +149,11 @@ impl NativeRuntime {
                 .config
                 .runtime_headroom_bytes
                 .unwrap_or(self.config.runtime_headroom_bytes);
-            let budget = entry
+            let limit = entry
                 .config
                 .memory_budget_bytes
-                .or(self.config.memory_budget_bytes)
-                .unwrap_or(available_memory()?.effective_available_bytes() / 2);
-            check_fit(&model, &batch, budget, headroom, Some((self, id)))?;
+                .or(self.config.memory_budget_bytes);
+            let budget = fit(&model, &batch, headroom, limit)?;
             control()?;
             let source = FullyResidentSource::load(checkpoint.as_ref())?;
             ensure!(
@@ -177,6 +199,26 @@ impl NativeRuntime {
 mod tests {
     use super::*;
     use crate::{ConfiguredRuntime, InferenceRuntime, RuntimeConfig, UnloadError};
+
+    #[test]
+    fn forecast_reclaims_only_for_valid_cold_requests() {
+        let free = std::cell::Cell::new(60);
+        let retire = || {
+            free.set(120);
+            Ok(())
+        };
+        let available = || Ok(free.get());
+        assert!(fit_budget(40, 5, 10, Some(54), retire, available, true).is_err());
+        assert_eq!(free.get(), 60);
+        assert_eq!(
+            fit_budget(40, 5, 10, None, retire, available, true).unwrap(),
+            60
+        );
+        free.set(5);
+        assert!(fit_budget(40, 5, 10, Some(60), retire, available, false).is_ok());
+        assert_eq!(free.get(), 5);
+        assert!(fit_budget(40, 6, 10, Some(60), retire, available, false).is_err());
+    }
 
     fn registry() -> RuntimeConfig {
         RuntimeConfig::from_yaml_str(
