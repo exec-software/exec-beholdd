@@ -278,6 +278,17 @@ impl HagQwen35Config {
     }
 }
 
+/// The operation this model accepts. Completion is the existing default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelTask {
+    /// Autoregressive text generation.
+    #[default]
+    Completion,
+    /// Bidirectional sentence encoding.
+    Embedding,
+}
+
 /// Native execution policy for one model.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -286,6 +297,9 @@ pub struct ModelConfig {
     pub id: String,
     /// First GGUF shard, or the only GGUF file.
     pub path: PathBuf,
+    /// Select the model task before opening checkpoint metadata.
+    #[serde(default)]
+    pub task: ModelTask,
     /// Explicit execution implementation; omitted entries continue to use CPU.
     #[serde(default)]
     pub execution_backend: ExecutionBackend,
@@ -337,6 +351,7 @@ impl ModelConfig {
         Self {
             id: id.into(),
             path: path.into(),
+            task: ModelTask::default(),
             execution_backend: ExecutionBackend::default(),
             hag: None,
             hag_qwen35: None,
@@ -363,6 +378,14 @@ impl ModelConfig {
     }
 
     fn validate_execution_backend(&self) -> Result<()> {
+        if self.task == ModelTask::Embedding
+            && (self.execution_backend != ExecutionBackend::Cpu
+                || self.weight_mode != WeightMode::Resident
+                || self.fit_policy != FitPolicy::Exact
+                || self.near_miss_prefetch)
+        {
+            bail!("embedding requires CPU, resident weights and exact fit without prefetch");
+        }
         if let Some(profile) = &self.hag_qwen35 {
             profile.validate()?;
             if self.execution_backend != ExecutionBackend::Hag {

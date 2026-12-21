@@ -19,6 +19,7 @@ beholdd-backend = { path = "../beholdd-backend" }
 beholdd-kernel = { path = "../beholdd-kernel" }
 beholdd-memory = { path = "../beholdd-memory" }
 unicode-properties = { path = "vendor/unicode-properties", default-features = false, features = ["general-category"] }
+unicode-normalization = "0.1"
 
 [[example]]
 name = "hag_dense_ffn_probe"

@@ -183,6 +183,24 @@ impl InferenceRuntime for ConfiguredRuntime {
         })
     }
 
+    fn model_task(&self, model: &str) -> crate::ModelTask {
+        self.native.model_task(model)
+    }
+
+    fn embed_controlled(
+        &self,
+        model: &str,
+        inputs: &[String],
+        dimensions: Option<usize>,
+        control: &mut (dyn FnMut() -> Result<()> + Send),
+    ) -> Result<crate::Embeddings> {
+        if self.byte_model(model).is_some() {
+            return Err(crate::EmbeddingError::WrongTask.into());
+        }
+        self.native
+            .embed_controlled(model, inputs, dimensions, control)
+    }
+
     fn configured_backend(&self, model: &str) -> Option<&'static str> {
         if self.byte_model(model).is_some() {
             return Some("pytorch-cpu");

@@ -14,9 +14,10 @@ use beholdd_model::execution::{plan_execution, ExecutionPlan};
 use beholdd_model::{GenerationFinishReason, Qwen2Tokenizer, QwenModel};
 
 use crate::{
-    ChatTemplate, ExecutionBackend, ExecutionLimits, FinishReason, GenerateRequest, Generation,
-    InferenceRuntime, ModelCapabilities, ModelCompatibility, ModelConfig, ModelInfo, RequestError,
-    RuntimeConfig, RuntimeDescriptor, RuntimeKind, RuntimeOperations, UnloadError,
+    ChatTemplate, EmbeddingError, Embeddings, ExecutionBackend, ExecutionLimits, FinishReason,
+    GenerateRequest, Generation, InferenceRuntime, ModelCapabilities, ModelCompatibility,
+    ModelConfig, ModelInfo, ModelTask, RequestError, RuntimeConfig, RuntimeDescriptor, RuntimeKind,
+    RuntimeOperations, UnloadError,
 };
 
 #[cfg(all(target_os = "linux", feature = "hag-native"))]
@@ -34,6 +35,10 @@ mod native_qwen35;
 )]
 mod native_phase;
 
+#[path = "native_embedding.rs"]
+mod native_embedding;
+use native_embedding::LoadedEncoder;
+
 /// Lazy native runtime with explicit CPU or opt-in resident HAG execution.
 pub struct NativeRuntime {
     config: RuntimeConfig,
@@ -44,6 +49,7 @@ pub struct NativeRuntime {
 struct RegistryEntry {
     config: ModelConfig,
     loaded: Mutex<Option<Arc<LoadedModel>>>,
+    encoder: Mutex<Option<Arc<LoadedEncoder>>>,
 }
 
 struct LoadedModel {
@@ -141,6 +147,7 @@ impl NativeRuntime {
                 RegistryEntry {
                     config: model.clone(),
                     loaded: Mutex::new(None),
+                    encoder: Mutex::new(None),
                 },
             );
         }
@@ -175,6 +182,12 @@ impl NativeRuntime {
         // after every registry lock has been released, while runtime-wide admission still
         // prevents another generation from observing a half-evicted registry.
         drop(evicted);
+        drop(take_other_loaded(
+            self.registry
+                .iter()
+                .map(|(id, entry)| (id.as_str(), &entry.encoder)),
+            requested,
+        )?);
         Ok(())
     }
 
@@ -358,6 +371,14 @@ impl InferenceRuntime for NativeRuntime {
         {
             architectures.push("qwen35");
         }
+        if self
+            .config
+            .models
+            .iter()
+            .any(|model| model.task == ModelTask::Embedding)
+        {
+            architectures.push("nomic-bert");
+        }
         RuntimeDescriptor {
             runtime: RuntimeKind::Native,
             execution_backends,
@@ -372,6 +393,9 @@ impl InferenceRuntime for NativeRuntime {
             .registry
             .get(model)
             .ok_or_else(|| UnloadError::NotFound(model.to_owned()))?;
+        if entry.config.task == ModelTask::Embedding {
+            return unload_registered_model(&self.execution, &entry.encoder);
+        }
         unload_registered_model(&self.execution, &entry.loaded)?;
         #[cfg(all(target_os = "linux", feature = "hag-native"))]
         if entry.config.execution_backend == ExecutionBackend::Hag {
@@ -385,6 +409,19 @@ impl InferenceRuntime for NativeRuntime {
         self.registry
             .iter()
             .map(|(id, entry)| {
+                if entry.config.task == ModelTask::Embedding {
+                    let loaded = inspect_published_model(&entry.encoder, LoadedEncoder::resident)
+                        .unwrap_or(false);
+                    return Ok(ModelInfo {
+                        id: id.clone(),
+                        loaded,
+                        compatibility: if loaded {
+                            ModelCompatibility::Compatible(ModelCapabilities::EmbeddingOnly)
+                        } else {
+                            ModelCompatibility::Unverified
+                        },
+                    });
+                }
                 let observed = inspect_published_model(&entry.loaded, |model| {
                     observe_liveness(&model.execution, &model.probe, |probe| {
                         model.model.probe(probe)
@@ -404,6 +441,23 @@ impl InferenceRuntime for NativeRuntime {
             .collect()
     }
 
+    fn model_task(&self, model: &str) -> ModelTask {
+        self.registry
+            .get(model)
+            .map(|e| e.config.task)
+            .unwrap_or_default()
+    }
+
+    fn embed_controlled(
+        &self,
+        model: &str,
+        inputs: &[String],
+        dimensions: Option<usize>,
+        control: &mut (dyn FnMut() -> Result<()> + Send),
+    ) -> Result<Embeddings> {
+        self.encode_text(model, inputs, dimensions, control)
+    }
+
     fn configured_backend(&self, model: &str) -> Option<&'static str> {
         Some(match self.registry.get(model)?.config.execution_backend {
             ExecutionBackend::Cpu => "cpu",
@@ -413,6 +467,11 @@ impl InferenceRuntime for NativeRuntime {
 
     fn execution_limits(&self, model: &str) -> Result<ExecutionLimits> {
         let entry = self.entry(model)?;
+        if entry.config.task == ModelTask::Embedding {
+            return Ok(ExecutionLimits {
+                max_evaluated_tokens: Some(beholdd_model::nomic::CONTEXT),
+            });
+        }
         #[cfg(all(target_os = "linux", feature = "hag-native"))]
         if entry.config.execution_backend == ExecutionBackend::Hag {
             return Ok(ExecutionLimits {
@@ -436,6 +495,9 @@ impl InferenceRuntime for NativeRuntime {
         control: &mut (dyn FnMut() -> Result<()> + Send),
     ) -> Result<ChatTemplate> {
         let entry = self.entry(model)?;
+        if entry.config.task != ModelTask::Completion {
+            return Err(EmbeddingError::WrongTask.into());
+        }
         control().context("checking chat-template control before admission")?;
         let _admission = lock_runtime_execution(&self.execution, control)?;
         let loaded = entry
@@ -490,6 +552,9 @@ impl InferenceRuntime for NativeRuntime {
         control: &mut (dyn FnMut() -> Result<()> + Send),
     ) -> Result<GenerateRequest> {
         let entry = self.entry(model)?;
+        if entry.config.task != ModelTask::Completion {
+            return Err(EmbeddingError::WrongTask.into());
+        }
         control().context("checking request planning control")?;
         if prompt.is_empty() {
             return Err(RequestError::EmptyPrompt.into());
@@ -552,6 +617,9 @@ impl InferenceRuntime for NativeRuntime {
         on_text: &mut (dyn FnMut(&str) -> Result<()> + Send),
     ) -> Result<Generation> {
         let entry = self.entry(&request.model)?;
+        if entry.config.task != ModelTask::Completion {
+            return Err(EmbeddingError::WrongTask.into());
+        }
         if request.max_new_tokens == 0 {
             return Err(RequestError::InvalidOutputLimit.into());
         }

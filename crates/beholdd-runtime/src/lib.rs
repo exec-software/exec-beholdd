@@ -17,7 +17,7 @@ pub mod video;
 
 pub use byte_model::{ByteModelConfig, ConfiguredRuntime};
 pub use config::{
-    ExecutionBackend, HagConfig, HagQwen35Config, ModelConfig, RuntimeConfig,
+    ExecutionBackend, HagConfig, HagQwen35Config, ModelConfig, ModelTask, RuntimeConfig,
     DEFAULT_RUNTIME_HEADROOM_BYTES,
 };
 pub use native::NativeRuntime;
@@ -80,13 +80,14 @@ pub enum UnloadError {
 
 /// Capabilities implemented by one runtime model.
 ///
-/// Every model currently marked [`ModelCompatibility::Compatible`] is a text-completion
-/// model. Vision is deliberately not representable until the runtime request boundary can
-/// carry structured media, so no runtime can advertise a capability that the server drops.
+/// Capabilities describe a verified binding. Configuration alone never
+/// establishes that a checkpoint implements the declared task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelCapabilities {
     /// Text completion through an already-rendered prompt, with no media input.
     CompletionOnly,
+    /// Dense vectors for one or more independent text inputs.
+    EmbeddingOnly,
 }
 
 impl ModelCapabilities {
@@ -258,6 +259,37 @@ pub struct Generation {
     pub finish_reason: FinishReason,
 }
 
+/// Maximum number of texts in a single embedding request.
+pub const MAX_EMBEDDING_BATCH: usize = 32;
+/// Maximum embedding dimension for the supported Nomic encoder.
+pub const EMBEDDING_WIDTH: usize = beholdd_model::nomic::WIDTH;
+
+/// Vectors in input order and the sum of their encoded token counts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Embeddings {
+    /// One L2-normalized vector per input.
+    pub vectors: Vec<Vec<f32>>,
+    /// Total tokens, including each input's CLS and SEP delimiters.
+    pub prompt_tokens: usize,
+}
+
+/// Caller-correctable encoder request errors. Never retry via another backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EmbeddingError {
+    /// The batch or an input was empty, or too many texts were supplied.
+    #[error("expected 1 to 32 nonempty text inputs")]
+    InvalidInput,
+    /// Matryoshka output width outside the model's range.
+    #[error("embedding dimensions must be between 1 and 768")]
+    InvalidDimensions,
+    /// Text exceeds the checkpoint's actual context.
+    #[error("embedding input exceeds 2048 tokens including CLS and SEP")]
+    ContextCapacity,
+    /// The configured task cannot service this endpoint.
+    #[error("requested operation does not match the configured model task")]
+    WrongTask,
+}
+
 /// Synchronous, object-safe inference boundary shared by HTTP and embedded callers.
 pub trait InferenceRuntime: Send + Sync {
     /// Describe implemented execution paths without opening checkpoints or running inference.
@@ -281,6 +313,23 @@ pub trait InferenceRuntime: Send + Sync {
 
     /// List configured models and their process-observed residency.
     fn models(&self) -> Result<Vec<ModelInfo>>;
+
+    /// Configured task, usable before opening a model.
+    fn model_task(&self, _model: &str) -> ModelTask {
+        ModelTask::Completion
+    }
+
+    /// Encode text with a request cancellation callback. An alternate runtime
+    /// must opt in explicitly to accept this operation.
+    fn embed_controlled(
+        &self,
+        _model: &str,
+        _inputs: &[String],
+        _dimensions: Option<usize>,
+        _control: &mut (dyn FnMut() -> Result<()> + Send),
+    ) -> Result<Embeddings> {
+        Err(EmbeddingError::WrongTask.into())
+    }
 
     /// Explicit route for this ID, independent of process-wide capabilities and
     /// residency. An alternate runtime may leave its route unspecified.

@@ -13,8 +13,9 @@ use std::sync::Arc;
 use anyhow::Result;
 
 pub use beholdd_runtime::{
-    ExecutionLimits, FinishReason, GenerateRequest, Generation, InferenceRuntime,
-    ModelCapabilities, ModelCompatibility, ModelInfo, NativeRuntime, RequestError, RuntimeConfig,
+    EmbeddingError, Embeddings, ExecutionLimits, FinishReason, GenerateRequest, Generation,
+    InferenceRuntime, ModelCapabilities, ModelCompatibility, ModelInfo, ModelTask, NativeRuntime,
+    RequestError, RuntimeConfig,
 };
 
 /// The usual embedded handle backed by beholdd's native runtime.
@@ -67,6 +68,17 @@ impl<R: InferenceRuntime + ?Sized> EmbeddedRuntime<R> {
     ) -> Result<GenerateRequest> {
         self.runtime
             .plan_request(model, prompt, max_new_tokens, default_max_new_tokens)
+    }
+
+    /// Encode independent texts using the same admission and residency rules as HTTP.
+    pub fn embed(
+        &self,
+        model: &str,
+        inputs: &[String],
+        dimensions: Option<usize>,
+    ) -> Result<Embeddings> {
+        self.runtime
+            .embed_controlled(model, inputs, dimensions, &mut || Ok(()))
     }
 
     /// Generate a complete response while discarding incremental text callbacks.
