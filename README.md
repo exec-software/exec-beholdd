@@ -30,6 +30,9 @@ pairs the F16 vision encoder with the resident language decoder.
 The [unified profile](docs/qwen3vl-hag-coverage.md#unified-image-queue)
 keeps the merged embedding and all three DeepStack matrices on one HAG queue.
 The split diagnostic can still compare intermediate features with CPU results.
+An [optional weight cache](docs/qwen3vl-hag-coverage.md#packed-weight-cache)
+holds selected decoder and vocabulary tiles across prompt chunks, generated
+tokens and requests on a prepared graph.
 Qwen3-VL serving stays on CPU. Vulkan and HIP
 operator benchmarks are separate from serving qualification.
 

@@ -7,7 +7,8 @@ The [resident text graph](#resident-text-graph) runs all decoder blocks
 and keeps the KV cache on the selected device. The [single-image path](#single-image-hag-path)
 adds an F16 visual encoder, multimodal rotary positions and DeepStack.
 The [unified queue](#unified-image-queue) passes the four feature matrices
-directly to the decoder on the same device.
+directly to the decoder on the same device. Both resident text and image
+graphs support [bounded weight reuse](#packed-weight-cache).
 The isolated head path below can still
 exercise just the untied output projection after the final language
 RMSNorm. It takes one 4,096-element vector and produces 151,936 scores. It
@@ -321,7 +322,7 @@ An accepted diagnostic does not enable GPU serving or image input.
 The [resident schedule](../crates/beholdd-model/src/qwen3vl_body/resident.rs)
 keeps the hidden state, attention, KV cache, RMSNorm weights, residuals and
 SwiGLU on one execution device for all 36 transformer blocks. The host
-supplies text rotary coefficients, streams each packed matrix tile, checks
+supplies text rotary coefficients, streams uncached matrix tiles, checks
 status and selects greedy tokens from complete vocabulary rows. Only the
 status packets and vocabulary scores need host readback on HAG.
 This is a development path for text. The server continues to use CPU.
@@ -342,7 +343,7 @@ the current layer's suffix. Attention can see only the populated prefix
 and applies a causal mask within the new chunk. A chunk commits after its
 last layer. Every request starts at position zero, including after an
 interrupted append. The next request overwrites each suffix before use.
-There is no cross-request prefix reuse or fallback to a second device.
+KV positions are private to a request. The graph never falls back to a second device.
 
 ### Cache and transfer estimates
 
@@ -418,6 +419,104 @@ The attention check expects 10 submissions and 296 dispatches. The text
 check uses an 8 MiB queue ceiling and checks cumulative counts after
 preparation and each sampled row. This ceiling applies only to the fixed
 three-position diagnostic. Neither check enables GPU serving.
+
+### Packed weight cache
+
+The [cache planner](../crates/beholdd-model/src/qwen3vl_body/resident/cache.rs)
+selects immutable packed tiles for reuse on one prepared graph. A sequential
+decoder visits the same matrices in the same order. Keeping a fixed prefix
+prevents the end of one traversal from evicting the start of the next.
+
+```rust
+let plan = TextPlan::bind(&model, &language)?
+    .with_prefill_size(2)?
+    .into_resident(&model, &language, capacity)?
+    .with_weight_cache(64 << 20, 32 << 20)?;
+let cache = plan.weight_cache();
+let memory = plan.memory();
+```
+
+The first ceiling applies to decoder projections, in layer order and then
+query, key, value, output, gate, up and down order. The second applies to
+the untied vocabulary head. Each stops at the first tile that exceeds its
+remaining budget. A short final tile is eligible. Each reservation rounds
+up to a multiple of four bytes. Passing zero for either budget disables
+that prefix. Both budgets default to zero. Token embeddings still fetch
+one selected row per text position.
+
+Use the selected plan for all subsequent memory and queue checks. The
+packed arena holds the two prefixes plus the largest remaining streamed
+tile, including embeddings. The source still needs room for the largest
+single read during preparation. Host working memory includes the pinned
+handle arrays. Allow separately for native allocation and recording
+metadata, staging, caches and driver overhead. HAG checks the complete
+packed arena against its 1 GiB limit. A cache budget alone does not
+guarantee admission.
+
+Preparation uploads normalization weights and both packed prefixes once.
+Each application records the current activation views and waits for its
+own fence. Failed preparation drops every partial allocation. Cancelling
+generation clears the visible KV prefix and leaves immutable weights
+available for a new request on a healthy device. Dropping the prepared
+graph releases the weights. In the unified image path prepare the decoder
+after encoding, when the image scratch and weight arena are free. The
+four image feature matrices stay live in the tensor arena.
+
+The coverage report lists `resident_weight_cache.alternatives` for both
+the two-token text fixture and the unified 64×64 image fixture. The
+alternatives use 64/32, 512/0, 0/512 and 512/512 MiB body/head ceilings.
+These are independent forecasts for one fresh graph each. Exact prefix
+sizes come from the supplied headers. With `B` body payload bytes and
+`H` head payload bytes, cold preparation adds `B + H` bytes. Each body
+pass then saves `B` and each sampled row saves `H` in both source reads
+and packed uploads.
+
+| Cold pass through two scores | Body passes | Net packed bytes saved |
+| --- | ---: | ---: |
+| Text with one two-token prompt chunk and one append | 2 | B + H |
+| Unified image with two four-token chunks and one append | 3 | 2B + H |
+
+Subsequent requests on the same binding avoid the preparation cost.
+The number of dispatches, finite checks and score reads stays the same.
+Timing, numerical agreement and the most useful budget split still need
+hardware measurements.
+
+### Deferred weight cache checks
+
+Start with the [resident text checks](#deferred-resident-text-checks) and
+use the [unified checks](#deferred-unified-checks) before the image variant.
+The cached diagnostics reserve up to 64 MiB for the body and 32 MiB for
+the head. The latter holds 19 full Q6_K tiles, or 32,686,080 bytes. The
+body selection depends on the block's packed formats. The independent
+header walk checks the expected prefix, including part of the first
+block's up projection. Each cached diagnostic has a 128 MiB queue ceiling.
+
+Run each command separately. Review the CPU result for bitwise agreement
+on all 303,872 scores and stop if any check fails.
+
+```sh
+python3 tools/run_dev_guarded.py -- "$examples/hag_qwen3vl_head_probe" --cpu-cached \
+  "${BEHOLDD_QWEN3_VL_MODEL:?}" "${BEHOLDD_QWEN3_VL_PROJECTOR:?}"
+python3 tools/run_dev_guarded.py -- "$examples/hag_qwen3vl_head_probe" --cpu-unified-cached \
+  "${BEHOLDD_QWEN3_VL_MODEL:?}" "${BEHOLDD_QWEN3_VL_PROJECTOR:?}"
+```
+
+Choose tolerances for the text and image comparisons before opening the
+device. Native checks require the same greedy IDs and stop behavior as
+the CPU reference. Inspect the preparation and score counters, then
+verify that the weight allocations retire with the decoder and the
+queue releases its full charge.
+
+```sh
+python3 tools/run_dev_guarded.py -- env HAG_TRACE_SUBMISSION=0 \
+  "$examples/hag_qwen3vl_head_probe" --native-cached "${BEHOLDD_HAG_RENDER_NODE:?}" \
+  "${BEHOLDD_QWEN3_VL_MODEL:?}" "${BEHOLDD_QWEN3_VL_PROJECTOR:?}" \
+  --atol "${CACHE_ATOL:?}" --rtol "${CACHE_RTOL:?}"
+python3 tools/run_dev_guarded.py -- env HAG_TRACE_SUBMISSION=0 \
+  "$examples/hag_qwen3vl_head_probe" --native-unified-cached "${BEHOLDD_HAG_RENDER_NODE:?}" \
+  "${BEHOLDD_QWEN3_VL_MODEL:?}" "${BEHOLDD_QWEN3_VL_PROJECTOR:?}" \
+  --atol "${IMAGE_CACHE_ATOL:?}" --rtol "${IMAGE_CACHE_RTOL:?}"
+```
 
 ## Single-image HAG path
 

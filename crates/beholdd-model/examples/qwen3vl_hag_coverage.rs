@@ -1,6 +1,6 @@
 //! Inspect an 8B Qwen3-VL GGUF pair without opening a GPU. The default path
 //! reads headers only, reporting the original Qwen35Probe operator subset
-//! and both split and unified single-image plans.
+//! and split and unified single-image plans with weight-cache alternatives.
 //! --check-head rehearses only the packed output projection with CPU
 //! command submission, then checks each logit via a separate row walk.
 //!
@@ -497,6 +497,106 @@ mod image_hag {
         }))
     }
 
+    /// Compare cold preparation plus one full request against the same
+    /// uncached schedule. Both decoder and encoder costs use bound headers.
+    pub(super) fn weight_cache(
+        model: &QwenModel,
+        text: &Gguf,
+        encoder: &Qwen3VlProjector,
+    ) -> Result<Value> {
+        const MIB: u64 = 1 << 20;
+        let plan = match TextPlan::bind(model, text) {
+            Ok(plan) => plan,
+            Err(error) => return Ok(json!({"unavailable": error.to_string()})),
+        };
+        let mut decoder = plan.with_prefill_size(2)?.into_resident(model, text, 3)?;
+        let mut image = TextPlan::bind(model, text)?
+            .with_prefill_size(4)?
+            .into_resident(model, text, 9)?;
+        let vision = encoder.device_plan(64, 64)?;
+        let plain = NativeExecutionProfile::Qwen3VlProbe;
+        let combined = NativeExecutionProfile::Qwen3VlMultimodalProbe;
+        let baseline = decoder.hag_expected(
+            decoder
+                .hag_requirements()?
+                .0
+                .allocation_bytes_for_profile(plain)?,
+            2,
+            2,
+        )?;
+        let image_baseline = image.hag_unified_expected(
+            &vision,
+            image
+                .hag_unified_requirements(&vision)?
+                .0
+                .allocation_bytes_for_profile(combined)?,
+            8,
+            Some(2),
+        )?;
+        let mut options = Vec::new();
+        for (body, head) in [(64, 32), (512, 0), (0, 512), (512, 512)] {
+            decoder = decoder.with_weight_cache(body * MIB, head * MIB)?;
+            image = image.with_weight_cache(body * MIB, head * MIB)?;
+            let cache = decoder.weight_cache();
+            let (config, recording) = decoder.hag_requirements()?;
+            let charge = config.allocation_bytes_for_profile(plain)?;
+            let ready = decoder.hag_expected(charge, 2, 0)?;
+            let scores = decoder.hag_expected(charge, 2, 2)?;
+            let (ic, ir) = image.hag_unified_requirements(&vision)?;
+            let image_charge = ic.allocation_bytes_for_profile(combined)?;
+            let visual = image.hag_unified_expected(&vision, image_charge, 8, Some(2))?;
+            let payload = cache.body_bytes + cache.head_bytes;
+            ensure!(
+                cache == image.weight_cache()
+                    && ready.uploaded_weight_bytes == payload
+                    && scores.weight_live_bytes == cache.allocation_bytes
+                    && visual.weight_live_bytes == cache.allocation_bytes,
+                "cache selection or preparation differs between decoder schedules"
+            );
+            // Two body passes in text, three in the image fixture. Both
+            // sample two rows and pay for the first upload at preparation.
+            for (before, after, saved) in [
+                (baseline, scores, payload),
+                (image_baseline, visual, payload + cache.body_bytes),
+            ] {
+                ensure!(
+                    after.uploaded_weight_bytes + saved == before.uploaded_weight_bytes
+                        && after.host_write_bytes + saved == before.host_write_bytes
+                        && after.host_read_bytes == before.host_read_bytes
+                        && after.dispatch_count == before.dispatch_count
+                        && after.logical_submissions == before.logical_submissions,
+                    "cache traffic disagrees with the uncached schedule"
+                );
+            }
+            options.push(json!({
+                "body_budget_bytes": body * MIB, "head_budget_bytes": head * MIB,
+                "body_tiles": cache.body_tiles, "head_tiles": cache.head_tiles,
+                "body_bytes": cache.body_bytes, "head_bytes": cache.head_bytes,
+                "retained_weight_bytes": cache.allocation_bytes,
+                "host_cache_metadata_bytes": cache.host_bytes,
+                "remaining_stream_slot_bytes": decoder.memory().packed_bytes - cache.allocation_bytes,
+                "preparation_upload_bytes": payload,
+                "text": {
+                    "queue": queue(config, recording, charge)?,
+                    "working_bytes": decoder.working_bytes(model, 2, 2)?,
+                    "total_upload_bytes": scores.uploaded_weight_bytes,
+                    "cached_minus_streamed": delta(scores, baseline),
+                },
+                "unified_image": {
+                    "queue": queue(ic, ir, image_charge)?,
+                    "decoder_working_bytes": image.working_bytes(model, 8, 2)?,
+                    "total_upload_bytes": visual.uploaded_weight_bytes,
+                    "cached_minus_streamed": delta(visual, image_baseline),
+                },
+            }));
+        }
+        Ok(json!({
+            "gpu_qualified": false, "gpu_serving": false,
+            "scope": "Cold preparation plus two scores for the B2 text and B4 unified image fixtures. Body and head budgets are independent. Only packed decoder projections are pinned.",
+            "alternatives": options,
+        }))
+    }
+
     pub(super) fn unified(
         model: &QwenModel,
         text: &Gguf,
@@ -617,6 +717,12 @@ mod image_hag {
 mod image_hag {
     use super::*;
     use beholdd_model::qwen3vl_vision::DeviceVisionPlan;
+
+    pub(super) fn weight_cache(_: &QwenModel, _: &Gguf, _: &Qwen3VlProjector) -> Result<Value> {
+        Ok(
+            json!({"unavailable": "build on Linux with --features hag-native for weight cache traffic"}),
+        )
+    }
 
     pub(super) fn unified(_: &QwenModel, _: &Gguf, _: &Qwen3VlProjector) -> Result<Value> {
         Ok(
@@ -907,6 +1013,7 @@ fn report(text: &Gguf, projector: &Gguf, check: bool) -> Result<Value> {
         "streamed_text": streamed,
         "device_vision": device_vision_report(&encoder)?,
         "unified_image": image_hag::unified(&model, text, &encoder)?,
+        "resident_weight_cache": image_hag::weight_cache(&model, text, &encoder)?,
         "language": language, "vision": vision, "first_offload_target": target,
     }))
 }
