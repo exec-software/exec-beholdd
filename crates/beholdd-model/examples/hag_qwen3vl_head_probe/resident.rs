@@ -2,7 +2,7 @@
 //! cache. Both schedules compare two complete vocabulary rows to the CPU reference.
 //! Only explicit native execution can request a non-bitwise score comparison.
 
-mod cached;
+pub(super) mod cached;
 
 use super::*;
 use beholdd_backend::{
@@ -538,7 +538,7 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
         working,
         prompt: &PROMPT_IDS,
         initial,
-        expected: cached::completed_after(initial),
+        expected: cached::completed_after(completed(), initial),
     };
     let mut report = comparison.compare(
         opts.native.as_ref(),
@@ -556,7 +556,7 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
     report["schema"] = json!(1);
     if cache_enabled {
         report["scope"] = json!("Qwen3-VL-8B text with resident activations, KV and a bounded packed weight cache, streamed remaining tiles and host greedy selection");
-        report["weight_cache"] = cached::report(&plan, initial);
+        report["weight_cache"] = cached::report(&plan, completed(), initial);
     } else {
         report["scope"] = json!("Qwen3-VL-8B text with resident activations and KV, streamed packed weights, host rotary coefficients and greedy selection");
     }

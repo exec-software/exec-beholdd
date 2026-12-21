@@ -8,7 +8,7 @@ use beholdd_model::{
     qwen3vl_body::{ResidentPlan, ResidentStats, TextMemory, TextPlan},
     qwen3vl_vision::encoder::VisionFeatures,
 };
-use resident::{parse_modes, pinned_stages, with_queue, Comparison};
+use resident::{cached, parse_modes, pinned_stages, with_queue, Comparison};
 use scores::{Scores, Tolerance};
 
 const VISION: NativeExecutionProfile = NativeExecutionProfile::Qwen3VlVisionProbe;
@@ -148,21 +148,30 @@ fn completed() -> ResidentStats {
     }
 }
 
-fn inputs(args: &[OsString], trace: Option<&OsStr>) -> Result<(resident::Inputs, bool)> {
-    let unified = matches!(
-        args.first().and_then(|s| s.to_str()),
-        Some("--cpu-unified" | "--native-unified")
-    );
-    let opts = if unified {
-        parse_modes(args, trace, "--cpu-unified", "--native-unified")?
-    } else {
-        parse_modes(args, trace, "--cpu-vision", "--native-vision")?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Split,
+    Unified,
+    UnifiedCached,
+}
+
+fn inputs(args: &[OsString], trace: Option<&OsStr>) -> Result<(resident::Inputs, Mode)> {
+    let (cpu, native, mode) = match args.first().and_then(|s| s.to_str()) {
+        Some("--cpu-unified-cached" | "--native-unified-cached") => (
+            "--cpu-unified-cached",
+            "--native-unified-cached",
+            Mode::UnifiedCached,
+        ),
+        Some("--cpu-unified" | "--native-unified") => {
+            ("--cpu-unified", "--native-unified", Mode::Unified)
+        }
+        _ => ("--cpu-vision", "--native-vision", Mode::Split),
     };
-    Ok((opts, unified))
+    Ok((parse_modes(args, trace, cpu, native)?, mode))
 }
 
 pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
-    let (opts, unified) = inputs(args, trace)?;
+    let (opts, mode) = inputs(args, trace)?;
     let start = Instant::now();
     let mut check = || -> Result<()> {
         ensure!(
@@ -230,8 +239,15 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
         "unexpected vision schedule: {retired:?}"
     );
 
-    let unified = unified
-        .then(|| unified::Plan::new(&decoder, &vision))
+    // The standalone phase checks above use the original unpinned plans.
+    // Only the combined queue may retain decoder weights alongside features.
+    let (decoder, initial) = if mode == Mode::UnifiedCached {
+        cached::bind(decoder, &language)?
+    } else {
+        (decoder, ResidentStats::default())
+    };
+    let unified = (mode != Mode::Split)
+        .then(|| unified::Plan::new(&decoder, &vision, initial))
         .transpose()?;
     let pixels = (SIDE * SIDE * 3) as u64;
     // Split mode retains the CPU features for comparison, then keeps the
@@ -321,8 +337,8 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
         stop,
         working,
         prompt: &IDS,
-        initial: ResidentStats::default(),
-        expected: completed(),
+        initial,
+        expected: cached::completed_after(completed(), initial),
     };
     let (mut report, vision_report, report_recording, scope) = if let Some(plan) = unified {
         drop(reference);
@@ -347,7 +363,8 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
                 let pending = if opts.native.is_some() {
                     0
                 } else {
-                    MEMORY.tensor_bytes + MEMORY.packed_bytes
+                    let need = decoder.memory();
+                    need.tensor_bytes + need.packed_bytes
                 };
                 check_available(pending, plan.recording, working + pixels)?;
                 Ok(())
@@ -415,7 +432,12 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
     );
     check()?;
     report["schema"] = json!(1);
-    report["scope"] = json!(scope);
+    if mode == Mode::UnifiedCached {
+        report["scope"] = json!("Qwen3-VL-8B single still, one queue with resident image features and cached decoder weights");
+        report["weight_cache"] = cached::report(&decoder, completed(), initial);
+    } else {
+        report["scope"] = json!(scope);
+    }
     report["gpu_opened"] = json!(opts.native.is_some());
     report["gpu_qualified"] = json!(false);
     report["full_graph_available"] = json!(false);
@@ -491,9 +513,9 @@ mod tests {
         .map(OsString::from);
         let disabled = Some(OsStr::new("0"));
         let (opts, unified) = inputs(&cpu, None)?;
-        assert!(unified && opts.native.is_none());
+        assert!(unified == Mode::Unified && opts.native.is_none());
         let (opts, unified) = inputs(&gpu, disabled)?;
-        assert!(unified && opts.native.is_some());
+        assert!(unified == Mode::Unified && opts.native.is_some());
         assert!(inputs(&gpu, None).is_err());
         assert!(inputs(&gpu[..4], disabled).is_err());
         assert!(inputs(&[&cpu[..], &gpu[4..]].concat(), disabled).is_err());
@@ -508,10 +530,21 @@ mod tests {
             bad[i] = value.into();
             assert!(inputs(&bad, disabled).is_err());
         }
+        cpu[0] = "--cpu-unified-cached".into();
+        gpu[0] = "--native-unified-cached".into();
+        let (opts, mode) = inputs(&cpu, None)?;
+        assert!(mode == Mode::UnifiedCached && opts.native.is_none());
+        let (opts, mode) = inputs(&gpu, disabled)?;
+        assert!(mode == Mode::UnifiedCached && opts.native.is_some());
+        assert!(inputs(&gpu, None).is_err());
+        assert!(inputs(&gpu[..4], disabled).is_err());
+        assert!(inputs(&[&cpu[..], &gpu[4..]].concat(), disabled).is_err());
+        cpu[0] = "--cpu-vision-cached".into();
+        assert!(inputs(&cpu, None).is_err());
         cpu[0] = "--cpu-vision".into();
         gpu[0] = "--native-vision".into();
-        assert!(!inputs(&cpu, None)?.1);
-        assert!(!inputs(&gpu, disabled)?.1);
+        assert_eq!(inputs(&cpu, None)?.1, Mode::Split);
+        assert_eq!(inputs(&gpu, disabled)?.1, Mode::Split);
         Ok(())
     }
 

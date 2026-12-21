@@ -44,9 +44,9 @@ mod hag_qwen3vl_head_probe {
     use serde_json::{json, Value};
 
     const USAGE: &str = "usage: hag_qwen3vl_head_probe --native|--native-text /dev/dri/renderDNNN streamed|resident TEXT PROJECTOR\n\
-    hag_qwen3vl_head_probe --cpu-blocks|--cpu-ffn|--cpu-resident|--cpu-cached|--cpu-vision|--cpu-unified TEXT PROJECTOR\n\
+    hag_qwen3vl_head_probe --cpu-blocks|--cpu-ffn|--cpu-resident|--cpu-cached|--cpu-vision|--cpu-unified|--cpu-unified-cached TEXT PROJECTOR\n\
     hag_qwen3vl_head_probe --native-blocks /dev/dri/renderDNNN TEXT PROJECTOR\n\
-    hag_qwen3vl_head_probe --native-ffn|--native-resident|--native-cached|--native-vision|--native-unified /dev/dri/renderDNNN TEXT PROJECTOR --atol A --rtol R\n\
+    hag_qwen3vl_head_probe --native-ffn|--native-resident|--native-cached|--native-vision|--native-unified|--native-unified-cached /dev/dri/renderDNNN TEXT PROJECTOR --atol A --rtol R\n\
     Use absolute paths and finite tolerances in 0..=1.";
     const PROFILE: NativeExecutionProfile = NativeExecutionProfile::Qwen35Probe;
     const MIB: u64 = 1 << 20;
@@ -288,7 +288,14 @@ mod hag_qwen3vl_head_probe {
         let trace = std::env::var_os("HAG_TRACE_SUBMISSION");
         if matches!(
             args.first().and_then(|arg| arg.to_str()),
-            Some("--cpu-vision" | "--native-vision" | "--cpu-unified" | "--native-unified")
+            Some(
+                "--cpu-vision"
+                    | "--native-vision"
+                    | "--cpu-unified"
+                    | "--native-unified"
+                    | "--cpu-unified-cached"
+                    | "--native-unified-cached"
+            )
         ) {
             return vision::run(&args, trace.as_deref());
         }

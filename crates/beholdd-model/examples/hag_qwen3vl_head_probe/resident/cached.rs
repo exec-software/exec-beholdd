@@ -1,11 +1,11 @@
-//! Independent header and traffic checks for the two-sample cached text probe.
+//! Independent header and traffic checks for the two-sample cached decoder probes.
 //! Cache limits are additional packed storage. The queue also needs a free
 //! streaming slot, tensors, parameters, shaders, guards and its command page.
 use super::*;
 
 const BODY_LIMIT: u64 = 64 * MIB;
 const HEAD_LIMIT: u64 = 32 * MIB;
-pub(super) const CEILING: u64 = 128 * MIB;
+pub(crate) const CEILING: u64 = 128 * MIB;
 
 // At every admitted combination of Q4_K, Q5_K and IQ4_XS, 64 MiB holds
 // five complete projections and a strict prefix of the first up projection.
@@ -58,7 +58,7 @@ fn initial(tile_bytes: [u64; PROJECTIONS.len()]) -> Result<ResidentStats> {
     })
 }
 
-pub(super) fn bind(plan: ResidentPlan, language: &Gguf) -> Result<(ResidentPlan, ResidentStats)> {
+pub(crate) fn bind(plan: ResidentPlan, language: &Gguf) -> Result<(ResidentPlan, ResidentStats)> {
     // Derive the prefix directly from GGUF payload sizes. Do not use the
     // planner's tile counts to set the reference for either queue or model.
     let mut sizes = [0; PROJECTIONS.len()];
@@ -73,6 +73,7 @@ pub(super) fn bind(plan: ResidentPlan, language: &Gguf) -> Result<(ResidentPlan,
         *size = matrix.nbytes() / tiles;
     }
     let stats = initial(sizes)?;
+    let base = plan.memory();
     let plan = plan.with_weight_cache(BODY_LIMIT, HEAD_LIMIT)?;
     let cache = plan.weight_cache();
     let bytes = stats.body.uploaded_bytes + stats.head.uploaded_bytes;
@@ -86,44 +87,54 @@ pub(super) fn bind(plan: ResidentPlan, language: &Gguf) -> Result<(ResidentPlan,
             && plan.memory()
                 == TextMemory {
                     packed_bytes: bytes + TILE,
-                    host_row_bytes: MEMORY.host_row_bytes + cache.host_bytes,
-                    ..MEMORY
+                    host_row_bytes: base.host_row_bytes + cache.host_bytes,
+                    ..base
                 },
         "unexpected resident weight cache or working set"
     );
     Ok((plan, stats))
 }
 
-// Two chunks and two samples reuse each pinned tile twice after one upload.
-// Applications and fenced tile completions remain unchanged.
-pub(super) fn completed_after(initial: ResidentStats) -> ResidentStats {
-    let mut stats = completed();
-    for (stream, pins) in [
-        (&mut stats.body, initial.body),
-        (&mut stats.head, initial.head),
+// Body tiles are visited once per chunk, head tiles once per score. The
+// first visit pays for preparation. Applications and fences do not change.
+pub(crate) fn completed_after(mut stats: ResidentStats, initial: ResidentStats) -> ResidentStats {
+    let chunks = stats.completed_chunks;
+    let scores = stats.score_rows;
+    for (stream, pins, visits) in [
+        (&mut stats.body, initial.body, chunks),
+        (&mut stats.head, initial.head, scores),
     ] {
-        stream.read_attempts -= pins.read_attempts;
-        stream.returned_read_bytes -= pins.returned_read_bytes;
-        stream.uploaded_bytes -= pins.uploaded_bytes;
+        let repeats = visits - 1;
+        stream.read_attempts -= repeats * pins.read_attempts;
+        stream.returned_read_bytes -= repeats * pins.returned_read_bytes;
+        stream.uploaded_bytes -= repeats * pins.uploaded_bytes;
     }
     stats
 }
 
-pub(super) fn report(plan: &ResidentPlan, initial: ResidentStats) -> Value {
+pub(crate) fn report(
+    plan: &ResidentPlan,
+    baseline: ResidentStats,
+    initial: ResidentStats,
+) -> Value {
     let cache = plan.weight_cache();
-    let saved = initial.body.uploaded_bytes + initial.head.uploaded_bytes;
-    let stats = completed_after(initial);
+    let stats = completed_after(baseline, initial);
+    let saved = baseline.body.uploaded_bytes + baseline.head.uploaded_bytes
+        - stats.body.uploaded_bytes
+        - stats.head.uploaded_bytes;
+    let calls = stats.body.read_attempts + stats.head.read_attempts;
     json!({
+        "scope": "decoder projections and vocabulary head",
         "body_budget_bytes": BODY_LIMIT, "head_budget_bytes": HEAD_LIMIT,
         "body_tiles": cache.body_tiles, "head_tiles": cache.head_tiles,
         "body_bytes": cache.body_bytes, "head_bytes": cache.head_bytes,
         "allocation_bytes": cache.allocation_bytes, "host_metadata_bytes": cache.host_bytes,
         "weight_arena_bytes": plan.memory().packed_bytes,
         "preparation_read_bytes": initial.body.returned_read_bytes + initial.head.returned_read_bytes,
-        "preparation_upload_bytes": saved,
-        "total_read_calls": stats.body.read_attempts + stats.head.read_attempts,
+        "preparation_upload_bytes": initial.body.uploaded_bytes + initial.head.uploaded_bytes,
+        "total_read_calls": calls,
         "total_upload_bytes": stats.body.uploaded_bytes + stats.head.uploaded_bytes,
-        "read_calls_saved": initial.body.read_attempts + initial.head.read_attempts,
+        "read_calls_saved": baseline.body.read_attempts + baseline.head.read_attempts - calls,
         "read_bytes_saved": saved, "upload_bytes_saved": saved,
     })
 }
@@ -171,7 +182,7 @@ mod tests {
             let before = initial([tile, tile, TILE, q4, tile, tile])?;
             assert_eq!(before.body, pinned(body_tiles, body_bytes));
             assert_eq!(before.head, pinned(19, 32_686_080));
-            let after = completed_after(before);
+            let after = completed_after(completed(), before);
             for (actual, reference, pins) in [
                 (after.body, completed().body, before.body),
                 (after.head, completed().head, before.head),
@@ -189,7 +200,10 @@ mod tests {
                 assert_eq!(actual.completed_tiles, reference.completed_tiles);
             }
         }
-        assert_eq!(completed_after(ResidentStats::default()), completed());
+        assert_eq!(
+            completed_after(completed(), ResidentStats::default()),
+            completed()
+        );
         assert!(initial([0; 6]).is_err());
         assert!(initial([TILE; 6]).is_err());
         assert!(initial([4; 6]).is_err());
