@@ -1,8 +1,8 @@
 //! Inspect an 8B Qwen3-VL GGUF pair without opening a GPU. The default path
 //! reads headers only, reporting the original Qwen35Probe operator subset
-//! and the separate Qwen3VlProbe streamed text plan. --check-head still
-//! rehearses only the packed output projection
-//! with CPU command submission, then checks each logit via a separate row walk.
+//! and separate Qwen3VlProbe decoder and Qwen3VlVisionProbe encoder plans.
+//! --check-head rehearses only the packed output projection with CPU
+//! command submission, then checks each logit via a separate row walk.
 //!
 //! cargo run -p beholdd-model --release --features hag-native \
 //!   --example qwen3vl_hag_coverage -- TEXT.gguf mmproj-F16.gguf [--check-head]
@@ -105,8 +105,8 @@ fn inventory(gguf: &Gguf, vision: bool) -> Result<Coverage> {
             // The bound projector has only F16 filters/matrices and F32
             // affine vectors/positions. F16 is not interchangeable with BF16.
             match t.kind().0 {
-                1 => "no F16 kernel",
-                0 => "visual parameter, no encoder graph",
+                1 => "no F16 kernel in Qwen35Probe",
+                0 => "visual parameter, no encoder graph in Qwen35Probe",
                 _ => anyhow::bail!("unexpected projector tensor {name}"),
             }
         } else if t.dims().len() == 1 {
@@ -359,6 +359,232 @@ fn resident_report(_: &QwenModel, _: &Gguf) -> Result<Value> {
     )
 }
 
+// A successful native run would have these cumulative counters. Recording
+// estimates and page-rounded charges come from the same profile as the plan.
+// The report itself never constructs a queue or allocates model tensors.
+#[cfg(all(target_os = "linux", feature = "hag-native"))]
+mod image_hag {
+    use super::*;
+    use beholdd_backend::hag::native_execution::{
+        NativeExecutionConfig, NativeExecutionProfile, NativeExecutionStats,
+        NativeRecordingFootprint,
+    };
+    use beholdd_model::qwen3vl_vision::DeviceVisionPlan;
+
+    fn queue(
+        config: NativeExecutionConfig,
+        recording: NativeRecordingFootprint,
+        charge: u64,
+    ) -> Result<Value> {
+        Ok(json!({
+            "weight_arena_bytes": config.weight_capacity_bytes,
+            "tensor_arena_bytes": config.tensor_capacity_bytes,
+            "auxiliary_arena_bytes": config.auxiliary_capacity_bytes,
+            "page_rounded_gpu_charge_bytes": charge,
+            "host_recording_metadata_estimate_bytes": recording.host_bytes()?,
+            "max_batch_commands": recording.max_batch_commands,
+            "max_batch_dispatches": recording.max_batch_dispatches,
+        }))
+    }
+
+    fn counters(stats: NativeExecutionStats) -> Value {
+        json!({
+            "allocation_bytes": stats.allocation_bytes,
+            "weight_live_bytes": stats.weight_live_bytes,
+            "tensor_live_bytes": stats.tensor_live_bytes,
+            "auxiliary_live_bytes": stats.auxiliary_live_bytes,
+            "weight_peak_bytes": stats.weight_peak_bytes,
+            "tensor_peak_bytes": stats.tensor_peak_bytes,
+            "auxiliary_peak_bytes": stats.auxiliary_peak_bytes,
+            "uploaded_weight_bytes": stats.uploaded_weight_bytes,
+            "host_write_bytes": stats.host_write_bytes,
+            "host_read_bytes": stats.host_read_bytes,
+            "dispatch_attempts": stats.dispatch_attempts,
+            "dispatch_count": stats.dispatch_count,
+            "logical_submissions": stats.logical_submissions,
+            "poisoned": stats.poisoned,
+        })
+    }
+
+    fn checks(
+        profile: NativeExecutionProfile,
+        stats: NativeExecutionStats,
+        outputs: u64,
+    ) -> Result<u64> {
+        let packet = profile
+            .finite_check_spec()
+            .context("missing image finite checker")?
+            .status_read_bytes;
+        let status = stats
+            .host_read_bytes
+            .checked_sub(outputs)
+            .context("missing image graph readback")?;
+        ensure!(
+            packet > 0 && status.is_multiple_of(packet),
+            "image readback is not a whole number of status packets"
+        );
+        Ok(status / packet)
+    }
+
+    pub(super) fn encoder(plan: &DeviceVisionPlan<'_>) -> Result<Value> {
+        let profile = NativeExecutionProfile::Qwen3VlVisionProbe;
+        let (config, recording) = plan.hag_requirements()?;
+        let charge = config.allocation_bytes_for_profile(profile)?;
+        let stats = plan.hag_expected(charge)?;
+        let checker = profile
+            .finite_check_spec()
+            .context("missing image finite checker")?
+            .resident_tensor_bytes;
+        let activations = stats
+            .tensor_peak_bytes
+            .checked_sub(checker)
+            .context("missing vision activation arena")?;
+        Ok(json!({
+            "queue": queue(config, recording, charge)?,
+            "activation_arena_bytes": activations,
+            "finite_checker_bytes": checker,
+            "finite_checks": checks(profile, stats, plan.memory().feature_bytes)?,
+            "expected_counters": counters(stats),
+        }))
+    }
+
+    fn delta(image: NativeExecutionStats, text: NativeExecutionStats) -> Value {
+        let diff = |a: u64, b: u64| i128::from(a) - i128::from(b);
+        json!({
+            "uploaded_weight_bytes": diff(image.uploaded_weight_bytes, text.uploaded_weight_bytes),
+            "host_write_bytes": diff(image.host_write_bytes, text.host_write_bytes),
+            "host_read_bytes": diff(image.host_read_bytes, text.host_read_bytes),
+            "logical_submissions": diff(image.logical_submissions, text.logical_submissions),
+            "dispatch_count": diff(image.dispatch_count, text.dispatch_count),
+        })
+    }
+
+    pub(super) fn decoder(model: &QwenModel, text: &Gguf) -> Result<Value> {
+        const PROMPT: usize = 8;
+        const CELLS: usize = 4;
+        const SAMPLES: usize = 2;
+        const WIDTH: usize = 4;
+        const CAPACITY: usize = PROMPT + SAMPLES - 1;
+        let profile = NativeExecutionProfile::Qwen3VlProbe;
+        let plan = TextPlan::bind(model, text)?
+            .with_prefill_size(WIDTH)?
+            .into_resident(model, text, CAPACITY)?;
+        let memory = plan.memory();
+        let (config, recording) = plan.hag_requirements()?;
+        let charge = config.allocation_bytes_for_profile(profile)?;
+        let ready = plan.hag_expected_image(charge, PROMPT, CELLS, 0)?;
+        let prefill = plan.hag_expected_image(charge, PROMPT, CELLS, 1)?;
+        let image = plan.hag_expected_image(charge, PROMPT, CELLS, SAMPLES)?;
+        let baseline = plan.hag_expected(charge, PROMPT, SAMPLES)?;
+        let scores = 4 * (model.config().vocab() * SAMPLES) as u64;
+        Ok(json!({
+            "profile": "Qwen3VlProbe", "gpu_qualified": false, "gpu_serving": false,
+            "scope": "Decoder only. Four cells from a 64×64 still replace four embedding lookups. The three DeepStack taps are added after decoder blocks 0, 1 and 2.",
+            "prompt_positions": PROMPT, "image_tokens": CELLS, "prefill_width": WIDTH,
+            "cached_positions": SAMPLES - 1, "sampled_rows": SAMPLES,
+            "kv_positions": CAPACITY, "kv_bytes": plan.kv_bytes(),
+            "peak_source_read_bytes": memory.source_tile_bytes,
+            "peak_host_row_bytes": memory.host_row_bytes,
+            "working_bytes_excluding_features": plan.working_bytes(model, PROMPT, SAMPLES)?,
+            "feature_bytes": 4 * (CELLS * model.config().dim() * 4) as u64,
+            "queue": queue(config, recording, charge)?,
+            "initialization_write_bytes": ready.host_write_bytes,
+            "finite_checks": checks(profile, image, scores)?,
+            "after_first_score": counters(prefill),
+            "expected_counters": counters(image),
+            "same_length_text_counters": counters(baseline),
+            "image_minus_text": delta(image, baseline),
+        }))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn image_traffic_savings_remain_signed() {
+            let text = NativeExecutionStats {
+                uploaded_weight_bytes: 10_000,
+                ..Default::default()
+            };
+            let image = NativeExecutionStats {
+                uploaded_weight_bytes: 784,
+                host_write_bytes: 256_032,
+                ..Default::default()
+            };
+            let report = delta(image, text);
+            assert_eq!(report["uploaded_weight_bytes"], -9_216);
+            assert_eq!(report["host_write_bytes"], 256_032);
+        }
+
+        #[test]
+        fn status_counts_exclude_feature_and_score_rows() -> Result<()> {
+            for profile in [
+                NativeExecutionProfile::Qwen3VlVisionProbe,
+                NativeExecutionProfile::Qwen3VlProbe,
+            ] {
+                let mut stats = NativeExecutionStats::default();
+                let output = 262_144;
+                assert!(checks(profile, stats, output).is_err());
+                stats.host_read_bytes = output + 3 * 256;
+                assert_eq!(checks(profile, stats, output)?, 3);
+                stats.host_read_bytes += 1;
+                assert!(checks(profile, stats, output).is_err());
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", feature = "hag-native")))]
+mod image_hag {
+    use super::*;
+    use beholdd_model::qwen3vl_vision::DeviceVisionPlan;
+
+    pub(super) fn encoder(_: &DeviceVisionPlan<'_>) -> Result<Value> {
+        Ok(
+            json!({"unavailable": "build on Linux with --features hag-native for the image encoder queue"}),
+        )
+    }
+
+    pub(super) fn decoder(_: &QwenModel, _: &Gguf) -> Result<Value> {
+        Ok(
+            json!({"unavailable": "build on Linux with --features hag-native for the image decoder queue"}),
+        )
+    }
+}
+
+// The encoder can be costed independently of the language matrix schedule.
+// Match its output size to the CPU encoder forecast, even on non-HAG builds.
+fn device_vision_report(encoder: &Qwen3VlProjector) -> Result<Value> {
+    let mut options = Vec::new();
+    for (width, height) in [(32, 32), (64, 64), (64, 96), (768, 768)] {
+        let device = encoder.device_plan(width, height)?;
+        let memory = device.memory();
+        let cpu = encoder.memory_plan(width, height)?;
+        ensure!(
+            memory.feature_bytes == cpu.feature_bytes(),
+            "projector feature geometry disagrees"
+        );
+        options.push(json!({
+            "width": width, "height": height, "rgb8_bytes": width * height * 3,
+            "patch_positions": cpu.image_tokens() * 4, "image_tokens": cpu.image_tokens(),
+            "feature_bytes": memory.feature_bytes,
+            "peak_packed_bytes": memory.packed_bytes,
+            "peak_tensor_bytes": memory.tensor_bytes,
+            "peak_source_read_bytes": memory.source_tile_bytes,
+            "host_bytes_including_features": memory.host_bytes,
+            "native": image_hag::encoder(&device)?,
+        }));
+    }
+    Ok(json!({
+        "profile": "Qwen3VlVisionProbe", "gpu_qualified": false, "gpu_serving": false,
+        "scope": "Independent RGB8 encoder queues for one still each. Host work includes all four output matrices. Input pixels, transfer staging, source caches and recording metadata are separate.",
+        "deepstack_encoder_blocks": encoder.deepstack_layers(),
+        "alternatives": options,
+    }))
+}
+
 fn streamed_text(model: &QwenModel, text: &Gguf, inventory: &Coverage) -> Result<Value> {
     // The isolated head remains inspectable even on an unrecognized body.
     let mut plan = match TextPlan::bind(model, text) {
@@ -418,7 +644,8 @@ fn streamed_text(model: &QwenModel, text: &Gguf, inventory: &Coverage) -> Result
         "profile": "Qwen3VlProbe", "gpu_qualified": false, "full_graph_available": false,
         "matrix_tensors": matrices, "matrix_payload_bytes": packed, "by_encoding": formats,
         "device_ffn": ffn, "resident_text": resident,
-        "schedule": "Scalar costs are per position. Prefill shares projection uploads within each chunk. Every token uses its own embedding and fences.",
+        "resident_image": image_hag::decoder(model, text)?,
+        "schedule": "Scalar costs are per position. Prefill shares projection uploads within each chunk. Each text token uses its own embedding and fences.",
         "prefill_chunks": chunks,
         "block_probe": {
             "prompt_positions": 2, "cached_positions": 1, "sampled_rows": 2,
@@ -585,16 +812,17 @@ fn report(text: &Gguf, projector: &Gguf, check: bool) -> Result<Value> {
     };
     Ok(json!({
         "schema": 1, "gpu_opened": false, "gpu_qualified": false,
-        "full_graph_available": false,
+        "full_graph_available": false, "gpu_serving": false,
         "resident_dense_plan_refusal": dense_denial.to_string(),
-        "scope": "Language eligibility counts and the isolated head use Qwen35Probe. The separate streamed_text plan uses Qwen3VlProbe. Neither profile enables serving.",
+        "scope": "Eligibility counts and the isolated head use Qwen35Probe. Independent development plans use Qwen3VlVisionProbe for still images and Qwen3VlProbe for streamed text and single-image decoding. No GPU serving is enabled.",
         "graph_gaps": [
             "DenseQwen3 uses a separate BF16/Q8_0 library and a tied Q8_0 vocabulary graph.",
-            "The resident schedule handles text with streamed weights. Image-conditioned input still needs DeepStack injection and multimodal rotary positions.",
-            "The projector needs F16 patch and affine projections, positional interpolation, LayerNorm, GELU and bidirectional attention."
+            "Encoder and decoder use separate queues. The merged features and three DeepStack taps pass through host memory.",
+            "Native image operators and end-to-end generation await numerical, resource and timing qualification. Serving stays on CPU."
         ],
         "memory_scope": "Queue estimates describe separate alternatives. Host buffers, file cache, process and driver overhead require separate budgets.",
         "streamed_text": streamed,
+        "device_vision": device_vision_report(&encoder)?,
         "language": language, "vision": vision, "first_offload_target": target,
     }))
 }
