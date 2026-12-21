@@ -12,7 +12,10 @@ use beholdd_format::{gguf::Value, CheckpointId, Gguf, GgufTensor};
 use crate::{Config, QwenArchitecture, QwenModel};
 
 pub mod encoder;
+mod memory;
 pub mod patch;
+
+pub use memory::VisionMemory;
 
 const IMAGE_SIZE: usize = 768;
 const PATCH: usize = 16;
@@ -39,6 +42,7 @@ const POSITION: &str = "v.position_embd.weight";
 /// The caller retains the corresponding open GGUF and owns weight residency.
 #[derive(Debug)]
 pub struct Qwen3VlProjector {
+    text_checkpoint_id: CheckpointId,
     patch_weights: [GgufTensor; 2],
     patch_bias: GgufTensor,
     position_embedding: GgufTensor,
@@ -68,6 +72,7 @@ impl Qwen3VlProjector {
                 .with_context(|| format!("missing {name}"))
         };
         Ok(Self {
+            text_checkpoint_id: text.checkpoint_id(),
             patch_weights: [bind(PATCH_0)?, bind(PATCH_1)?],
             patch_bias: bind(PATCH_BIAS)?,
             position_embedding: bind(POSITION)?,
@@ -84,6 +89,11 @@ impl Qwen3VlProjector {
     /// Identity required of any weight source for this projector.
     pub fn checkpoint_id(&self) -> CheckpointId {
         self.position_embedding.checkpoint_id()
+    }
+
+    /// Identity of the open text checkpoint paired with this projector at bind time.
+    pub fn text_checkpoint_id(&self) -> CheckpointId {
+        self.text_checkpoint_id
     }
 
     /// Exact total encoded projector weight bytes, excluding GGUF metadata and alignment.
@@ -417,6 +427,9 @@ mod tests {
         let bound = Qwen3VlProjector::bind(&projector, &text)?;
         assert_eq!(projector.len(), 352);
         assert_eq!(bound.checkpoint_id(), projector.checkpoint_id());
+        assert_eq!(bound.text_checkpoint_id(), text_file.checkpoint_id());
+        assert_ne!(bound.text_checkpoint_id(), bound.checkpoint_id());
+        assert_eq!(bound.memory_plan(32, 32)?.working_set_bytes(), 42_601_472);
         assert_eq!(bound.weight_bytes(), 1_159_009_216);
         assert_eq!(bound.largest_tensor_bytes(), 42_467_328);
         assert_eq!(bound.projection_width(), text.config().dim());

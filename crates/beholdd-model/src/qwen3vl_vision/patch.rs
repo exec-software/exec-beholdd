@@ -12,10 +12,9 @@ use beholdd_memory::{WeightAccess, WeightSource};
 
 use super::{Qwen3VlProjector, IMAGE_SIZE, MEAN, MERGE, PATCH, STD, WIDTH};
 
-const CHANNELS: usize = 3;
+pub(super) const CHANNELS: usize = 3;
 const PLANE: usize = PATCH * PATCH;
 const INPUT: usize = CHANNELS * PLANE;
-const ALIGNMENT: usize = PATCH * MERGE;
 
 type Control<'a> = dyn FnMut() -> Result<()> + Send + 'a;
 
@@ -129,17 +128,7 @@ struct Image<'a> {
 
 impl<'a> Image<'a> {
     fn new(width: usize, height: usize, rgb: &'a [u8]) -> Result<Self> {
-        ensure!(
-            [width, height]
-                .into_iter()
-                .all(|side| (ALIGNMENT..=IMAGE_SIZE).contains(&side)
-                    && side.is_multiple_of(ALIGNMENT)),
-            "Qwen3-VL RGB8 axes must be multiples of {ALIGNMENT} through {IMAGE_SIZE}"
-        );
-        let expected = width
-            .checked_mul(height)
-            .and_then(|n| n.checked_mul(CHANNELS))
-            .context("RGB8 image size overflow")?;
+        let expected = super::memory::rgb8_bytes(width, height)?;
         ensure!(
             rgb.len() == expected,
             "expected exactly {expected} tightly packed RGB8 bytes"
