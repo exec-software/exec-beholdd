@@ -4,7 +4,7 @@
 //! different graph. No tokenizer, HTTP capability or hardware route is implied.
 
 mod bind;
-mod ssm;
+pub(crate) mod ssm;
 
 use anyhow::{ensure, Context, Result};
 use beholdd_backend::{cpu::Cpu, Device, IncrementalAttentionConfig};
@@ -55,23 +55,23 @@ enum Mixer {
 }
 
 #[derive(Debug)]
-struct Ssm {
-    input: GgufTensor,
-    convolution: GgufTensor,
-    bias: GgufTensor,
-    dt_bias: GgufTensor,
-    a: GgufTensor,
-    d: GgufTensor,
-    norm: GgufTensor,
-    output: GgufTensor,
+pub(crate) struct Ssm {
+    pub(crate) input: GgufTensor,
+    pub(crate) conv: GgufTensor,
+    pub(crate) bias: GgufTensor,
+    pub(crate) dt: GgufTensor,
+    pub(crate) a: GgufTensor,
+    pub(crate) d: GgufTensor,
+    pub(crate) norm: GgufTensor,
+    pub(crate) out: GgufTensor,
 }
 
 #[derive(Debug)]
-struct Attention {
-    query: GgufTensor,
-    key: GgufTensor,
-    value: GgufTensor,
-    output: GgufTensor,
+pub(crate) struct Attention {
+    pub(crate) q: GgufTensor,
+    pub(crate) k: GgufTensor,
+    pub(crate) v: GgufTensor,
+    pub(crate) out: GgufTensor,
 }
 
 enum State {
@@ -80,7 +80,11 @@ enum State {
     Dense,
 }
 
-struct Kv {
+type Kv = AttentionCache<QUERY_HEADS, KV_HEADS>;
+
+/// Both Nemotron graphs use 128-wide GQA with no position transform.
+pub(crate) struct AttentionCache<const QUERIES: usize, const KV: usize> {
+    filled: usize,
     keys: Vec<f32>,
     values: Vec<f32>,
 }
@@ -93,7 +97,7 @@ fn zeros(n: usize) -> Result<Vec<f32>> {
     Ok(data)
 }
 
-fn finite(v: &[f32]) -> Result<()> {
+pub(crate) fn finite(v: &[f32]) -> Result<()> {
     ensure!(
         v.iter().all(|x| x.is_finite()),
         "nonfinite Nemotron activation"
@@ -101,27 +105,40 @@ fn finite(v: &[f32]) -> Result<()> {
     Ok(())
 }
 
-impl Kv {
-    fn new(capacity: usize) -> Result<Self> {
-        let n = capacity.checked_mul(KV_WIDTH).context("KV size overflow")?;
+impl<const QUERIES: usize, const KV: usize> AttentionCache<QUERIES, KV> {
+    const STRIDE: usize = KV * HEAD_DIM;
+    pub(crate) fn new(capacity: usize) -> Result<Self> {
+        let n = capacity
+            .checked_mul(Self::STRIDE)
+            .context("KV size overflow")?;
         Ok(Self {
+            filled: 0,
             keys: zeros(n)?,
             values: zeros(n)?,
         })
     }
 
-    fn append(&mut self, position: usize, q: &[f32], k: &[f32], v: &[f32]) -> Result<Vec<f32>> {
+    pub(crate) fn append(
+        &mut self,
+        position: usize,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+    ) -> Result<Vec<f32>> {
         ensure!(
-            position < self.keys.len() / KV_WIDTH && k.len() == KV_WIDTH && v.len() == KV_WIDTH,
+            self.filled == position
+                && q.len() == QUERIES * HEAD_DIM
+                && position < self.keys.len() / Self::STRIDE
+                && k.len() == Self::STRIDE
+                && v.len() == Self::STRIDE,
             "invalid Nemotron attention append"
         );
-        let start = position * KV_WIDTH;
-        let end = start + KV_WIDTH;
+        let start = position * Self::STRIDE;
+        let end = start + Self::STRIDE;
         self.keys[start..end].copy_from_slice(k);
         self.values[start..end].copy_from_slice(v);
-        let mut output = vec![0.; QUERY_HEADS * HEAD_DIM];
-        // Nano's attention has no position transform. The earlier tokens
-        // participate through the causal cache and the intervening SSM layers.
+        let mut output = vec![0.; QUERIES * HEAD_DIM];
+        // The recurrent layers and causal history carry sequence order.
         Cpu.incremental_causal_attention(
             &mut output,
             q,
@@ -131,37 +148,54 @@ impl Kv {
                 n_query_positions: 1,
                 query_start: position,
                 n_kv_positions: position + 1,
-                n_heads: QUERY_HEADS,
-                n_kv_heads: KV_HEADS,
+                n_heads: QUERIES,
+                n_kv_heads: KV,
                 head_dim: HEAD_DIM,
                 scale: 1.0 / (HEAD_DIM as f32).sqrt(),
             },
         )?;
         finite(&output)?;
+        self.filled += 1;
         Ok(output)
     }
 }
 
-struct Run<'a> {
-    weights: &'a dyn WeightSource,
-    control: &'a mut dyn FnMut() -> Result<()>,
+pub(crate) struct Run<'a> {
+    pub(crate) source: &'a dyn WeightSource,
+    pub(crate) control: &'a mut dyn FnMut() -> Result<()>,
+    pub(crate) limits: ReadLimits,
 }
 
 impl Run<'_> {
-    fn parameter(&mut self, t: &GgufTensor) -> Result<Vec<f32>> {
+    pub(crate) fn vector(&mut self, t: &GgufTensor) -> Result<Vec<f32>> {
         (self.control)()?;
-        weights::f32_tensor(t, self.weights, LIMITS)
+        weights::f32_tensor(t, self.source, self.limits)
     }
 
-    fn linear(&mut self, t: &GgufTensor, x: &[f32]) -> Result<Vec<f32>> {
-        weights::matvec(t, self.weights, &Cpu, x, LIMITS, self.control)
+    pub(crate) fn linear(&mut self, t: &GgufTensor, x: &[f32]) -> Result<Vec<f32>> {
+        weights::matvec(t, self.source, &Cpu, x, self.limits, self.control)
     }
 
-    fn normalized(&mut self, t: &GgufTensor, x: &[f32]) -> Result<Vec<f32>> {
-        let mut y = vec![0.; WIDTH];
-        Cpu.rmsnorm(&mut y, x, Some(&self.parameter(t)?), EPS)?;
+    pub(crate) fn normalized(&mut self, t: &GgufTensor, x: &[f32]) -> Result<Vec<f32>> {
+        let mut y = vec![0.; x.len()];
+        Cpu.rmsnorm(&mut y, x, Some(&self.vector(t)?), EPS)?;
         finite(&y)?;
         Ok(y)
+    }
+
+    pub(crate) fn attend<const QUERIES: usize, const KV: usize>(
+        &mut self,
+        w: &Attention,
+        cache: &mut AttentionCache<QUERIES, KV>,
+        position: usize,
+        x: &[f32],
+    ) -> Result<Vec<f32>> {
+        let q = self.linear(&w.q, x)?;
+        let k = self.linear(&w.k, x)?;
+        let v = self.linear(&w.v, x)?;
+        (self.control)()?;
+        let y = cache.append(position, &q, &k, &v)?;
+        self.linear(&w.out, &y)
     }
 
     fn step(
@@ -181,14 +215,7 @@ impl Run<'_> {
                 }
                 self.linear(down, &features)?
             }
-            (Mixer::Attention(w), State::Attention(s)) => {
-                let q = self.linear(&w.query, &x)?;
-                let k = self.linear(&w.key, &x)?;
-                let v = self.linear(&w.value, &x)?;
-                (self.control)()?;
-                let y = s.append(position, &q, &k, &v)?;
-                self.linear(&w.output, &y)?
-            }
+            (Mixer::Attention(w), State::Attention(s)) => self.attend(w, s, position, &x)?,
             _ => anyhow::bail!("Nemotron sequence state does not match the bound block"),
         };
         Cpu.add_in_place(hidden, &update)?;
@@ -196,7 +223,7 @@ impl Run<'_> {
     }
 }
 
-fn positions(prompt: usize, output: usize) -> Result<usize> {
+pub(crate) fn positions(prompt: usize, output: usize) -> Result<usize> {
     ensure!(
         prompt > 0 && output > 0,
         "Nemotron requires a prompt and a positive output limit"
@@ -211,7 +238,7 @@ fn forecast(capacity: usize) -> u64 {
     // Fixed profile, at most CONTEXT positions. Include a packed tile, decoded
     // tile, simultaneous projections, logits, recurrent scratch, per-layer
     // descriptors and allocator slack. One score vector grows with the context.
-    let fixed = 21 * ssm::STATE_FLOATS as u64 * 4
+    let fixed = 21 * ssm::MambaState::STATE_FLOATS as u64 * 4
         + Cpu::MATVEC_SCRATCH_BYTES
         + (LIMITS.encoded_bytes + LIMITS.decoded_bytes + 4 * VOCAB + (2 << 20)) as u64;
     // One F32 attention score and both input and generated token ID storage.
@@ -219,7 +246,7 @@ fn forecast(capacity: usize) -> u64 {
     fixed + capacity as u64 * per_position
 }
 
-fn winner(scores: &[f32]) -> Result<u32> {
+pub(crate) fn winner(scores: &[f32]) -> Result<u32> {
     ensure!(scores.len() == VOCAB, "invalid Nemotron vocabulary row");
     finite(scores)?;
     let mut best = 0;
@@ -332,7 +359,11 @@ impl NanoModel {
                 Mixer::Dense { .. } => State::Dense,
             });
         }
-        let mut run = Run { weights, control };
+        let mut run = Run {
+            source: weights,
+            control,
+            limits: LIMITS,
+        };
         let mut generated = Vec::with_capacity(max_new_tokens);
         for pos in 0..capacity {
             (run.control)()?;

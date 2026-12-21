@@ -1,4 +1,4 @@
-//! Single-position Mamba2 update for the dense Nano profile.
+//! Single-position Mamba2 update shared by Nano and Super.
 
 use anyhow::{ensure, Result};
 use beholdd_backend::{cpu::Cpu, Device};
@@ -6,26 +6,26 @@ use beholdd_backend::{cpu::Cpu, Device};
 use super::{finite, zeros, Run, Ssm, EPS};
 
 const GROUPS: usize = 8;
-const HEADS: usize = 96;
-const WIDTH: usize = 80;
 const STATE: usize = 128;
-const INNER: usize = HEADS * WIDTH;
-const CONVOLVED: usize = INNER + 2 * GROUPS * STATE;
-const GROUP_WIDTH: usize = INNER / GROUPS;
-pub(super) const STATE_FLOATS: usize = INNER * STATE + 3 * CONVOLVED;
+pub(super) type MambaState = Recurrent<96, 80>;
 
-pub(super) struct MambaState {
+pub(crate) struct Recurrent<const HEADS: usize, const WIDTH: usize> {
     // Each input channel has three preceding samples, oldest first.
     history: Vec<f32>,
     // [head][coordinate in head][state coordinate]
     memory: Vec<f32>,
 }
 
-impl MambaState {
-    pub(super) fn new() -> Result<Self> {
+impl<const HEADS: usize, const WIDTH: usize> Recurrent<HEADS, WIDTH> {
+    const INNER: usize = HEADS * WIDTH;
+    const CONVOLVED: usize = Self::INNER + 2 * GROUPS * STATE;
+    const GROUP_WIDTH: usize = Self::INNER / GROUPS;
+    pub(crate) const STATE_FLOATS: usize = Self::INNER * STATE + 3 * Self::CONVOLVED;
+
+    pub(crate) fn new() -> Result<Self> {
         Ok(Self {
-            history: zeros(3 * CONVOLVED)?,
-            memory: zeros(INNER * STATE)?,
+            history: zeros(3 * Self::CONVOLVED)?,
+            memory: zeros(Self::INNER * STATE)?,
         })
     }
 }
@@ -65,7 +65,7 @@ struct Dynamics<'a> {
     norm: &'a [f32],
 }
 
-impl MambaState {
+impl<const HEADS: usize, const WIDTH: usize> Recurrent<HEADS, WIDTH> {
     fn advance(
         &mut self,
         gate: &[f32],
@@ -74,24 +74,24 @@ impl MambaState {
         dynamics: Dynamics<'_>,
         control: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Vec<f32>> {
-        let (x, bc) = xbc.split_at(INNER);
+        let (x, bc) = xbc.split_at(Self::INNER);
         let (b, c) = bc.split_at(GROUPS * STATE);
-        let mut gated = vec![0.; INNER];
-        let mut out = vec![0.; INNER];
+        let mut gated = vec![0.; Self::INNER];
+        let mut out = vec![0.; Self::INNER];
         for group in 0..GROUPS {
             control()?;
-            let first = group * GROUP_WIDTH;
-            let channels = first..first + GROUP_WIDTH;
+            let first = group * Self::GROUP_WIDTH;
+            let channels = first..first + Self::GROUP_WIDTH;
             let part = group * STATE..(group + 1) * STATE;
             let bg = &b[part.clone()];
             let cg = &c[part];
-            // Twelve contiguous heads share one B vector and one C vector.
+            // Contiguous heads share one B vector and one C vector.
             for head in first / WIDTH..channels.end / WIDTH {
                 let delta = softplus(dt[head] + dynamics.dt_bias[head]);
                 // The GGUF stores A = -exp(A_log), already transformed.
                 let rate = dynamics.a[head];
                 ensure!(
-                    delta.is_finite() && rate <= 0.,
+                    delta.is_finite() && rate.is_finite() && rate <= 0.,
                     "invalid Nemotron SSM time step or rate"
                 );
                 let decay = (rate * delta).exp();
@@ -101,7 +101,7 @@ impl MambaState {
                     gated[channel] = (y + dynamics.d[head] * x[channel]) * silu(gate[channel]);
                 }
             }
-            // Apply SiLU(z) before RMS normalization, independently per 960-wide group.
+            // Apply SiLU(z) before RMS normalization, independently per group.
             Cpu.rmsnorm(
                 &mut out[channels.clone()],
                 &gated[channels.clone()],
@@ -115,12 +115,23 @@ impl MambaState {
 }
 
 impl Run<'_> {
-    pub(super) fn mamba(&mut self, w: &Ssm, state: &mut MambaState, x: &[f32]) -> Result<Vec<f32>> {
+    pub(crate) fn mamba<const HEADS: usize, const WIDTH: usize>(
+        &mut self,
+        w: &Ssm,
+        state: &mut Recurrent<HEADS, WIDTH>,
+        x: &[f32],
+    ) -> Result<Vec<f32>> {
         let mut packed = self.linear(&w.input, x)?;
-        let (gate, rest) = packed.split_at_mut(INNER);
-        let (xbc, dt) = rest.split_at_mut(CONVOLVED);
-        let kernel = self.parameter(&w.convolution)?;
-        let bias = self.parameter(&w.bias)?;
+        let inner = Recurrent::<HEADS, WIDTH>::INNER;
+        let channels = Recurrent::<HEADS, WIDTH>::CONVOLVED;
+        ensure!(
+            packed.len() == inner + channels + HEADS,
+            "invalid Nemotron Mamba2 projection"
+        );
+        let (gate, rest) = packed.split_at_mut(inner);
+        let (xbc, dt) = rest.split_at_mut(channels);
+        let kernel = self.vector(&w.conv)?;
+        let bias = self.vector(&w.bias)?;
         for (i, value) in xbc.iter_mut().enumerate() {
             *value = convolve(
                 &mut state.history[i * 3..(i + 1) * 3],
@@ -135,20 +146,24 @@ impl Run<'_> {
             xbc,
             dt,
             Dynamics {
-                a: &self.parameter(&w.a)?,
-                d: &self.parameter(&w.d)?,
-                dt_bias: &self.parameter(&w.dt_bias)?,
-                norm: &self.parameter(&w.norm)?,
+                a: &self.vector(&w.a)?,
+                d: &self.vector(&w.d)?,
+                dt_bias: &self.vector(&w.dt)?,
+                norm: &self.vector(&w.norm)?,
             },
             self.control,
         )?;
-        self.linear(&w.output, &y)
+        self.linear(&w.out, &y)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    const HEADS: usize = 96;
+    const INNER: usize = MambaState::INNER;
+    const CONVOLVED: usize = MambaState::CONVOLVED;
+    const GROUP_WIDTH: usize = MambaState::GROUP_WIDTH;
 
     #[test]
     fn asymmetric_convolution_retains_three_unactivated_samples() {

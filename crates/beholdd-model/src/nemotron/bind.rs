@@ -140,19 +140,19 @@ impl NanoModel {
             let mixer = match kind {
                 b'M' => Mixer::Recurrent(Box::new(Ssm {
                     input: w("ssm_in.weight", Q8, &[3136, 17504])?,
-                    convolution: w("ssm_conv1d.weight", F32, &[4, 9728])?,
+                    conv: w("ssm_conv1d.weight", F32, &[4, 9728])?,
                     bias: w("ssm_conv1d.bias", F32, &[9728])?,
-                    dt_bias: w("ssm_dt.bias", F32, &[96])?,
+                    dt: w("ssm_dt.bias", F32, &[96])?,
                     a: w("ssm_a", F32, &[1, 96])?,
                     d: w("ssm_d", F32, &[1, 96])?,
                     norm: w("ssm_norm.weight", F32, &[960, 8])?,
-                    output: w("ssm_out.weight", Q8, &[7680, 3136])?,
+                    out: w("ssm_out.weight", Q8, &[7680, 3136])?,
                 })),
                 b'*' => Mixer::Attention(Box::new(Attention {
-                    query: w("attn_q.weight", Q8, &[3136, 5120])?,
-                    key: w("attn_k.weight", Q8, &[3136, 1024])?,
-                    value: w("attn_v.weight", Q8, &[3136, 1024])?,
-                    output: w("attn_output.weight", Q8, &[5120, 3136])?,
+                    q: w("attn_q.weight", Q8, &[3136, 5120])?,
+                    k: w("attn_k.weight", Q8, &[3136, 1024])?,
+                    v: w("attn_v.weight", Q8, &[3136, 1024])?,
+                    out: w("attn_output.weight", Q8, &[5120, 3136])?,
                 })),
                 b'-' => Mixer::Dense {
                     up: w("ffn_up.weight", Q8, &[3136, 12544])?,
