@@ -15,7 +15,7 @@ are maintained by [Rust](https://github.com/rust-lang/docker-rust),
 [Node.js](https://github.com/nodejs/docker-node).
 
 The CPU and HAG CLIs are built with `--no-default-features`. They contain
-native GGUF inference only. To run the optional Python-backed tasks, build
+native GGUF inference and a restricted CPU decoder for [Demiurge](demiurge.md). To run the optional Python-backed tasks, build
 from source with the default `managed-workers` feature. Those tasks have
 separate installation, checkpoint and resource requirements.
 

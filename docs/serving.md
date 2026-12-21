@@ -73,11 +73,11 @@ requires a future global reservation scheduler.
 
 Configuration is strict YAML. Unknown fields, duplicate model IDs, invalid enum values,
 inconsistent prefetch limits, and resident configurations with nonzero streaming caches
-are rejected. The standalone CPU and HAG executables accept native GGUF models only. They
+are rejected. The standalone CPU and HAG executables accept GGUF and native [Demiurge](demiurge.md) entries under `models`. They
 reject the `byte_models`, `image`, `video` and `audio` fields, even when empty.
 A source build with the default `managed-workers` feature enables those sections
 and the corresponding media endpoints. Their setup is documented separately in the [project overview](../README.md#moving-off-the-legacy-server).
-The GGUF root fields are:
+The native configuration uses these root fields.
 
 | field | required/default | meaning |
 |---|---|---|
@@ -90,7 +90,8 @@ Each `models` entry accepts exactly these fields:
 | field | required/default | meaning |
 |---|---|---|
 | `id` | required | Stable string used by the API and embedded requests. IDs must be unique, nonempty, and have no surrounding whitespace. |
-| `path` | required | Only GGUF file, or first shard of a split GGUF. Relative paths resolve beside the YAML file. |
+| `path` | required | GGUF file, first shard of a split GGUF, or the pinned Demiurge checkpoint. Relative paths resolve beside the YAML file. |
+| `demiurge` | optional | Select [native byte completion](demiurge.md#standalone-cpu-serving). Requires `display_name`, `sha256`, CPU, resident weights, exact fit and no prefetch. |
 | `task` | default `completion` | Select `embedding` for the Nomic v1.5 F16 encoder. This task requires CPU, resident weights, exact fit, zero streaming caches and no prefetch. |
 | `execution_backend` | default `cpu` | `cpu` or explicit experimental `hag`; HAG requires Linux and the `hag-native` build feature. |
 | `hag` | absent | Required only for HAG: strict object with absolute `device: /dev/dri/renderD<number>`, positive `memory_budget_bytes` for GPU allocation, and optional `context_capacity` from 1 through 16384 (default 2048 evaluated positions). CPU entries reject this object. |
@@ -237,7 +238,9 @@ logits and tensors. See the [C64 qualification record](hag-backend.md#context-aw
 For bounded HAG diagnostics, exact `HAG_SERVING_PHASES=1` additionally emits
 `HAG_SERVING_PHASE` JSON lines to stderr. These identify generation admission,
 cold metadata and preparation boundaries, session reset, prefill and decode,
-plus completed-position progress at the first position and every 64 positions.
+plus progress at the first completed position, every 64 positions through
+2,048 and every 256 positions thereafter through 16,384. This leaves room
+for cleanup and terminal records in a full-length request.
 Each line has a process ID, independent request sequence, Unix microseconds,
 elapsed monotonic microseconds and a completed-position count. No prompt,
 model path, token ID, logits or tensor content is recorded. The option is off

@@ -34,7 +34,7 @@ cargo build -p beholdd-cli --release --locked --no-default-features
 This standalone build excludes Python and media workers. Add
 `--features hag-native` to include experimental HAG for explicitly configured
 models. Omitting `--no-default-features` preserves the source build's
-`managed-workers` feature for deployments with byte, image, video or audio
+`managed-workers` feature for deployments with legacy byte workers, image, video or audio
 sections. An isolated build of `beholdd-embed` supports the same feature choice.
 
 Before requesting inference, obtain a supported checkpoint under its own license
@@ -43,6 +43,9 @@ appropriate memory budget. For a smaller bring-up fixture, use
 [config.dev.example.yaml](config.dev.example.yaml) with Qwen3-0.6B Q8_0.
 For text generation and embeddings on one listener, use
 [config.embedding.example.yaml](config.embedding.example.yaml).
+For native [Demiurge byte completion](docs/demiurge.md), use
+[config.demiurge.example.yaml](config.demiurge.example.yaml) and the original
+hash-pinned checkpoint. The Rust reader and decoder run entirely on CPU.
 Relative checkpoint paths resolve beside the
 configuration file. Weights are not included or downloaded automatically.
 
@@ -76,7 +79,7 @@ Verify a completion or embedding and the observed `loaded` state before retiring
 GGUF generation and embeddings use Beholdd's tokenizers, forward passes and native kernels.
 Both run without a llama.cpp executable or linked llama library. GGUF is the
 input format. The source tree retains historical reference comparisons and
-[attribution for IQ codebook data](crates/beholdd-kernel/src/iquant_tables.rs). The optional [byte](docs/demiurge.md), [image](docs/image-generation.md),
+[attribution for IQ codebook data](crates/beholdd-kernel/src/iquant_tables.rs). The optional [legacy byte worker](docs/demiurge.md), [image](docs/image-generation.md),
 [video](docs/wan-video.md) and [audio](docs/audio-generation.md) workers have
 separate dependencies. Vision-language generation and other embedding
 architectures remain outside the native text build.
@@ -90,8 +93,8 @@ before moving traffic. A legacy backend name alone cannot select native HAG.
 
 | Area | Status |
 | --- | --- |
-| Native CPU serving | Dense `qwen3`, routed `qwen3moe`, and Nomic Embed Text v1.5 F16 GGUF |
-| Storage formats | Checked GGUF and Safetensors readers; serving currently requires GGUF |
+| Native CPU serving | Dense `qwen3`, routed `qwen3moe`, Nomic Embed Text v1.5 F16 and grouped Demiurge byte generation |
+| Storage formats | Serving accepts GGUF and pinned Demiurge `.pt` files. Safetensors reader available separately |
 | Memory policy | Explicit budgets, resident or streamed weights, cgroup-aware admission, storage checks |
 | HTTP API | Health, capability discovery, model list/unload, embeddings, raw and chat completions, SSE |
 | Embedded API | The same native runtime without an HTTP listener |
