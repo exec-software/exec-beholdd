@@ -15,6 +15,20 @@ pub(crate) struct PinnedRows {
 }
 
 impl PinnedRows {
+    /// The first command also checks the prepared weight owner against
+    /// the activation views before any submission or streamed suffix read.
+    pub(super) fn tiles_for(&self, plan: &PackedRowPlan) -> Result<&[PreparedWeight]> {
+        ensure!(
+            self.locator == plan.locator
+                && self.kind == plan.kind
+                && self.rows == plan.rows
+                && self.cols == plan.cols
+                && self.tile_rows == plan.tile_rows,
+            "pinned weights belong to another matrix or tile layout"
+        );
+        Ok(&self.tiles)
+    }
+
     /// Payload for the cache object and its pre-reserved handle array, plus an
     /// allocation allowance. Device payloads and backend ownership metadata
     /// are charged independently by the caller.
@@ -88,32 +102,14 @@ impl PackedRowPlan {
         chunk_stats: &mut ChunkStreamStats,
         control: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
-        ensure!(
-            pinned.locator == self.locator
-                && pinned.kind == self.kind
-                && pinned.rows == self.rows
-                && pinned.cols == self.cols
-                && pinned.tile_rows == self.tile_rows,
-            "pinned weights belong to another matrix or tile layout"
-        );
-        ensure!(
-            inputs
-                .iter()
-                .chain(outputs)
-                .all(|view| device.owns_view(view)),
-            "pinned projection activation belongs to another device"
-        );
-        // All prepared handles came from one device. The first recorded
-        // command checks its owner against these views before any submission
-        // or suffix read. Empty prefixes have no device handles to validate.
         self.execute_chunk(
             device,
             source,
             0..self.rows,
-            &pinned.tiles,
+            Some(pinned),
             inputs,
             outputs,
-            mode,
+            ChunkMode::Serial(mode),
             stats,
             chunk_stats,
             control,
