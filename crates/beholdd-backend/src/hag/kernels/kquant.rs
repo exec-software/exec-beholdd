@@ -1,9 +1,9 @@
 //! Independent packed K-quant prototype contract and hardware-free arithmetic.
 //!
 //! Four dispatchable ISA sources assemble to the exact embedded words below.
-//! The Q5_K matvec is a test-only candidate for Qwen3-VL. It is intentionally
-//! absent from KQuantKind and cannot be selected by any device profile.
-//! They are selected only by the explicit Qwen35 operator-probe profile. Assembly
+//! Only the explicit Qwen35 operator-probe profile selects these programs.
+//! Q5_K and IQ4_XS matvec candidates for Qwen3-VL are test-only. They are
+//! absent from KQuantKind and cannot be selected by any device profile. Assembly
 //! verification establishes source/byte agreement, not GPU numerical or serving
 //! qualification; those require separate supervised hardware gates.
 //!
@@ -164,10 +164,42 @@ mod tests {
     use super::*;
 
     const Q4_MATVEC: &str = include_str!("q4_k_matvec_gfx1151.s");
+    const IQ4_MATVEC: &str = include_str!("iq4_xs_matvec_gfx1151.s");
     const Q5_MATVEC: &str = include_str!("q5_k_matvec_gfx1151.s");
     const Q6_MATVEC: &str = include_str!("q6_k_matvec_gfx1151.s");
     const Q4_ROW: &str = include_str!("q4_k_row_gfx1151.s");
     const Q6_ROW: &str = include_str!("q6_k_row_gfx1151.s");
+
+    // Test-only gfx1151 wave64 IQ4_XS. Padded .text SHA-256
+    // b4919f5211a29ee2338b829a2dbf1a36661198f1826738a83f55b89e601cd224
+    const IQ4_XS_CODE: &[u32] = &[
+        0xb0802006, 0xbf08bf0e, 0xbfa20093, 0xbf06800c, 0xbfa20091, 0xbf08ff0c, 0x00004400,
+        0xbfa2008e, 0x8b0fff0c, 0x000000ff, 0xbf06800f, 0xbfa1008a, 0xbf06800d, 0xbfa20088,
+        0xbf08ff0d, 0x00001000, 0xbfa20085, 0x8519880c, 0x9619ff19, 0x00000088, 0x960f0d19,
+        0xbf060f02, 0xbfa1007f, 0x8418820c, 0xbf061806, 0xbfa1007c, 0x840f820d, 0xbf060f0a,
+        0xbfa10079, 0x360000ff, 0x000003ff, 0xbf800007, 0xd6460000, 0x04010c0e, 0xbf800007,
+        0x7c98000d, 0xbf800007, 0x8bfe6a7e, 0xbf800007, 0xbfa5006e, 0xd72c0001, 0x00020019,
+        0xbf800007, 0x30040082, 0xbf800007, 0x7e060280, 0xbe8f0080, 0xbe910080, 0xbe9a00ff,
+        0xbfad9881, 0xbe9b00ff, 0xf6eaddcf, 0xbe9c00ff, 0x26190d01, 0xbe9d00ff, 0x71594535,
+        0xbe920080, 0x85148112, 0x80140f14, 0x8b158112, 0x84158215, 0x84168112, 0xe0480000,
+        0x0f400601, 0xe0480002, 0x0f400001, 0xe0400004, 0x14400401, 0xbf8903f7, 0x32000016,
+        0xbf800007, 0x36000083, 0xbf800007, 0x30000084, 0xbf800007, 0x32080815, 0xbf800007,
+        0x3608088f, 0xbf800007, 0x38080900, 0xbf800007, 0x4a0808ff, 0xffffffe0, 0xbf800007,
+        0x7e080b04, 0xbf800007, 0x7e0c1706, 0xbf800007, 0x100c0906, 0xbf800007, 0x84148412,
+        0x80140f14, 0xbe950080, 0xbe930080, 0x80161314, 0xe0400008, 0x16400401, 0xe0500000,
+        0x11010500, 0xbf8903f7, 0x32080815, 0xbf800007, 0x3608088f, 0xbf800007, 0x7e0e021a,
+        0xbf800007, 0x7c9c0883, 0xbf800007, 0x020e0e1b, 0xbf800007, 0x7c9c0887, 0xbf800007,
+        0x020e0e1c, 0xbf800007, 0x7c9c088b, 0xbf800007, 0x020e0e1d, 0xbf800007, 0x36080883,
+        0xbf800007, 0x30080883, 0xbf800007, 0xd6110004, 0x02220907, 0xbf800007, 0x7e080b04,
+        0xbf800007, 0x10080906, 0xbf800007, 0x10080b04, 0xbf800007, 0x06060903, 0xbf800007,
+        0x80118411, 0x80138113, 0xbf0a9013, 0xbfa2ffd5, 0x80158415, 0xbf0a8815, 0xbfa2ffd1,
+        0x80128112, 0xbf0a8812, 0xbfa2ffaa, 0x800fff0f, 0x00000088, 0xbf0a1811, 0xbfa2ffa5,
+        0xe0680000, 0x80420302, 0xbc7c0000, 0xbfb60003, 0xbfb00000,
+    ];
+
+    fn iq4_program() -> Vec<u8> {
+        super::super::padded_shader(IQ4_XS_CODE)
+    }
 
     // Test-only gfx1151 wave64 candidate. 162 instruction words plus 64
     // fetch-padding words. Padded .text SHA-256
@@ -517,16 +549,98 @@ mod tests {
         }
     }
 
+    // Same four signed byte banks as the shader's SGPRs. The CPU decoder
+    // indexes a 16-element table and expands both nibbles together instead.
+    const IQ4_BANKS: [u32; 4] = [0xbfad9881, 0xf6eaddcf, 0x26190d01, 0x71594535];
+
+    fn iq4_code(i: u8) -> i8 {
+        let mut bank = IQ4_BANKS[0];
+        for (last, word) in [3, 7, 11].into_iter().zip(&IQ4_BANKS[1..]) {
+            if i > last {
+                bank = *word;
+            }
+        }
+        (bank >> ((i & 3) << 3)) as i8
+    }
+
+    fn iq4_row(raw: &[u8], input: &[f32]) -> f32 {
+        assert_eq!(raw.len(), input.len() / 256 * 136);
+        let mut sum = 0.0_f32;
+        for (block, x) in raw.chunks_exact(136).zip(input.chunks_exact(256)) {
+            for group in 0..8 {
+                let high = (block[2 + group / 4] >> ((group & 3) * 2)) & 3;
+                let low = (block[4 + group / 2] >> ((group & 1) * 4)) & 15;
+                let scale = half(block) * (i32::from(high * 16 + low) - 32) as f32;
+                for plane in 0..2 {
+                    for col in 0..16 {
+                        let code = (block[8 + 16 * group + col] >> (plane * 4)) & 15;
+                        let weight = scale * f32::from(iq4_code(code));
+                        sum += weight * x[group * 32 + plane * 16 + col];
+                    }
+                }
+            }
+        }
+        sum
+    }
+
+    #[test]
+    fn iq4_candidate_covers_signed_scales_codebook_and_both_nibbles() {
+        use beholdd_kernel::iquant::iq4_xs;
+        for (i, word) in IQ4_BANKS.iter().enumerate() {
+            assert!(IQ4_MATVEC.contains(&format!("s_mov_b32 s{}, 0x{word:08x}", i + 26)));
+        }
+        for (code, expected) in iq4_xs::codebook().iter().enumerate() {
+            assert_eq!(iq4_code(code as u8), *expected);
+        }
+        let x: Vec<_> = (0..512)
+            .map(|i| ((i * 37) % 179) as f32 / 73.0 - 1.0)
+            .collect();
+        for variant in 0..64_u8 {
+            let mut raw = [0u8; 272];
+            for (idx, block) in raw.chunks_exact_mut(136).enumerate() {
+                block[..2].copy_from_slice(&[0x3155_u16, 0xbbee][idx].to_le_bytes());
+                for group in 0..8 {
+                    let value = (variant + (group * 11 + idx) as u8) & 63;
+                    block[2 + group / 4] |= (value >> 4) << (group % 4 * 2);
+                    block[4 + group / 2] |= (value & 15) << (group % 2 * 4);
+                    for col in 0..16 {
+                        let low = (value + col as u8) & 15;
+                        block[8 + 16 * group + col] = low | (((low * 7 + 9) & 15) << 4);
+                    }
+                }
+            }
+            assert_eq!(iq4_row(&raw, &x).to_bits(), iq4_xs::dot(&raw, &x).to_bits());
+        }
+    }
+
     #[test]
     #[ignore = "requires the pinned local 8B Qwen3-VL language GGUF, CPU only"]
     fn real_qwen3vl_q5_candidate_matches_first_wave_tail_and_last_row() -> anyhow::Result<()> {
         use beholdd_kernel::kquant::q5_k;
+        check_candidate(13, 25, 176, q5_k::BYTES, q5_row, q5_k::dot)
+    }
+
+    #[test]
+    #[ignore = "requires the pinned local 8B Qwen3-VL language GGUF, CPU only"]
+    fn real_qwen3vl_iq4_candidate_matches_first_wave_tail_and_last_row() -> anyhow::Result<()> {
+        use beholdd_kernel::iquant::iq4_xs;
+        check_candidate(23, 20, 136, iq4_xs::BLOCK_BYTES, iq4_row, iq4_xs::dot)
+    }
+
+    fn check_candidate(
+        kind: u32,
+        matrices: usize,
+        packed_block: u64,
+        reference_block: usize,
+        project: fn(&[u8], &[f32]) -> f32,
+        dot: fn(&[u8], &[f32]) -> f32,
+    ) -> anyhow::Result<()> {
         let gguf = beholdd_format::Gguf::open_single(std::env::var("BEHOLDD_QWEN3_VL_MODEL")?)?;
         assert_eq!(gguf.arch(), Some("qwen3vl"));
         let mut checked = 0;
         for name in gguf.names() {
             let tensor = gguf.get(name).unwrap();
-            if tensor.kind().0 != 13 {
+            if tensor.kind().0 != kind {
                 continue;
             }
             let &[cols, rows] = tensor.dims() else {
@@ -534,7 +648,7 @@ mod tests {
             };
             assert!(matches!(cols, 4096 | 12288));
             assert!(matches!(rows, 1024 | 4096 | 12288));
-            let stride = cols / 256 * 176;
+            let stride = cols / 256 * packed_block;
             assert_eq!(tensor.nbytes(), rows * stride);
             let x: Vec<_> = (0..cols)
                 .map(|i| ((i * 29 % 173) as f32 - 86.) / 37.)
@@ -550,25 +664,25 @@ mod tests {
                 )?;
                 for (lane, row) in tile.chunks_exact(stride as usize).enumerate() {
                     let i = base + lane as u64;
-                    let mut direct = vec![0; q5_k::BYTES * (cols as usize / q5_k::ELEMS)];
+                    let mut direct = vec![0; reference_block * (cols as usize / 256)];
                     let first = i * direct.len() as u64;
                     gguf.read_tensor_slice_into(
                         tensor,
                         first..first + direct.len() as u64,
                         &mut direct,
                     )?;
-                    let actual = q5_row(row, &x);
+                    let actual = project(row, &x);
                     assert!(actual.is_finite());
                     assert_eq!(
                         actual.to_bits(),
-                        q5_k::dot(&direct, &x).to_bits(),
+                        dot(&direct, &x).to_bits(),
                         "{name} row {i}"
                     );
                     checked += 1;
                 }
             }
         }
-        assert_eq!(checked, 25 * 66);
+        assert_eq!(checked, matrices * 66);
         Ok(())
     }
 
@@ -577,6 +691,7 @@ mod tests {
         for (source, rows, maximum) in [
             (Q4_MATVEC, false, 17408),
             (Q5_MATVEC, false, 17408),
+            (IQ4_MATVEC, false, 17408),
             (Q6_MATVEC, false, 17408),
             (Q4_ROW, true, 5120),
             (Q6_ROW, true, 5120),
@@ -595,7 +710,7 @@ mod tests {
             }
             assert!(code.contains(if rows {
                 "s_cmp_eq_u32 s6, 4"
-            } else if source == Q4_MATVEC || source == Q5_MATVEC {
+            } else if source != Q6_MATVEC {
                 "s_cmp_eq_u32 s6, s24"
             } else {
                 "s_cmp_eq_u32 s6, s28"
@@ -627,6 +742,7 @@ mod tests {
         for (bytes, expected) in [
             (KQuantKind::Q4K.matvec_bytes(), 856),
             (q5_program(), 904),
+            (iq4_program(), 864),
             (KQuantKind::Q6K.matvec_bytes(), 788),
             (KQuantKind::Q4K.row_decode_bytes(), 788),
             (KQuantKind::Q6K.row_decode_bytes(), 796),
@@ -688,6 +804,7 @@ mod tests {
         std::fs::create_dir(&scratch.0).unwrap();
         for (bytes, name, row, sgpr_bound) in [
             (q5_program(), "q5_k_matvec_gfx1151", false, 26),
+            (iq4_program(), "iq4_xs_matvec_gfx1151", false, 30),
             (
                 KQuantKind::Q4K.matvec_bytes(),
                 "q4_k_matvec_gfx1151",
@@ -797,7 +914,22 @@ mod tests {
                 assert!(text.find(check).unwrap() < first_load);
                 assert!(text.contains("v_add_f32_e32 v3, v3, v4"));
             }
-            if !name.starts_with("q6") {
+            if name.starts_with("iq4") {
+                assert_eq!(text.matches("v_cndmask_b32_e32").count(), 3);
+                for op in [
+                    "s_mul_i32 s25, s25, 0x88",
+                    "v_bfe_i32 v4, v7, v4, 8",
+                    "v_add_nc_u32_e32 v4, 0xffffffe0, v4",
+                    "v_cmp_ge_u32_e32 vcc, 3, v4",
+                    "v_cmp_ge_u32_e32 vcc, 7, v4",
+                    "v_cmp_ge_u32_e32 vcc, 11, v4",
+                ] {
+                    assert!(
+                        text.contains(op),
+                        "missing IQ4_XS bank or scale operation: {op}"
+                    );
+                }
+            } else if !name.starts_with("q6") {
                 assert!(
                     text.contains("v_sub_f32"),
                     "Q4_K/Q5_K must subtract decoded minimum"

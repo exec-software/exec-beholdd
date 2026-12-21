@@ -128,3 +128,29 @@ Hardware acceptance still requires guarded native dispatch against the CPU
 reference with partial waves, distinct rows and canaries. Keep the candidate
 out of serving until that comparison, resource accounting and lifecycle
 qualification pass.
+
+## IQ4_XS shader candidate
+
+The [IQ4_XS matvec](../crates/beholdd-backend/src/hag/kernels/iq4_xs_matvec_gfx1151.s)
+targets the other 20 language matrices. Like Q5_K it is compiled only
+for tests. Each 136-byte block contains one half-precision factor, eight
+six-bit scales biased by 32 and 128 bytes of nonlinear codes. The kernel
+selects a signed byte from four packed scalar registers using the four-bit
+index. It reads the low nibbles before the high nibbles to keep additions
+in column order. The table comes from the same
+[MIT-licensed values](../crates/beholdd-kernel/src/iquant_tables.rs)
+as the CPU decoder.
+
+The LLVM test above also checks this 864-byte program. The scalar test
+covers all 64 scale codes and 16 signed table values. To compare 66 rows
+from each real IQ4_XS matrix with the production CPU dot product, run
+
+```sh
+python3 tools/run_dev_guarded.py -- env BEHOLDD_QWEN3_VL_MODEL="$BEHOLDD_QWEN3_VL_MODEL" \
+  cargo test --locked -p beholdd-backend --features hag-native --lib \
+  real_qwen3vl_iq4_candidate -- --ignored
+```
+
+With both prototypes, every packed language matrix format has shader
+source. The current profile can still schedule only the original 209
+matrices. Neither prototype is registered for device dispatch.
