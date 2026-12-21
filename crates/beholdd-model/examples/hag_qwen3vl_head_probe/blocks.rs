@@ -10,10 +10,6 @@ use beholdd_model::{
 use scores::{Scores, Tolerance};
 use std::cell::Cell;
 
-const BLOCK_USAGE: &str = "usage: hag_qwen3vl_head_probe --cpu-blocks|--cpu-ffn TEXT PROJECTOR\n\
-    hag_qwen3vl_head_probe --native-blocks /dev/dri/renderDNNN TEXT PROJECTOR\n\
-    hag_qwen3vl_head_probe --native-ffn /dev/dri/renderDNNN TEXT PROJECTOR --atol A --rtol R\n\
-    Use absolute paths and finite tolerances in 0..=1.";
 const VL: NativeExecutionProfile = NativeExecutionProfile::Qwen3VlProbe;
 const CEILING: u64 = 4 * MIB;
 const PLAN: TextMemory = TextMemory {
@@ -121,11 +117,11 @@ fn inputs(args: &[OsString], trace: Option<&OsStr>) -> Result<Inputs> {
                 FeedForward::DeviceApprox(Tolerance::parse(atol, rtol)?),
             )
         }
-        _ => anyhow::bail!(BLOCK_USAGE),
+        _ => anyhow::bail!(USAGE),
     };
     ensure!(
         Path::new(text).is_absolute() && Path::new(projector).is_absolute(),
-        BLOCK_USAGE
+        USAGE
     );
     Ok(Inputs {
         native,

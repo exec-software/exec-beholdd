@@ -37,7 +37,11 @@ mod hag_qwen3vl_head_probe {
     };
     use serde_json::{json, Value};
 
-    const USAGE: &str = "usage: hag_qwen3vl_head_probe --native|--native-text /dev/dri/renderDNNN streamed|resident /absolute/TEXT.gguf /absolute/mmproj-F16.gguf";
+    const USAGE: &str = "usage: hag_qwen3vl_head_probe --native|--native-text /dev/dri/renderDNNN streamed|resident TEXT PROJECTOR\n\
+    hag_qwen3vl_head_probe --cpu-blocks|--cpu-ffn TEXT PROJECTOR\n\
+    hag_qwen3vl_head_probe --native-blocks /dev/dri/renderDNNN TEXT PROJECTOR\n\
+    hag_qwen3vl_head_probe --native-ffn /dev/dri/renderDNNN TEXT PROJECTOR --atol A --rtol R\n\
+    Use absolute paths and finite tolerances in 0..=1.";
     const PROFILE: NativeExecutionProfile = NativeExecutionProfile::Qwen35Probe;
     const MIB: u64 = 1 << 20;
     const ROWS: usize = 151_936;
