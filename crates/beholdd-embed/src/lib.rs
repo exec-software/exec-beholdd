@@ -102,6 +102,8 @@ impl<R: InferenceRuntime + ?Sized> EmbeddedRuntime<R> {
 impl EmbeddedRuntime<NativeRuntime> {
     /// Create an embedded native runtime from an already parsed configuration.
     pub fn from_config(config: RuntimeConfig) -> Result<Self> {
+        #[cfg(not(feature = "managed-workers"))]
+        config.validate_standalone()?;
         Ok(Self::new(Arc::new(NativeRuntime::new(config)?)))
     }
 
@@ -160,6 +162,23 @@ mod tests {
             prompt: "<|im_start|>user\nhello<|im_end|>".into(),
             max_new_tokens: 8,
         }
+    }
+
+    #[test]
+    fn embedded_encoder_uses_the_same_registry_and_validation_as_http() -> Result<()> {
+        let runtime = Embed::from_config(RuntimeConfig::from_yaml_str(include_str!(
+            "../../../config.embedding.example.yaml"
+        ))?)?;
+        let inputs = vec!["search_query: example".into()];
+        for (model, width, expected) in [
+            ("qwen3-0.6b", None, EmbeddingError::WrongTask),
+            ("nomic-embed", Some(0), EmbeddingError::InvalidDimensions),
+        ] {
+            let error = runtime.embed(model, &inputs, width).unwrap_err();
+            assert_eq!(error.downcast_ref::<EmbeddingError>(), Some(&expected));
+        }
+        assert!(runtime.models()?.iter().all(|model| !model.loaded));
+        Ok(())
     }
 
     #[test]
