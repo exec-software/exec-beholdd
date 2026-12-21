@@ -1,6 +1,8 @@
 //! Full text graph with resident activations and a private three-position KV
-//! cache. The CPU reference and both streamed vocabulary rows are mandatory.
+//! cache. Both schedules compare two complete vocabulary rows to the CPU reference.
 //! Only explicit native execution can request a non-bitwise score comparison.
+
+mod cached;
 
 use super::*;
 use beholdd_backend::{
@@ -38,8 +40,17 @@ pub(super) struct Inputs {
     pub(super) native: Option<Target>,
 }
 
-fn inputs(args: &[OsString], trace: Option<&OsStr>) -> Result<Inputs> {
-    parse_modes(args, trace, "--cpu-resident", "--native-resident")
+fn inputs(args: &[OsString], trace: Option<&OsStr>) -> Result<(Inputs, bool)> {
+    match args.first().and_then(|s| s.to_str()) {
+        Some("--cpu-cached" | "--native-cached") => Ok((
+            parse_modes(args, trace, "--cpu-cached", "--native-cached")?,
+            true,
+        )),
+        _ => Ok((
+            parse_modes(args, trace, "--cpu-resident", "--native-resident")?,
+            false,
+        )),
+    }
 }
 
 pub(super) fn parse_modes(
@@ -79,14 +90,23 @@ pub(super) fn parse_modes(
 // Pin the independent 36-layer fixture totals at preparation, after B2
 // prefill and after the single cached row. Only score rows and 256-byte
 // statuses are read back. No activation or cache payloads are transferred.
-fn schedule(plan: &ResidentPlan, charge: u64) -> Result<[NativeExecutionStats; 3]> {
+fn schedule(plan: &ResidentPlan, charge: u64, pinned: u64) -> Result<[NativeExecutionStats; 3]> {
+    // Pinning moves one read of each selected tile into preparation. The
+    // first score breaks even. The second score skips that payload once.
     pinned_stages(
         charge,
         MEMORY.tensor_bytes,
+        pinned,
         [
-            (0, 0, 0, 4_221_988, 0),
+            (0, 0, pinned, 4_221_988 + pinned, 0),
             (13_622, 25_899, 4_791_452_160, 4_816_546_416, 728_064),
-            (20_835, 39_233, 9_582_902_016, 9_618_813_832, 1_456_128),
+            (
+                20_835,
+                39_233,
+                9_582_902_016 - pinned,
+                9_618_813_832 - pinned,
+                1_456_128,
+            ),
         ],
         |n| plan.hag_expected(charge, PROMPT_IDS.len(), n),
     )
@@ -95,6 +115,7 @@ fn schedule(plan: &ResidentPlan, charge: u64) -> Result<[NativeExecutionStats; 3
 pub(super) fn pinned_stages(
     charge: u64,
     tensor_bytes: u64,
+    pinned: u64,
     totals: [(u64, u64, u64, u64, u64); STEPS + 1],
     planned: impl Fn(usize) -> Result<NativeExecutionStats>,
 ) -> Result<[NativeExecutionStats; STEPS + 1]> {
@@ -105,7 +126,8 @@ pub(super) fn pinned_stages(
             allocation_bytes: charge,
             tensor_live_bytes: tensor_bytes,
             tensor_peak_bytes: tensor_bytes,
-            weight_peak_bytes: if n == 0 { 0 } else { TILE },
+            weight_live_bytes: pinned,
+            weight_peak_bytes: pinned + if n == 0 { 0 } else { TILE },
             auxiliary_peak_bytes: if n == 0 { 0 } else { 16_388 },
             uploaded_weight_bytes: packed,
             host_write_bytes: writes,
@@ -160,6 +182,7 @@ pub(super) struct Comparison<'a> {
     pub(super) stop: u32,
     pub(super) working: u64,
     pub(super) prompt: &'a [u32],
+    pub(super) initial: ResidentStats,
     pub(super) expected: ResidentStats,
 }
 
@@ -177,7 +200,7 @@ impl Comparison<'_> {
             .plan
             .prepare(device, self.source, self.plan.memory(), check)?;
         ensure!(
-            prepared.stats() == ResidentStats::default(),
+            prepared.stats() == self.initial,
             "unexpected initial resident progress"
         );
         check_queue(0)?;
@@ -315,6 +338,7 @@ impl Comparison<'_> {
         check()?;
         let mut retired = stages[STEPS];
         retired.tensor_live_bytes = 0;
+        retired.weight_live_bytes = 0;
         let (mut report, counters) =
             with_queue(target, VL, config, ceiling, retired, |device, budget| {
                 self.execute(
@@ -404,7 +428,7 @@ pub(super) fn with_queue<T>(
 }
 
 pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
-    let opts = inputs(args, trace)?;
+    let (opts, cache_enabled) = inputs(args, trace)?;
     let start = Instant::now();
     let mut check = || -> Result<()> {
         ensure!(
@@ -435,16 +459,24 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
             && plan.memory() == MEMORY,
         "unexpected resident plan or checkpoint pair"
     );
+    let (plan, initial, ceiling) = if cache_enabled {
+        let (plan, initial) = cached::bind(plan, &language)?;
+        (plan, initial, cached::CEILING)
+    } else {
+        (plan, ResidentStats::default(), CEILING)
+    };
+    let pinned = initial.body.uploaded_bytes + initial.head.uploaded_bytes;
+    let pinned_tiles = initial.body.read_attempts + initial.head.read_attempts;
     let (config, footprint) = plan.hag_requirements()?;
     let charge = config.allocation_bytes_for_profile(VL)?;
     let recording = footprint.host_bytes()?;
     ensure!(
-        charge <= CEILING
-            && u64::from(config.weight_capacity_bytes) == TILE
+        charge <= ceiling
+            && u64::from(config.weight_capacity_bytes) == TILE + pinned
             && u64::from(config.tensor_capacity_bytes) == MEMORY.tensor_bytes
             && config.auxiliary_capacity_bytes == 16_388
             && footprint.tensor_allocations == 4
-            && footprint.weight_allocations == 1
+            && footprint.weight_allocations == 1 + pinned_tiles
             && footprint.auxiliary_allocations == 2
             && footprint.retained_allocation_references == 6
             && footprint.batches == 1
@@ -453,7 +485,7 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
             && footprint.dispatches == 192,
         "unexpected resident arena or recording requirements"
     );
-    let stages = schedule(&plan, charge)?;
+    let stages = schedule(&plan, charge, pinned)?;
     let ordinary = model
         .greedy_decode_buffer_bytes(PROMPT_IDS.len(), STEPS)?
         .checked_add(model.weight_memory()?.largest_request_bytes())
@@ -505,14 +537,15 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
         stop,
         working,
         prompt: &PROMPT_IDS,
-        expected: completed(),
+        initial,
+        expected: cached::completed_after(initial),
     };
     let mut report = comparison.compare(
         opts.native.as_ref(),
         None,
         config,
         &stages,
-        CEILING,
+        ceiling,
         &mut check,
     )?;
     ensure!(
@@ -521,7 +554,12 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
     );
     check()?;
     report["schema"] = json!(1);
-    report["scope"] = json!("Qwen3-VL-8B text with resident activations and KV, streamed packed weights, host rotary coefficients and greedy selection");
+    if cache_enabled {
+        report["scope"] = json!("Qwen3-VL-8B text with resident activations, KV and a bounded packed weight cache, streamed remaining tiles and host greedy selection");
+        report["weight_cache"] = cached::report(&plan, initial);
+    } else {
+        report["scope"] = json!("Qwen3-VL-8B text with resident activations and KV, streamed packed weights, host rotary coefficients and greedy selection");
+    }
     report["gpu_opened"] = json!(opts.native.is_some());
     report["gpu_qualified"] = json!(false);
     report["full_graph_available"] = json!(false);
@@ -546,7 +584,8 @@ mod tests {
     #[test]
     fn cpu_is_exact_and_only_a_named_native_node_accepts_tolerances() -> Result<()> {
         let cpu = ["--cpu-resident", "/text", "/projector"].map(OsString::from);
-        assert!(inputs(&cpu, None)?.native.is_none());
+        let (opts, cached) = inputs(&cpu, None)?;
+        assert!(!cached && opts.native.is_none());
         let args = [
             "--native-resident",
             "/dev/dri/renderD130",
@@ -559,7 +598,9 @@ mod tests {
         ]
         .map(OsString::from);
         let off = Some(OsStr::new("0"));
-        let target = inputs(&args, off)?.native.unwrap();
+        let (opts, cached) = inputs(&args, off)?;
+        assert!(!cached);
+        let target = opts.native.unwrap();
         assert_eq!(target.minor, 130);
         assert_eq!(target.tolerance.absolute, 0.);
         assert_eq!(target.tolerance.relative, 1.);

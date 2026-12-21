@@ -99,6 +99,7 @@ fn decoder_schedule(plan: &ResidentPlan, charge: u64) -> Result<[NativeExecution
     pinned_stages(
         charge,
         MEMORY.tensor_bytes,
+        0,
         [
             (0, 0, 0, 6_254_628, 0),
             (52_601, 101_778, 9_072_399_360, 9_160_247_016, 851_200),
@@ -320,6 +321,7 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
         stop,
         working,
         prompt: &IDS,
+        initial: ResidentStats::default(),
         expected: completed(),
     };
     let (mut report, vision_report, report_recording, scope) = if let Some(plan) = unified {
