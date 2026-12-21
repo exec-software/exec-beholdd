@@ -12,9 +12,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    FinishReason, GenerateRequest, Generation, InferenceRuntime, ModelCapabilities,
-    ModelCompatibility, ModelInfo, ModelProfile, NativeRuntime, RuntimeConfig, RuntimeDescriptor,
-    RuntimeKind, RuntimeOperations, UnloadError,
+    ChatTemplate, ExecutionLimits, FinishReason, GenerateRequest, Generation, InferenceRuntime,
+    ModelCapabilities, ModelCompatibility, ModelInfo, ModelProfile, NativeRuntime, RuntimeConfig,
+    RuntimeDescriptor, RuntimeKind, RuntimeOperations, UnloadError,
 };
 
 const CONTEXT_BYTES: usize = 512;
@@ -180,6 +180,78 @@ impl InferenceRuntime for ConfiguredRuntime {
             max_output_bytes: config.max_output_bytes,
             checkpoint_sha256: config.sha256.clone(),
             metrics_path: config.metrics_path.clone(),
+        })
+    }
+
+    fn configured_backend(&self, model: &str) -> Option<&'static str> {
+        if self.byte_model(model).is_some() {
+            return Some("pytorch-cpu");
+        }
+        self.native.configured_backend(model)
+    }
+
+    fn execution_limits(&self, model: &str) -> Result<ExecutionLimits> {
+        if self.byte_model(model).is_some() {
+            return Ok(ExecutionLimits::default());
+        }
+        self.native.execution_limits(model)
+    }
+
+    fn chat_template_controlled(
+        &self,
+        model: &str,
+        control: &mut (dyn FnMut() -> Result<()> + Send),
+    ) -> Result<ChatTemplate> {
+        if self.byte_model(model).is_some() {
+            control()?;
+            return Ok(ChatTemplate::Legacy);
+        }
+        self.native.chat_template_controlled(model, control)
+    }
+
+    fn plan_request(
+        &self,
+        model: &str,
+        prompt: &str,
+        max_new_tokens: Option<usize>,
+        default_max_new_tokens: usize,
+    ) -> Result<GenerateRequest> {
+        self.plan_request_controlled(
+            model,
+            prompt,
+            max_new_tokens,
+            default_max_new_tokens,
+            &mut || Ok(()),
+        )
+    }
+
+    fn plan_request_controlled(
+        &self,
+        model: &str,
+        prompt: &str,
+        max_new_tokens: Option<usize>,
+        default_max_new_tokens: usize,
+        control: &mut (dyn FnMut() -> Result<()> + Send),
+    ) -> Result<GenerateRequest> {
+        let Some(config) = self.byte_model(model) else {
+            return self.native.plan_request_controlled(
+                model,
+                prompt,
+                max_new_tokens,
+                default_max_new_tokens,
+                control,
+            );
+        };
+        control()?;
+        let limit = ExecutionLimits::default().resolve(
+            prompt.len(),
+            max_new_tokens,
+            default_max_new_tokens,
+        )?;
+        Ok(GenerateRequest {
+            model: model.to_owned(),
+            prompt: prompt.to_owned(),
+            max_new_tokens: limit.min(config.max_output_bytes),
         })
     }
 

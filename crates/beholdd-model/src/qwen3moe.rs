@@ -38,9 +38,26 @@ use beholdd_core::ggml_block_geometry;
 use beholdd_format::{CheckpointId, Gguf, GgufTensor};
 
 mod forward;
+mod recorded_attention;
+mod recorded_ffn;
+mod recorded_model;
+mod recorded_vocabulary;
 
 pub use forward::{
     BlockOutput, DecodeOutput, ForwardOutput, GenerateOutput, GenerationFinishReason, StepRoute,
+};
+pub use recorded_attention::{
+    DenseAttentionLimits, DenseAttentionMemory, DenseAttentionPlan, PreparedDenseAttention,
+    ResidentDenseAttention, MAX_ON_DEMAND_CAPACITY,
+};
+pub use recorded_ffn::{
+    DenseFfnBlockLimits, DenseFfnBlockMemory, DenseFfnBlockPlan, DenseFfnLimits, DenseFfnMemory,
+    DenseFfnPlan, PreparedDenseFfn, PreparedDenseFfnBlock,
+};
+pub use recorded_model::{DenseModelLimits, DenseModelMemory, DenseModelPlan, ResidentDenseModel};
+
+pub use recorded_vocabulary::{
+    PreparedVocabulary, VocabularyLimits, VocabularyMemory, VocabularyPlan, VocabularyTile,
 };
 
 /// Weight-memory facts needed to plan exact streaming without loading tensor payloads.

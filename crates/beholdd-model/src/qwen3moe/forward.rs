@@ -2510,10 +2510,19 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the local 0.6B dense Qwen3 Q8_0 checkpoint"]
+    #[ignore = "requires BEHOLDD_QWEN3_DENSE_MODEL pointing to Qwen3-0.6B-Q8_0.gguf"]
     fn real_dense_qwen3_binds_and_has_a_stable_coherent_decode() -> Result<()> {
-        const MODEL: &str = "/home/nathan/Desktop/exec-extra/exairt/local/huggingface/hub/models--unsloth--Qwen3-0.6B-GGUF/snapshots/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q8_0.gguf";
-        let checkpoint = Gguf::open(MODEL)?;
+        let model_path = std::path::PathBuf::from(
+            std::env::var_os("BEHOLDD_QWEN3_DENSE_MODEL")
+                .context("set BEHOLDD_QWEN3_DENSE_MODEL to the Qwen3-0.6B-Q8_0.gguf checkpoint")?,
+        );
+        if !model_path.is_file() {
+            bail!(
+                "BEHOLDD_QWEN3_DENSE_MODEL is not a checkpoint file: {}",
+                model_path.display()
+            );
+        }
+        let checkpoint = Gguf::open(&model_path)?;
         let tokenizer = crate::Qwen2Tokenizer::from_gguf(&checkpoint)?;
         let model = QwenModel::load(&checkpoint)?;
         let device = Cpu::new();
