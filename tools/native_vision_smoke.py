@@ -8,7 +8,7 @@ import tempfile
 
 
 COLORS = {"red": bytes((255, 0, 0)), "blue": bytes((0, 0, 255))}
-QUESTION = "Red or blue?"
+QUESTION = "Red or blue? One word only."
 
 
 def probe(binary, model, projector, test):
@@ -25,7 +25,7 @@ def probe(binary, model, projector, test):
         def run(*, question=QUESTION, encoder=projector, options=(), error=None):
             result = subprocess.run(
                 [binary, "vision", "--model", model, "--projector", encoder,
-                 "--image", image, "--prompt", question, "--max-tokens", "1", *options],
+                 "--image", image, "--prompt", question, "--max-tokens", "3", *options],
                 cwd=root, capture_output=True, text=True,
                 env={"PATH": str(empty), "HOME": work, "BEHOLDD_HOME": work},
                 timeout=280 if error is None else 30,

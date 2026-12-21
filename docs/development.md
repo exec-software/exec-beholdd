@@ -673,8 +673,8 @@ reference IDs. The table covers all 151,936 scores in each row.
 | Cached text | 2428 | 0.000066463 | 0.000015936 | 0.999999999995 |
 
 The offline command checks use an empty executable search path. Each positive
-probe writes a 32×32 P6 image with the same filename and asks `Red or blue?`
-with a one-token limit. The refusal probe checks injected controls, a wrong
+probe writes a 32×32 P6 image with the same filename and asks `Red or blue? One word only.`
+with a three-token limit. The refusal probe checks injected controls, a wrong
 projector, an insufficient budget and a truncated raster. This tests a narrow
 CPU use case. General image understanding, HTTP vision, GPU execution and
 other checkpoint families need separate validation.

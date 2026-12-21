@@ -188,7 +188,7 @@ variables below to their paths. Start with a small image and a short answer.
 ```sh
 "$CARGO_TARGET_DIR/release/beholdd" vision \
   --model "$BEHOLDD_QWEN3_VL_MODEL" --projector "$BEHOLDD_QWEN3_VL_PROJECTOR" \
-  --image ./swatch.ppm --prompt 'Red or blue?' --max-tokens 1
+  --image ./swatch.ppm --prompt 'Red or blue? One word only.' --max-tokens 3
 ```
 
 The command writes the answer followed by a newline to standard output.
