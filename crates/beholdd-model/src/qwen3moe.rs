@@ -131,6 +131,12 @@ const VISION_CONTROLS: [&str; 5] = [
     "<|video_pad|>",
 ];
 
+/// Identify a reserved visual marker even if it spans multiple Chat parts.
+/// Text-only Qwen3-VL cannot give these markers their trained semantics.
+pub fn contains_visual_control(text: &str) -> bool {
+    VISION_CONTROLS.iter().any(|marker| text.contains(marker))
+}
+
 impl QwenArchitecture {
     /// Whether this ID is a visual delimiter or placeholder in the bound text profile.
     pub const fn is_media_token(self, id: u32) -> bool {
@@ -761,11 +767,10 @@ impl Qwen3Moe {
     ///
     /// The bound includes output token/logit storage, doubled KV payload for possible
     /// vector growth, every layer scratch vector as if they all coexisted, one prior
-    /// forward result during step replacement, and attention-score scratch. It excludes
-    /// encoded weights and the backend's dequantized matrix scratch; those come from
-    /// [`Self::weight_memory`]. It also excludes allocator/container overhead, tokenizer
-    /// and GGUF indexes, thread stacks, and executable mappings, so a fit planner must
-    /// add explicit runtime headroom rather than treating this as RSS.
+    /// forward result during step replacement, and attention-score scratch. The planner
+    /// accounts separately for encoded weights from [`Self::weight_memory`] and the
+    /// backend's matvec scratch. Add runtime headroom for allocator and container
+    /// overhead, tokenizer and GGUF indexes, thread stacks, and executable mappings.
     pub fn greedy_decode_buffer_bytes(
         &self,
         prompt_tokens: usize,
@@ -850,17 +855,16 @@ impl Qwen3Moe {
         add(product(&[chunk, dim])?, 4, 1)?;
         add(self.cfg.vocab as u128, 4, 1)?;
 
-        // Selected expert IDs are `usize` rather than f32.
-        add(
-            product(&[chunk, self.cfg.n_experts_used as u128])?,
-            std::mem::size_of::<usize>() as u128,
-            2,
-        )?; // retained plus transient selection IDs
-        add(
-            self.cfg.n_experts as u128,
-            std::mem::size_of::<usize>() as u128,
-            1,
-        )?; // stable-top-k sort indices retain expert-count capacity
+        // Reserve selected IDs for the layer and transient selections, plus the
+        // expert-count capacity retained by the sort indices.
+        let id_bytes = std::mem::size_of::<usize>() as u128;
+        let selected = product(&[chunk, self.cfg.n_experts_used as u128])?;
+        add(selected, id_bytes, 2)?;
+        add(self.cfg.n_experts as u128, id_bytes, 1)?;
+        // Even with speculative prefetch off, the layer retains each position's
+        // near misses while stable_top_k returns one temporary row of its own.
+        let near_misses = forward::near_miss_count(self.cfg.n_experts, self.cfg.n_experts_used);
+        add(near_misses as u128, id_bytes, chunk + 1)?;
 
         u64::try_from(bytes).context("decode buffer byte bound does not fit u64")
     }

@@ -652,6 +652,7 @@ impl Qwen3Moe {
                 .context("cached forward did not produce a final logits row")?;
             let token = greedy_token(logits)
                 .with_context(|| format!("selecting greedy token at step {step}"))?;
+            self.validate_text_tokens(&[token])?;
             if stop_tokens.contains(&token) {
                 return Ok(GenerateOutput {
                     generated,
@@ -754,6 +755,7 @@ impl Qwen3Moe {
                 .context("cached forward did not produce a final logits row")?;
             let token = greedy_token(logits)
                 .with_context(|| format!("selecting greedy token at step {step}"))?;
+            self.validate_text_tokens(&[token])?;
             step_logits.extend_from_slice(logits);
             generated.push(token);
             tokens.push(token);
@@ -849,7 +851,7 @@ impl Qwen3Moe {
 
         let checkpoint_len = checked_product(position_start, kv_width, "KV cache checkpoint")?;
         let top_k = self.cfg.n_experts_used;
-        let near_miss_len = NEAR_MISS_WINDOW.min(self.cfg.n_experts.saturating_sub(top_k));
+        let near_miss_len = near_miss_count(self.cfg.n_experts, top_k);
         let result = (|| {
             let n_positions = tokens.len();
             let mut hidden = self.embed_tokens(device, weights, tokens)?;
@@ -928,6 +930,7 @@ impl Qwen3Moe {
                 weights.checkpoint_id()
             );
         }
+        self.validate_text_tokens(tokens)?;
         self.validate_device(device)?;
         if tokens.is_empty() {
             bail!("{operation} requires at least one token");
@@ -1310,8 +1313,8 @@ impl Qwen3Moe {
                     self.cfg.n_experts_used,
                     "selected expert routes",
                 )?;
-                let near_miss_per_position = NEAR_MISS_WINDOW
-                    .min(self.cfg.n_experts.saturating_sub(self.cfg.n_experts_used));
+                let near_miss_per_position =
+                    near_miss_count(self.cfg.n_experts, self.cfg.n_experts_used);
                 let near_miss_len = checked_product(
                     n_positions,
                     near_miss_per_position,
@@ -1873,6 +1876,10 @@ fn rope_at(frequencies: &[f64], position: usize, cos: &mut [f32], sin: &mut [f32
 /// of discarded at the cutoff.
 const NEAR_MISS_WINDOW: usize = 8;
 
+pub(super) fn near_miss_count(n_experts: usize, top_k: usize) -> usize {
+    NEAR_MISS_WINDOW.min(n_experts.saturating_sub(top_k))
+}
+
 /// Near-miss prefetch is only submitted for the last this-many layers of the model, not
 /// every layer. Probe constant, see the comment at its call site in `forward_layer_at`.
 const NEAR_MISS_LAST_LAYERS: usize = 8;
@@ -1904,7 +1911,7 @@ fn stable_top_k(probabilities: &[f32], k: usize) -> Result<(Vec<usize>, Vec<f32>
             .total_cmp(&probabilities[*left])
             .then_with(|| left.cmp(right))
     });
-    let near_miss_len = NEAR_MISS_WINDOW.min(indices.len().saturating_sub(k));
+    let near_miss_len = near_miss_count(indices.len(), k);
     let near_miss = indices[k..k + near_miss_len].to_vec();
     indices.truncate(k);
     let sum: f64 = indices
@@ -3475,6 +3482,40 @@ mod tests {
         assert!(model
             .greedy_decode_buffer_bytes(1, model.cfg.context + 1)
             .is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn decode_and_generation_budget_near_miss_ids_for_the_chunk_and_one_row() {
+        let dir = tempdir("near-miss-memory");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint_layers(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let mut model = Qwen3Moe::load(&checkpoint).unwrap();
+
+        // Vary only the router width for planning. Selecting every expert gives
+        // a baseline with no near misses and the same selected-ID storage.
+        let top_k = model.cfg.n_experts_used;
+        let id_bytes = std::mem::size_of::<usize>();
+        for chunk in [1, 4] {
+            model.cfg.n_experts = top_k;
+            let decode = model.greedy_decode_buffer_bytes(chunk, 1).unwrap();
+            let generate = model.greedy_generate_buffer_bytes(chunk, 1).unwrap();
+            for (extra, kept) in [(1, 1), (NEAR_MISS_WINDOW + 2, NEAR_MISS_WINDOW)] {
+                model.cfg.n_experts = top_k + extra;
+                let router = extra * (chunk * std::mem::size_of::<f32>() + id_bytes);
+                let near_misses = (chunk + 1) * kept * id_bytes;
+                let growth = (router + near_misses) as u64;
+                assert_eq!(
+                    model.greedy_decode_buffer_bytes(chunk, 1).unwrap(),
+                    decode + growth
+                );
+                assert_eq!(
+                    model.greedy_generate_buffer_bytes(chunk, 1).unwrap(),
+                    generate + growth
+                );
+            }
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 
