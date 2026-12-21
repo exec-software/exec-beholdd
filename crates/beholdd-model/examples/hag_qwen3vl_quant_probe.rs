@@ -1,7 +1,11 @@
-//! Synthetic Qwen3-VL packed-matvec diagnostic. No GGUF or checkpoint access.
-//! Use --cpu first. Under external process, memory and thermal supervision,
-//! use HAG_TRACE_SUBMISSION=0 and --native /dev/dri/renderDNNN for hardware.
+//! Synthetic Qwen3-VL packed-matvec and activation diagnostics. No GGUF access.
+//! Start with --cpu or --cpu-activation. Native modes require explicit node
+//! selection, HAG_TRACE_SUBMISSION=0 and external process, memory and thermal
+//! supervision. Native activation also requires explicit error tolerances.
 //! The entire CPU rehearsal finishes before the first device examination.
+
+#[path = "hag_qwen3vl_quant_probe/activation.rs"]
+mod activation;
 
 use std::{
     ffi::{OsStr, OsString},
@@ -10,6 +14,11 @@ use std::{
 };
 
 use anyhow::{ensure, Context, Result};
+#[cfg(all(target_os = "linux", feature = "hag-native"))]
+use beholdd_backend::hag::native_execution::{
+    MemoryBudget, NativeExecutionConfig, NativeExecutionDevice, NativeExecutionProfile,
+    NativeExecutionStats, NativeRecordingFootprint,
+};
 use beholdd_backend::{
     cpu::Cpu,
     execution::{CommandList, CpuExecutionDevice, ExecutionDevice, LinearMode},
@@ -19,31 +28,50 @@ use beholdd_format::GgmlType;
 use beholdd_memory::available_memory;
 use serde_json::{json, Value};
 
-const USAGE: &str = "usage: hag_qwen3vl_quant_probe --cpu | --native /dev/dri/renderDNNN";
+const USAGE: &str = "usage: hag_qwen3vl_quant_probe --cpu | --native /dev/dri/renderDNNN\n\
+    hag_qwen3vl_quant_probe --cpu-activation | --native-activation /dev/dri/renderDNNN --atol A --rtol R\n\
+    A and R must be finite in 0..=1.";
 const ROWS: [usize; 4] = [1, 63, 64, 65];
 const WIDTHS: [usize; 2] = [4096, 12288];
 const FORMATS: [(GgmlType, usize); 2] = [(GgmlType(13), 176), (GgmlType(23), 136)];
 const GUARD: usize = 64;
 const MIB: u64 = 1 << 20;
 
-fn parse(args: &[OsString], trace: Option<&OsStr>) -> Result<Option<(PathBuf, u8)>> {
+type Node = (PathBuf, u8);
+
+enum Selection {
+    Packed(Option<Node>),
+    Activation(Option<(Node, activation::Tolerance)>),
+}
+
+fn parse(args: &[OsString], trace: Option<&OsStr>) -> Result<Selection> {
+    let render = |node: &OsStr| -> Result<Node> {
+        ensure!(
+            trace == Some(OsStr::new("0")),
+            "set HAG_TRACE_SUBMISSION exactly to 0"
+        );
+        let path = node.to_str().context(USAGE)?;
+        let minor = path
+            .strip_prefix("/dev/dri/renderD")
+            .and_then(|s| s.parse::<u8>().ok())
+            .context(USAGE)?;
+        ensure!(
+            minor >= 128 && path == format!("/dev/dri/renderD{minor}"),
+            USAGE
+        );
+        Ok((node.into(), minor))
+    };
     match args {
-        [flag] if flag == "--cpu" => Ok(None),
-        [flag, node] if flag == "--native" => {
-            ensure!(
-                trace == Some(OsStr::new("0")),
-                "set HAG_TRACE_SUBMISSION exactly to 0"
-            );
-            let path = node.to_str().context(USAGE)?;
-            let minor = path
-                .strip_prefix("/dev/dri/renderD")
-                .and_then(|s| s.parse::<u8>().ok())
-                .context(USAGE)?;
-            ensure!(
-                minor >= 128 && path == format!("/dev/dri/renderD{minor}"),
-                USAGE
-            );
-            Ok(Some((node.into(), minor)))
+        [flag] if flag == "--cpu" => Ok(Selection::Packed(None)),
+        [flag, node] if flag == "--native" => Ok(Selection::Packed(Some(render(node)?))),
+        [flag] if flag == "--cpu-activation" => Ok(Selection::Activation(None)),
+        [flag, node, a, atol, r, rtol]
+            if flag == "--native-activation" && a == "--atol" && r == "--rtol" =>
+        {
+            Ok(Selection::Activation(Some((
+                render(node)?,
+                activation::Tolerance::parse(atol, rtol)?,
+            ))))
         }
         _ => anyhow::bail!(USAGE),
     }
@@ -58,8 +86,9 @@ fn check(start: Instant) -> Result<()> {
 }
 
 fn admit() -> Result<()> {
-    // All 16 fixtures, both input/score pairs and the largest packed copy
-    // fit in 8 MiB. Reserve a further 56 MiB for the bounded native queue,
+    // All 16 packed fixtures, both input/score pairs and the largest packed
+    // copy fit in 8 MiB. The separate activation mode is smaller. Reserve
+    // a further 56 MiB for the bounded native queue,
     // transfer staging, worker stacks, CPU scratch and process overhead.
     ensure!(
         available_memory()?.effective_available_bytes() >= 64 * MIB,
@@ -212,10 +241,68 @@ fn rehearse(start: Instant) -> Result<Vec<Case>> {
 
 #[cfg(all(target_os = "linux", feature = "hag-native"))]
 fn native(node: PathBuf, minor: u8, cases: &[Case], start: Instant) -> Result<Value> {
-    use beholdd_backend::hag::native_execution::{
-        MemoryBudget, NativeExecutionConfig, NativeExecutionDevice, NativeExecutionProfile,
-        NativeExecutionStats, NativeRecordingFootprint,
+    let config = NativeExecutionConfig {
+        weight_capacity_bytes: 549_120,
+        tensor_capacity_bytes: 49_924,
+        auxiliary_capacity_bytes: 4096,
     };
+    let footprint = NativeRecordingFootprint {
+        batches: 1,
+        dispatches: 1,
+        weight_allocations: 1,
+        tensor_allocations: 2,
+        retained_allocation_references: 3,
+        max_batch_commands: 1,
+        max_batch_dispatches: 1,
+        ..Default::default()
+    };
+    with_native(
+        (node, minor),
+        start,
+        config,
+        footprint,
+        |device, budget, expected| {
+            for case in cases {
+                case.run(device, start).with_context(|| {
+                    format!("native {:?} {}x{}", case.kind, case.rows, case.cols)
+                })?;
+                // One upload, one zero initialization per tensor, two input
+                // and sentinel writes, two complete guarded output readbacks.
+                let packed = case.packed.len() as u64;
+                let dest = (case.rows + 2 * GUARD) as u64 * 4;
+                let tensors = case.cols as u64 * 4 + dest;
+                expected.weight_peak_bytes = expected.weight_peak_bytes.max(packed);
+                expected.tensor_peak_bytes = expected.tensor_peak_bytes.max(tensors);
+                expected.uploaded_weight_bytes += packed;
+                expected.host_write_bytes += packed + 3 * tensors;
+                expected.host_read_bytes += 2 * dest;
+                expected.dispatch_attempts += 2;
+                expected.dispatch_count += 2;
+                expected.logical_submissions += 2;
+                ensure!(
+                    device.stats()? == *expected
+                        && budget.current_bytes() == expected.allocation_bytes,
+                    "incorrect counters, queue health or resource retirement after {} dispatches",
+                    expected.dispatch_count
+                );
+            }
+            Ok(None)
+        },
+    )
+}
+
+#[cfg(all(target_os = "linux", feature = "hag-native"))]
+fn with_native(
+    (node, minor): Node,
+    start: Instant,
+    config: NativeExecutionConfig,
+    footprint: NativeRecordingFootprint,
+    run: impl FnOnce(
+        &NativeExecutionDevice,
+        &MemoryBudget,
+        &mut NativeExecutionStats,
+    ) -> Result<Option<Value>>,
+) -> Result<Value> {
     use std::{
         fs,
         os::unix::fs::{FileTypeExt, MetadataExt},
@@ -232,22 +319,7 @@ fn native(node: PathBuf, minor: u8, cases: &[Case], start: Instant) -> Result<Va
         Ok(())
     };
     let profile = NativeExecutionProfile::Qwen3VlProbe;
-    let config = NativeExecutionConfig {
-        weight_capacity_bytes: 549_120,
-        tensor_capacity_bytes: 49_924,
-        auxiliary_capacity_bytes: 4096,
-    };
-    let recording = NativeRecordingFootprint {
-        batches: 1,
-        dispatches: 1,
-        weight_allocations: 1,
-        tensor_allocations: 2,
-        retained_allocation_references: 3,
-        max_batch_commands: 1,
-        max_batch_dispatches: 1,
-        ..Default::default()
-    }
-    .host_bytes()?;
+    let recording = footprint.host_bytes()?;
     let charge = config.allocation_bytes_for_profile(profile)?;
     ensure!(
         charge <= 2 * MIB && recording <= MIB,
@@ -270,29 +342,17 @@ fn native(node: PathBuf, minor: u8, cases: &[Case], start: Instant) -> Result<Va
                 && device.stats()? == expected,
             "unexpected fresh native queue"
         );
-        for case in cases {
-            case.run(&device, start)
-                .with_context(|| format!("native {:?} {}x{}", case.kind, case.rows, case.cols))?;
-            // One upload, one zero initialization per tensor, two input
-            // and sentinel writes, two complete guarded output readbacks.
-            let packed = case.packed.len() as u64;
-            let dest = (case.rows + 2 * GUARD) as u64 * 4;
-            let tensors = case.cols as u64 * 4 + dest;
-            expected.weight_peak_bytes = expected.weight_peak_bytes.max(packed);
-            expected.tensor_peak_bytes = expected.tensor_peak_bytes.max(tensors);
-            expected.uploaded_weight_bytes += packed;
-            expected.host_write_bytes += packed + 3 * tensors;
-            expected.host_read_bytes += 2 * dest;
-            expected.dispatch_attempts += 2;
-            expected.dispatch_count += 2;
-            expected.logical_submissions += 2;
-            ensure!(
-                device.stats()? == expected && budget.current_bytes() == charge,
-                "incorrect counters, queue health or resource retirement after {} dispatches",
-                expected.dispatch_count
-            );
-        }
-        Ok(expected)
+        let details = run(&device, &budget, &mut expected)?;
+        ensure!(
+            device.stats()? == expected
+                && budget.current_bytes() == charge
+                && expected.weight_live_bytes == 0
+                && expected.tensor_live_bytes == 0
+                && expected.auxiliary_live_bytes == 0
+                && !expected.poisoned,
+            "unexpected queue counters or retained probe resources"
+        );
+        Ok((expected, details))
     })();
     let retained = budget.current_bytes();
     if retained != 0 {
@@ -302,9 +362,9 @@ fn native(node: PathBuf, minor: u8, cases: &[Case], start: Instant) -> Result<Va
             Ok(_) => anyhow::bail!(why),
         };
     }
-    let stats = result?;
+    let (stats, details) = result?;
     check(start)?;
-    Ok(json!({
+    let mut report = json!({
         "render_node": node, "profile": format!("{profile:?}"),
         "gpu_budget_bytes": 2 * MIB, "gpu_charge_bytes": charge,
         "recording_estimate_bytes": recording, "budget_after_drop_bytes": retained,
@@ -312,7 +372,12 @@ fn native(node: PathBuf, minor: u8, cases: &[Case], start: Instant) -> Result<Va
         "uploaded_weight_bytes": stats.uploaded_weight_bytes, "host_write_bytes": stats.host_write_bytes,
         "host_read_bytes": stats.host_read_bytes, "fenced_dispatches": stats.dispatch_count,
         "logical_submissions": stats.logical_submissions,
-    }))
+    });
+    if let Some(activation) = details {
+        report["activation"] = activation;
+        report["auxiliary_peak_bytes"] = json!(stats.auxiliary_peak_bytes);
+    }
+    Ok(report)
 }
 
 #[cfg(not(all(target_os = "linux", feature = "hag-native")))]
@@ -326,24 +391,36 @@ fn main() -> Result<()> {
         std::env::var_os("HAG_TRACE_SUBMISSION").as_deref(),
     )?;
     ensure!(
-        selection.is_none() || cfg!(all(target_os = "linux", feature = "hag-native")),
-        "--native requires Linux and --features hag-native"
+        matches!(
+            &selection,
+            Selection::Packed(None) | Selection::Activation(None)
+        ) || cfg!(all(target_os = "linux", feature = "hag-native")),
+        "native probing requires Linux and --features hag-native"
     );
     let start = Instant::now();
     admit()?;
-    let cases = rehearse(start)?;
-    let cpu_us = start.elapsed().as_micros();
-    let hardware = selection
-        .map(|(node, minor)| native(node, minor, &cases, start))
-        .transpose()?;
-    let report = json!({
-        "schema": 1, "scope": "synthetic Q5_K and IQ4_XS packed matvec",
-        "gpu_qualified": false, "full_graph_available": false, "cpu_fallback": false,
-        "widths": WIDTHS, "rows": ROWS, "case_count": cases.len(),
-        "passes_per_case": 2, "guard_words_per_side": GUARD,
-        "bitwise_matches_per_backend": cases.iter().map(|case| 2 * case.rows).sum::<usize>(),
-        "cpu_rehearsal_us": cpu_us, "native": hardware, "total_us": start.elapsed().as_micros(),
-    });
+    let mut report = match selection {
+        Selection::Packed(node) => {
+            let cases = rehearse(start)?;
+            let cpu_us = start.elapsed().as_micros();
+            let hardware = node
+                .map(|(node, minor)| native(node, minor, &cases, start))
+                .transpose()?;
+            json!({
+                "scope": "synthetic Q5_K and IQ4_XS packed matvec",
+                "widths": WIDTHS, "rows": ROWS, "case_count": cases.len(),
+                "passes_per_case": 2, "guard_words_per_side": GUARD,
+                "bitwise_matches_per_backend": cases.iter().map(|case| 2 * case.rows).sum::<usize>(),
+                "cpu_rehearsal_us": cpu_us, "native": hardware,
+            })
+        }
+        Selection::Activation(target) => activation::rehearse(target, start)?,
+    };
+    report["schema"] = json!(1);
+    report["gpu_qualified"] = json!(false);
+    report["full_graph_available"] = json!(false);
+    report["cpu_fallback"] = json!(false);
+    report["total_us"] = json!(start.elapsed().as_micros());
     serde_json::to_writer_pretty(std::io::stdout().lock(), &report)?;
     println!();
     Ok(())
@@ -357,9 +434,15 @@ mod tests {
     fn cpu_requires_no_device_and_native_is_explicit() {
         let off = Some(OsStr::new("0"));
         let args = ["--native", "/dev/dri/renderD128"].map(OsString::from);
-        assert!(parse(&["--cpu".into()], None).unwrap().is_none());
+        assert!(matches!(
+            parse(&["--cpu".into()], None).unwrap(),
+            Selection::Packed(None)
+        ));
         assert!(parse(&[], off).is_err());
-        assert_eq!(parse(&args, off).unwrap().unwrap().1, 128);
+        assert!(matches!(
+            parse(&args, off).unwrap(),
+            Selection::Packed(Some((_, 128)))
+        ));
         for trace in [None, Some(OsStr::new("1")), Some(OsStr::new("00"))] {
             assert!(parse(&args, trace).is_err());
         }
