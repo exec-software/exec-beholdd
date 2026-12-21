@@ -260,7 +260,6 @@ pub(super) fn rehearse(target: Option<(Node, Tolerance)>, start: Instant) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-use crate::numerics::{ComparisonStats as Errors, Tolerance};
 
     #[test]
     fn activation_requires_a_complete_explicit_native_request() -> Result<()> {
