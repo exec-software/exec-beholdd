@@ -63,7 +63,7 @@ pub(crate) enum VisionOp {
 }
 
 impl VisionOp {
-    pub(super) fn dst(&self) -> &F32TensorView {
+    pub(crate) fn dst(&self) -> &F32TensorView {
         match self {
             Self::Add { dst, .. }
             | Self::Norm { dst, .. }
