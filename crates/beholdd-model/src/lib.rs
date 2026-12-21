@@ -25,10 +25,13 @@ pub mod laguna;
 /// MiMo-V2 family (`mimo2`): hybrid sliding-window/full attention with sinks, asymmetric
 /// key/value head widths, a split RoPE schedule and sigmoid expert routing. See ADR-0002.
 pub mod mimo2;
+pub mod nemotron;
 pub mod nomic;
+pub mod phi4;
 pub mod qwen35;
 pub mod qwen35moe;
 pub mod qwen3moe;
+pub mod qwen3vl_head;
 pub mod qwen3vl_vision;
 pub mod tokenizer;
 

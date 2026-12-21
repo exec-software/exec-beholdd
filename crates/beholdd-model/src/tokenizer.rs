@@ -1,4 +1,4 @@
-//! Qwen-family GPT-2 byte-level BPE tokenizers as stored in GGUF metadata.
+//! Native GPT-2 byte-level BPE tokenizers as stored in GGUF metadata.
 //!
 //! `qwen2` and `qwen35` use distinct pretokenizers. Qwen3.5 joins Unicode combining
 //! marks to letter runs; it is not an alias for the older segmentation rule.
@@ -49,11 +49,13 @@ struct SpecialToken {
 enum PreTokenizer {
     Qwen2,
     Qwen35,
+    Dbrx,
+    Pixtral,
 }
 
-/// A Qwen GPT-2 byte-level BPE tokenizer loaded from GGUF metadata.
+/// A GPT-2 byte-level BPE tokenizer loaded from GGUF metadata.
 ///
-/// The historical type name is retained; the exact `qwen2` or `qwen35` pretokenizer
+/// The historical type name is retained; the exact word splitting profile
 /// is selected by metadata. No Unicode normalization is introduced: the pinned
 /// llama.cpp GGUF BPE path splits the original text, unlike some HF JSON tokenizers.
 ///
@@ -87,7 +89,9 @@ impl Qwen2Tokenizer {
         let pretokenizer = match pre {
             "qwen2" => PreTokenizer::Qwen2,
             "qwen35" => PreTokenizer::Qwen35,
-            _ => bail!("unsupported tokenizer.ggml.pre {pre:?}; expected \"qwen2\" or \"qwen35\""),
+            "dbrx" if gguf.arch() == Some("phi3") => PreTokenizer::Dbrx,
+            "pixtral" if gguf.arch() == Some("nemotron_h") => PreTokenizer::Pixtral,
+            _ => bail!("unsupported tokenizer.ggml.pre {pre:?} for this architecture"),
         };
 
         let token_values = required_array(meta, "tokenizer.ggml.tokens")?;
@@ -165,6 +169,28 @@ impl Qwen2Tokenizer {
                 .then_with(|| left.id.cmp(&right.id))
         });
 
+        // This exact export marks U+FFFD as control 5809, while seven BPE
+        // entries still reference its reversible GPT-2 byte spelling. Give
+        // those entries the same ID, including when 5809 is an intermediate
+        // merge. Preserve strict missing-symbol rejection everywhere else.
+        if pretokenizer == PreTokenizer::Dbrx
+            && gguf.metadata().get("general.name").and_then(Value::as_str)
+                == Some("Phi 4 Reasoning Plus")
+            && meta
+                .get("tokenizer.ggml.unknown_token_id")
+                .and_then(Value::as_u64)
+                == Some(5809)
+            && matches!(tokens.get(5809), Some(token) if token.text == "\u{fffd}" && matches!(token.kind, TokenKind::Control))
+        {
+            let spelling = "\u{fffd}"
+                .bytes()
+                .map(|b| byte_to_unicode()[b as usize])
+                .collect();
+            anyhow::ensure!(
+                token_to_id.insert(spelling, 5809).is_none(),
+                "ambiguous byte spelling for Phi-4 replacement token"
+            );
+        }
         let merge_values = required_array(meta, "tokenizer.ggml.merges")?;
         let mut merge_ranks = HashMap::new();
         merge_ranks
@@ -316,6 +342,8 @@ impl Qwen2Tokenizer {
         match self.pretokenizer {
             PreTokenizer::Qwen2 => "qwen2",
             PreTokenizer::Qwen35 => "qwen35",
+            PreTokenizer::Dbrx => "dbrx",
+            PreTokenizer::Pixtral => "pixtral",
         }
     }
 
@@ -385,9 +413,21 @@ impl Qwen2Tokenizer {
         let words = match self.pretokenizer {
             PreTokenizer::Qwen2 => qwen2_words(text),
             PreTokenizer::Qwen35 => qwen35_words(text),
+            PreTokenizer::Dbrx | PreTokenizer::Pixtral => bpe_words(text, false, 3),
         };
         for word in words {
             let byte_map = byte_to_unicode();
+            // Pixtral prefers the whole byte-encoded pretoken when present,
+            // even if its merge ranks would choose a different decomposition.
+            if self.pretokenizer == PreTokenizer::Pixtral {
+                let encoded: String = word.bytes().map(|b| byte_map[usize::from(b)]).collect();
+                if let Some(&id) = self.token_to_id.get(&encoded) {
+                    if matches!(self.tokens[id as usize].kind, TokenKind::Normal) {
+                        output.push(id);
+                        continue;
+                    }
+                }
+            }
             let mut symbols = Vec::new();
             symbols
                 .try_reserve(word.len())
@@ -575,18 +615,19 @@ fn is_number(character: char) -> bool {
 }
 
 fn qwen2_words(text: &str) -> Vec<&str> {
-    qwen_words(text, false)
+    bpe_words(text, false, 1)
 }
 
 fn qwen35_words(text: &str) -> Vec<&str> {
-    qwen_words(text, true)
+    bpe_words(text, true, 1)
 }
 
 /// Exact ordered alternatives from llama.cpp b11223 (4da633776), llama-vocab.cpp.
 /// Qwen35 changes the letter-run body from L to L|M and excludes M from punctuation.
 /// The optional prefix still excludes only CR, LF, L and N, not M. Contractions are
-/// explicitly ASCII case-insensitive; numbers remain individual Unicode N scalars.
-fn qwen_words(text: &str, include_marks: bool) -> Vec<&str> {
+/// explicitly ASCII case-insensitive. Qwen splits numbers into individual
+/// Unicode N scalars. DBRX and Pixtral allow runs of up to three.
+fn bpe_words(text: &str, include_marks: bool, number_limit: usize) -> Vec<&str> {
     let is_word = |character: char| {
         is_letter(character)
             || (include_marks && character.general_category_group() == GeneralCategoryGroup::Mark)
@@ -641,7 +682,11 @@ fn qwen_words(text: &str, include_marks: bool) -> Vec<&str> {
         }
 
         if is_number(current) {
+            let first = position;
             position += 1;
+            while position - first < number_limit && character(position).is_some_and(is_number) {
+                position += 1;
+            }
             push(position, &mut start, &mut ranges);
             continue;
         }
@@ -824,6 +869,31 @@ mod tests {
                 Some(byte)
             );
         }
+    }
+
+    #[test]
+    fn dbrx_and_pixtral_numeric_groups_are_three_unicode_scalars() {
+        assert_eq!(
+            bpe_words("1234567890 ١٢٣٤𝟜", false, 3),
+            ["123", "456", "789", "0", " ", "١٢٣", "٤𝟜"]
+        );
+        assert_eq!(
+            bpe_words("I'm e\u{301}x!\r\n", false, 3),
+            ["I", "'m", " e", "\u{301}x", "!\r\n"]
+        );
+        assert_eq!(qwen2_words("1234"), ["1", "2", "3", "4"]);
+    }
+
+    #[test]
+    fn pixtral_can_choose_a_whole_pretoken_before_applying_merge_ranks() -> Result<()> {
+        let file = TokenizerFixture::build()?;
+        let mut tokenizer = Qwen2Tokenizer::from_gguf(&Gguf::open(&file.path)?)?;
+        tokenizer.merge_ranks.clear();
+        tokenizer.pretokenizer = PreTokenizer::Pixtral;
+        assert_eq!(tokenizer.encode("ab", false)?, [256, 257]);
+        tokenizer.pretokenizer = PreTokenizer::Dbrx;
+        assert_eq!(tokenizer.encode("ab", false)?, [97, 98, 257]);
+        Ok(())
     }
 
     #[test]

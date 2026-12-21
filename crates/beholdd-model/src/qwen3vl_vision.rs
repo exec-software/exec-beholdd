@@ -168,7 +168,7 @@ impl Qwen3VlProjector {
     }
 }
 
-fn validate_text(architecture: QwenArchitecture, cfg: &Config) -> Result<()> {
+pub(crate) fn validate_text(architecture: QwenArchitecture, cfg: &Config) -> Result<()> {
     ensure!(
         architecture == QwenArchitecture::Qwen3VlText
             && cfg.dim() == PROJECTION
@@ -181,7 +181,7 @@ fn validate_text(architecture: QwenArchitecture, cfg: &Config) -> Result<()> {
             && cfg.rope_base() == 5_000_000.0
             && cfg.eps() == 1e-6
             && cfg.context() == 262144,
-        "projector requires the matching Qwen3-VL-8B text model"
+        "requires the matching Qwen3-VL-8B text model"
     );
     Ok(())
 }
