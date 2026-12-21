@@ -153,6 +153,46 @@ pub struct IncrementalAttentionConfig {
     pub scale: f32,
 }
 
+/// Maximum number of independent position-major vectors in one bounded matvec batch.
+pub const MAX_MATVEC_BATCH: usize = 8;
+
+fn validate_batch(
+    y: &[f32],
+    x: &[f32],
+    w: &Weight<'_>,
+    positions: usize,
+) -> Result<(), DeviceError> {
+    if !(1..=MAX_MATVEC_BATCH).contains(&positions)
+        || positions.checked_mul(w.cols) != Some(x.len())
+        || positions.checked_mul(w.rows) != Some(y.len())
+    {
+        return Err(DeviceError::Shape(format!(
+            "expected 1..={MAX_MATVEC_BATCH} positions of width {} -> {}, got {positions} positions, x={} y={}",
+            w.cols, w.rows, x.len(), y.len()
+        )));
+    }
+    Ok(())
+}
+
+// Exact single-position semantics on the caller's device, including zero widths.
+fn matvec_each<D: Device + ?Sized>(
+    device: &D,
+    y: &mut [f32],
+    x: &[f32],
+    w: &Weight<'_>,
+    positions: usize,
+) -> Result<(), DeviceError> {
+    validate_batch(y, x, w, positions)?;
+    for p in 0..positions {
+        device.matvec(
+            &mut y[p * w.rows..(p + 1) * w.rows],
+            &x[p * w.cols..(p + 1) * w.cols],
+            w,
+        )?;
+    }
+    Ok(())
+}
+
 /// Where arithmetic happens.
 ///
 /// Implementations must be deterministic: the same inputs give bit-identical outputs
@@ -177,6 +217,26 @@ pub trait Device: Send + Sync {
 
     /// `y[r] = sum_i W[r][i] * x[i]`, overwriting `y`.
     fn matvec(&self, y: &mut [f32], x: &[f32], w: &Weight<'_>) -> Result<(), DeviceError>;
+
+    /// Preferred tile width for independent projections against one weight.
+    /// Devices without a shared decode path use single-position scheduling.
+    fn matvec_batch_width(&self, _kind: GgmlType) -> usize {
+        1
+    }
+
+    /// Apply the same weight to 1..=[`MAX_MATVEC_BATCH`] position-major vectors.
+    /// Input and output are exact flat arrays of `positions * cols` and
+    /// `positions * rows` values. Each row has the same reduction order as
+    /// [`Device::matvec`]. The default uses this device's existing matvec.
+    fn matvec_batch(
+        &self,
+        y: &mut [f32],
+        x: &[f32],
+        w: &Weight<'_>,
+        positions: usize,
+    ) -> Result<(), DeviceError> {
+        matvec_each(self, y, x, w, positions)
+    }
 
     /// As [`Device::matvec`] but accumulating into `y`.
     ///

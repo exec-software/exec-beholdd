@@ -876,10 +876,25 @@ impl Qwen3Moe {
         add(product(&[chunk, dim])?, 4, 4)?; // hidden, attention input, FFN input, MoE output
         add(product(&[chunk, q_width])?, 4, 3)?; // q, q-normalised, attended
         add(product(&[chunk, kv_width])?, 4, 4)?; // k, v, k-normalised, cache append
-        add(dim, 4, 2)?; // attention projection and final-normalised row
+
+        // Qwen3-VL can share a packed decode across a small prompt tile.
+        // Budget for the widest eligible device even before device selection.
+        let tile = if self.architecture == QwenArchitecture::Qwen3VlText {
+            chunk.min(beholdd_backend::MAX_MATVEC_BATCH as u128)
+        } else {
+            1
+        };
+        if tile > 1 {
+            add(
+                beholdd_backend::cpu::Cpu::BATCH_ACCUMULATOR_BYTES as u128,
+                1,
+                1,
+            )?;
+        }
+        add(dim, 4, tile + 1)?; // attention projection tile and final-normalised row
         add(product(&[chunk, self.cfg.n_experts as u128])?, 4, 1)?; // router probabilities
         add(product(&[chunk, self.cfg.n_experts_used as u128])?, 4, 2)?; // selected weights plus transient selection weights
-        add(self.cfg.expert_ff as u128, 4, 2)?; // gate and up
+        add(self.cfg.expert_ff as u128, 4, 2 * tile)?; // gate and up
         add(dim, 4, 3)?; // attention, FFN and output norm vectors
         add(self.cfg.head_dim as u128, 4, 2)?; // query and key norm vectors
         add(self.cfg.head_dim as u128, 4, 1)?; // cosine + sine combined

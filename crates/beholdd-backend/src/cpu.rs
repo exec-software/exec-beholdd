@@ -37,6 +37,8 @@ use beholdd_kernel::{bf16, fp8, iquant, kquant, mxfp4, vecops};
 
 use crate::{AttentionConfig, Device, DeviceError, IncrementalAttentionConfig, RopeLayout, Weight};
 
+mod batch;
+
 /// Arithmetic on the host CPU.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Cpu;
@@ -456,6 +458,20 @@ impl Device for Cpu {
 
     fn matvec(&self, y: &mut [f32], x: &[f32], w: &Weight<'_>) -> Result<(), DeviceError> {
         self.run(y, x, w, 1.0, false)
+    }
+
+    fn matvec_batch_width(&self, kind: GgmlType) -> usize {
+        batch::width(kind)
+    }
+
+    fn matvec_batch(
+        &self,
+        y: &mut [f32],
+        x: &[f32],
+        w: &Weight<'_>,
+        positions: usize,
+    ) -> Result<(), DeviceError> {
+        self.run_batch(y, x, w, positions, Self::available_parallelism())
     }
 
     fn matvec_add(

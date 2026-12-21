@@ -288,7 +288,35 @@ impl ResidentTensor {
     }
 }
 
+// Keep single-position execution on the original device path, including
+// the last position of a prompt whose length is one beyond a full tile.
+fn project_tile(
+    device: &dyn Device,
+    output: &mut [f32],
+    input: &[f32],
+    weight: &Weight<'_>,
+    count: usize,
+) -> Result<()> {
+    if count == 1 {
+        device.matvec(output, input, weight)?;
+    } else {
+        device.matvec_batch(output, input, weight, count)?;
+    }
+    Ok(())
+}
+
 impl Qwen3Moe {
+    fn prefill_width(&self, device: &dyn Device, kind: GgmlType, positions: usize) -> usize {
+        if self.architecture == QwenArchitecture::Qwen3VlText && positions > 1 {
+            device
+                .matvec_batch_width(kind)
+                .clamp(1, beholdd_backend::MAX_MATVEC_BATCH)
+                .min(positions)
+        } else {
+            1
+        }
+    }
+
     /// Check every checkpoint tensor against a device before executing any arithmetic.
     ///
     /// `Qwen3Moe::load` binds checkpoint shapes without choosing a backend. This is the
@@ -1144,43 +1172,26 @@ impl Qwen3Moe {
         let mut q = zeroed_f32(q_len, "queries")?;
         let mut k = zeroed_f32(kv_len, "keys")?;
         let mut v = zeroed_f32(kv_len, "values")?;
-        {
-            let wq = self.load_bound(weights, &layer.wq, "query projection")?;
-            for position in 0..n_positions {
-                let input = &normalised[position * dim..(position + 1) * dim];
-                device
-                    .matvec(
-                        &mut q[position * q_width..(position + 1) * q_width],
-                        input,
-                        &wq.weight(),
-                    )
-                    .context("projecting queries")?;
-            }
-        }
-        {
-            let wk = self.load_bound(weights, &layer.wk, "key projection")?;
-            for position in 0..n_positions {
-                let input = &normalised[position * dim..(position + 1) * dim];
-                device
-                    .matvec(
-                        &mut k[position * kv_width..(position + 1) * kv_width],
-                        input,
-                        &wk.weight(),
-                    )
-                    .context("projecting keys")?;
-            }
-        }
-        {
-            let wv = self.load_bound(weights, &layer.wv, "value projection")?;
-            for position in 0..n_positions {
-                let input = &normalised[position * dim..(position + 1) * dim];
-                device
-                    .matvec(
-                        &mut v[position * kv_width..(position + 1) * kv_width],
-                        input,
-                        &wv.weight(),
-                    )
-                    .context("projecting values")?;
+        // Keep at most one packed projection alive. The three destinations
+        // are already position-major, so the tiles need no extra activation copy.
+        for (bound, label, context, output) in [
+            (&layer.wq, "query projection", "projecting queries", &mut q),
+            (&layer.wk, "key projection", "projecting keys", &mut k),
+            (&layer.wv, "value projection", "projecting values", &mut v),
+        ] {
+            let storage = self.load_bound(weights, bound, label)?;
+            let weight = storage.weight();
+            let tile = self.prefill_width(device, weight.kind, n_positions);
+            for first in (0..n_positions).step_by(tile) {
+                let end = first + tile.min(n_positions - first);
+                project_tile(
+                    device,
+                    &mut output[first * weight.rows..end * weight.rows],
+                    &normalised[first * dim..end * dim],
+                    &weight,
+                    end - first,
+                )
+                .context(context)?;
             }
         }
         drop(normalised);
@@ -1295,25 +1306,34 @@ impl Qwen3Moe {
         drop(k);
         drop(v);
 
-        let mut projected = zeroed_f32(dim, "attention projection scratch")?;
         {
+            let tile = self.prefill_width(device, layer.wo.tensor.kind(), n_positions);
+            let len = checked_product(tile, dim, "attention projection tile")?;
+            let mut projected = zeroed_f32(len, "attention projection scratch")?;
             let wo = self.load_bound(weights, &layer.wo, "attention output projection")?;
-            for position in 0..n_positions {
-                device
-                    .matvec(
-                        &mut projected,
-                        &attended[position * q_width..(position + 1) * q_width],
-                        &wo.weight(),
-                    )
-                    .context("projecting attention output")?;
-                let row = &mut hidden[position * dim..(position + 1) * dim];
-                device
-                    .add_in_place(row, &projected)
-                    .context("adding attention residual")?;
+            for first in (0..n_positions).step_by(tile) {
+                let count = tile.min(n_positions - first);
+                let end = first + count;
+                let projected = &mut projected[..count * dim];
+                project_tile(
+                    device,
+                    projected,
+                    &attended[first * q_width..end * q_width],
+                    &wo.weight(),
+                    count,
+                )
+                .context("projecting attention output")?;
+                for (row, result) in hidden[first * dim..end * dim]
+                    .chunks_exact_mut(dim)
+                    .zip(projected.chunks_exact(dim))
+                {
+                    device
+                        .add_in_place(row, result)
+                        .context("adding attention residual")?;
+                }
             }
         }
         drop(attended);
-        drop(projected);
 
         let ffn_norm = self.decode_bound(device, weights, &layer.ffn_norm, "FFN norm")?;
         let mut ffn_input = zeroed_f32(hidden_len, "normalised FFN input")?;
@@ -1331,30 +1351,41 @@ impl Qwen3Moe {
         let (ffn_output, experts, expert_weights, near_miss_experts) = match &layer.ffn {
             FeedForward::Dense { gate, up, down } => {
                 let mut output = zeroed_f32(hidden_len, "dense FFN output")?;
-                let mut gate_values = zeroed_f32(self.cfg.expert_ff, "dense gate scratch")?;
-                let mut up_values = zeroed_f32(self.cfg.expert_ff, "dense up scratch")?;
-                // Keep each full matrix resident across the position loop. A streaming
-                // source may satisfy `load_range` with real I/O, so loading here rather
-                // than per position is part of the execution contract for prefill.
+                let ff = self.cfg.expert_ff;
+                let tile = [gate, up, down]
+                    .into_iter()
+                    .map(|bound| self.prefill_width(device, bound.tensor.kind(), n_positions))
+                    .min()
+                    .unwrap();
+                let scratch = checked_product(tile, ff, "dense FFN tile")?;
+                let mut gate_values = zeroed_f32(scratch, "dense gate scratch")?;
+                let mut up_values = zeroed_f32(scratch, "dense up scratch")?;
+                // Keep each matrix alive across all tiles. Loading the three
+                // weights once per layer is part of the streaming contract.
                 let gate_weight = self.load_bound(weights, gate, "dense FFN gate")?;
                 let up_weight = self.load_bound(weights, up, "dense FFN up")?;
                 let down_weight = self.load_bound(weights, down, "dense FFN down")?;
-                for position in 0..n_positions {
-                    let input = &ffn_input[position * dim..(position + 1) * dim];
-                    device
-                        .matvec(&mut gate_values, input, &gate_weight.weight())
+                for first in (0..n_positions).step_by(tile) {
+                    let count = tile.min(n_positions - first);
+                    let end = first + count;
+                    let input = &ffn_input[first * dim..end * dim];
+                    let gate = &mut gate_values[..count * ff];
+                    let up = &mut up_values[..count * ff];
+                    project_tile(device, gate, input, &gate_weight.weight(), count)
                         .context("running dense FFN gate")?;
-                    device
-                        .matvec(&mut up_values, input, &up_weight.weight())
+                    project_tile(device, up, input, &up_weight.weight(), count)
                         .context("running dense FFN up projection")?;
-                    device.swiglu(&mut gate_values, &up_values, 0.0)?;
-                    device
-                        .matvec(
-                            &mut output[position * dim..(position + 1) * dim],
-                            &gate_values,
-                            &down_weight.weight(),
-                        )
-                        .context("running dense FFN down projection")?;
+                    for (g, u) in gate.chunks_exact_mut(ff).zip(up.chunks_exact(ff)) {
+                        device.swiglu(g, u, 0.0)?;
+                    }
+                    project_tile(
+                        device,
+                        &mut output[first * dim..end * dim],
+                        gate,
+                        &down_weight.weight(),
+                        count,
+                    )
+                    .context("running dense FFN down projection")?;
                 }
                 (output, Vec::new(), Vec::new(), Vec::new())
             }
@@ -2197,13 +2228,14 @@ mod tests {
         }
     }
 
-    struct BlockingCpu {
+    struct ProbeCpu {
         inner: Cpu,
         gate: Arc<OverlapGate>,
         blocked_first_dequantize: AtomicBool,
+        batches: Mutex<Vec<usize>>,
     }
 
-    impl Device for BlockingCpu {
+    impl Device for ProbeCpu {
         fn name(&self) -> &'static str {
             self.inner.name()
         }
@@ -2221,6 +2253,23 @@ mod tests {
 
         fn matvec(&self, y: &mut [f32], x: &[f32], weight: &Weight<'_>) -> Result<(), DeviceError> {
             self.inner.matvec(y, x, weight)
+        }
+
+        // Advertise batch support for the tiny f32 fixture so that the
+        // model's scheduling can be exercised without a large packed GGUF.
+        fn matvec_batch_width(&self, _kind: GgmlType) -> usize {
+            beholdd_backend::MAX_MATVEC_BATCH
+        }
+
+        fn matvec_batch(
+            &self,
+            y: &mut [f32],
+            x: &[f32],
+            weight: &Weight<'_>,
+            count: usize,
+        ) -> Result<(), DeviceError> {
+            self.batches.lock().unwrap().push(count);
+            self.inner.matvec_batch(y, x, weight, count)
         }
 
         fn matvec_add(
@@ -2859,10 +2908,11 @@ mod tests {
             .with_prefetch(32, 2, 1)
             .unwrap();
         let source = Arc::new(StreamingSource::new(reader.clone(), config).unwrap());
-        let device = BlockingCpu {
+        let device = ProbeCpu {
             inner: Cpu::new(),
             gate: gate.clone(),
             blocked_first_dequantize: AtomicBool::new(false),
+            batches: Mutex::default(),
         };
         let _release = ReleaseBackendOnDrop(gate.clone());
         let running_model = model.clone();
@@ -3638,6 +3688,76 @@ mod tests {
             gate_exps.tensor.nbytes() > memory.largest_request_bytes(),
             "the aggregate expert tensor must not be treated as one live request"
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn vl_cached_prefill_matches_scalar_through_partial_tiles_and_single_token_decode() {
+        let dir = tempdir("vl-prefill-remainder");
+        let path = dir.join("tiny-qwen3.gguf");
+        write_tiny_dense_checkpoint(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let mut model = QwenModel::load(&checkpoint).unwrap().core;
+        let source = ResidentSource::new(&checkpoint);
+        let probe = ProbeCpu {
+            inner: Cpu::new(),
+            gate: Arc::default(),
+            blocked_first_dequantize: AtomicBool::new(true),
+            batches: Mutex::default(),
+        };
+        let tokens = [0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 1];
+        for count in [9, 11] {
+            model.architecture = QwenArchitecture::Qwen3;
+            let scalar = model
+                .greedy_decode(&probe, &source, &tokens[..count], 3, false)
+                .unwrap();
+            assert!(probe.batches.lock().unwrap().is_empty());
+            model.architecture = QwenArchitecture::Qwen3VlText;
+            let batched = model
+                .greedy_decode(&probe, &source, &tokens[..count], 3, false)
+                .unwrap();
+            assert_eq!(scalar, batched);
+            // Q/K/V, attention output, gate/up/down per layer. A one-row
+            // remainder and later generation steps always use matvec.
+            let mut widths = std::mem::take(&mut *probe.batches.lock().unwrap());
+            widths.sort_unstable();
+            let mut expected = vec![8; 7 * model.layers.len()];
+            if count == 11 {
+                expected.splice(..0, vec![3; 7 * model.layers.len()]);
+            }
+            assert_eq!(widths, expected);
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn only_vl_prefill_uses_bounded_projection_and_dense_ffn_tiles() {
+        let dir = tempdir("vl-prefill-tile");
+        let path = dir.join("tiny-qwen3.gguf");
+        write_tiny_dense_checkpoint(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let mut model = QwenModel::load(&checkpoint).unwrap().core;
+        let cpu = Cpu::new();
+        // Keep the tiny geometry fixed and vary only the architecture for
+        // scheduling and memory planning. No VL checkpoint is needed here.
+        for positions in [1, 2, 7, 8, 9, 16] {
+            model.architecture = QwenArchitecture::Qwen3;
+            assert_eq!(model.prefill_width(&cpu, GgmlType(14), positions), 1);
+            let plain = model.greedy_decode_buffer_bytes(positions, 1).unwrap();
+
+            model.architecture = QwenArchitecture::Qwen3VlText;
+            let tile = positions.min(beholdd_backend::MAX_MATVEC_BATCH);
+            assert_eq!(model.prefill_width(&cpu, GgmlType(14), positions), tile);
+            assert_eq!(model.prefill_width(&cpu, GgmlType(0), positions), 1);
+            let vl = model.greedy_decode_buffer_bytes(positions, 1).unwrap();
+            let extra = (tile - 1) * (model.cfg.dim + 2 * model.cfg.expert_ff) * 4;
+            let sums = if tile > 1 {
+                Cpu::BATCH_ACCUMULATOR_BYTES
+            } else {
+                0
+            };
+            assert_eq!(vl - plain, extra as u64 + sums);
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 
