@@ -1005,6 +1005,7 @@ fn weight_and_recorded_payload_metadata_cannot_override_owned_extents() {
         Arc::new(NativeBatch {
             inner: Arc::clone(&device.inner),
             semantic_count: 0,
+            independent_rows: false,
             commands: Vec::new(),
             _retained: Vec::new(),
         }),

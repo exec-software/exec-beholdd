@@ -558,12 +558,57 @@ impl Command {
 pub struct CommandList {
     owner: Option<ExecutionOwner>,
     commands: Vec<Command>,
+    independent_rows: bool,
 }
 
 impl CommandList {
     /// Create an empty, as-yet-unowned command list.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Seal two or four independent overwrite projections into one command list.
+    ///
+    /// Each pair computes `outputs[i] = weight * inputs[i]`. Inputs may share
+    /// storage. Each output must be disjoint from every input and every other
+    /// output, including views of the same tensor. All operands must belong to
+    /// one device. Neither this list nor its clones accept subsequent appends.
+    ///
+    /// CPU recording executes the ordinary overwrite commands. Native recording
+    /// is opt-in for Qwen3-VL probe profiles only, with 1..=512 weight rows per
+    /// projection and the profile's existing format and column limits. Their
+    /// dispatches share one fence. Ordinary lists never request fence sharing.
+    pub fn independent_linear_rows(
+        weight: &PreparedWeight,
+        inputs: &[F32TensorView],
+        outputs: &[F32TensorView],
+    ) -> Result<Self, ExecutionError> {
+        if !matches!(inputs.len(), 2 | 4) || inputs.len() != outputs.len() {
+            return Err(ExecutionError::Shape(
+                "independent linear rows require two or four input/output pairs".into(),
+            ));
+        }
+        let mut list = Self::new();
+        for (index, (input, output)) in inputs.iter().zip(outputs).enumerate() {
+            list.linear(output, input, weight, LinearMode::Overwrite)?;
+            if inputs
+                .iter()
+                .chain(&outputs[..index])
+                .any(|view| output.overlaps(view))
+            {
+                return Err(ExecutionError::Shape(
+                    "independent linear outputs must be disjoint from every input and other output"
+                        .into(),
+                ));
+            }
+        }
+        list.independent_rows = true;
+        Ok(list)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "hag-native"))]
+    pub(crate) fn has_independent_rows(&self) -> bool {
+        self.independent_rows
     }
 
     /// Number of commands in the list.
@@ -826,6 +871,11 @@ impl CommandList {
     }
 
     fn accept_owners(&mut self, command: &Command) -> Result<(), ExecutionError> {
+        if self.independent_rows {
+            return Err(ExecutionError::Shape(
+                "cannot append to a sealed independent linear row group".into(),
+            ));
+        }
         let expected = self.owner.unwrap_or_else(|| command.primary_owner());
         command.for_each_owner(|resource, owner| expected.require(owner, resource))?;
         self.owner = Some(expected);
@@ -1909,6 +1959,76 @@ mod tests {
         require_send_sync::<RecordedBatch>();
         require_send_sync::<Submission>();
         accept_object(&CpuExecutionDevice::new());
+    }
+
+    #[test]
+    fn independent_linear_rows_replay_cpu_overwrites_with_shared_inputs() {
+        let device = CpuExecutionDevice::new();
+        let weight = prepare_f32(&device, &[1., 2., 3., 4.], 2, 2);
+        for count in [2, 4] {
+            let tensor = device.upload_f32(&[9.; 12]).unwrap();
+            let input = tensor.view(1, 2).unwrap();
+            let outputs: Vec<_> = (0..count)
+                .map(|i| tensor.view(3 + i * 2, 2).unwrap())
+                .collect();
+            let list = CommandList::independent_linear_rows(
+                &weight,
+                &vec![input.clone(); count],
+                &outputs,
+            )
+            .unwrap();
+            let mut clone = list.clone();
+            assert!(clone
+                .linear(&outputs[0], &input, &weight, LinearMode::Overwrite)
+                .is_err());
+            assert!(clone.copy_f32(&outputs[1], &input).is_err());
+            assert_eq!(clone.len(), count);
+            let batch = device.record(&clone).unwrap();
+            assert_eq!(batch.len(), count);
+            for (values, expected) in [([1., 2.], [5., 11.]), ([-2., 1.], [0., -2.])] {
+                device.write_f32(&input, &values).unwrap();
+                submit_and_wait(&device, &batch);
+                for output in &outputs {
+                    assert_eq!(read(&device, output).unwrap(), expected);
+                }
+                assert_eq!(read(&device, &tensor.view(0, 1).unwrap()).unwrap(), [9.]);
+                assert_eq!(
+                    read(&device, &tensor.view(3 + count * 2, 1).unwrap()).unwrap(),
+                    [9.]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn independent_linear_rows_reject_bad_counts_owners_shapes_and_cross_row_aliases() {
+        let device = CpuExecutionDevice::new();
+        let other = CpuExecutionDevice::new();
+        let weight = prepare_f32(&device, &[1.; 4], 2, 2);
+        let storage = device.allocate_f32(16).unwrap();
+        let view = |offset| storage.view(offset, 2).unwrap();
+        let inputs = [view(0), view(2)];
+        let outputs = [view(4), view(6)];
+        let rows = |x: &[F32TensorView], y: &[F32TensorView]| {
+            CommandList::independent_linear_rows(&weight, x, y)
+        };
+        for count in [0, 1, 3, 5] {
+            let destinations: Vec<_> = (0..count).map(|i| view(4 + i * 2)).collect();
+            assert!(rows(&vec![view(0); count], &destinations).is_err());
+        }
+        assert!(rows(&inputs, &outputs[..1]).is_err());
+        assert!(rows(&inputs, &[view(0), view(6)]).is_err());
+        assert!(rows(&inputs, &[view(3), view(6)]).is_err());
+        assert!(rows(&inputs, &[view(6), view(1)]).is_err());
+        assert!(rows(&inputs, &[view(4), view(5)]).is_err());
+        let short = storage.view(8, 1).unwrap();
+        assert!(rows(&[view(0), short.clone()], &outputs).is_err());
+        assert!(rows(&inputs, &[view(4), short]).is_err());
+        let foreign = other.allocate_f32(2).unwrap().view(0, 2).unwrap();
+        assert!(rows(&[view(0), foreign.clone()], &outputs).is_err());
+        assert!(rows(&inputs, &[view(4), foreign]).is_err());
+        let foreign_weight = prepare_f32(&other, &[1.; 4], 2, 2);
+        assert!(CommandList::independent_linear_rows(&foreign_weight, &inputs, &outputs).is_err());
     }
 
     #[test]

@@ -4,6 +4,9 @@
 //! arena and a bounded auxiliary arena for private scratch and immutable parameters.
 //! A logical batch executes in list order with one synchronous physical submission
 //! per overwrite linear/SwiGLU and two per scaled-add linear (matvec then add).
+//! The explicit Qwen3-VL independent row list is the only exception. It issues
+//! two or four same-weight overwrite dispatches in a single fenced submission,
+//! with up to 512 output elements per dispatch. Ordinary lists stay ordered.
 //! Unweighted RMSNorm uses one submission; weighted RMSNorm uses private resident
 //! scratch and a following pointwise multiply stage. Parameters are immutable, while input
 //! and weight tensor values are read when the recorded command executes.
@@ -518,14 +521,26 @@ pub struct NativeExecutionStats {
     pub host_write_bytes: u64,
     /// Successful explicit arena-to-host bytes.
     pub host_read_bytes: u64,
-    /// Physical dispatch calls attempted, including failures.
+    /// Individual dispatches attempted, including every row in a failed group.
     pub dispatch_attempts: u64,
     /// Successfully fenced and validated physical dispatches.
     pub dispatch_count: u64,
+    /// Fences avoided on successful independent row groups (one less than
+    /// the number of dispatches in each group). Ordinary lists contribute zero.
+    pub shared_fence_savings: u64,
     /// Fully completed logical batches, including empty batches.
     pub logical_submissions: u64,
     /// Further allocation, recording, transfers and submission are refused.
     pub poisoned: bool,
+}
+
+impl NativeExecutionStats {
+    /// Successfully completed physical submissions, one fence per independent
+    /// group or ordinary dispatch. Exact until the cumulative counters saturate.
+    pub fn completed_fences(&self) -> u64 {
+        self.dispatch_count
+            .saturating_sub(self.shared_fence_savings)
+    }
 }
 
 /// An explicit, experimental `ExecutionDevice`; never selected as a CPU fallback.
@@ -568,6 +583,37 @@ impl State {
         Ok(())
     }
 
+    fn dispatch_independent_rows(
+        &mut self,
+        commands: &[NativeDispatch],
+    ) -> Result<(), ExecutionError> {
+        // Recording validated one immutable overwrite dispatch per row. Build
+        // the bounded descriptor array on the stack even on repeated replay.
+        if !matches!(commands.len(), 2 | 4) {
+            return Err(incompatible("independent linear row count"));
+        }
+        let first = &commands[0];
+        let mut rows = [[first.bindings[1], first.bindings[2]]; 4];
+        for (row, command) in rows.iter_mut().zip(commands) {
+            *row = [command.bindings[1], command.bindings[2]];
+        }
+        let count = commands.len() as u64;
+        self.counters.dispatch_attempts = self.counters.dispatch_attempts.saturating_add(count);
+        let result = self.transport.dispatch_independent_rows(
+            first.program,
+            first.bindings[0],
+            &rows[..commands.len()],
+            first.scalars,
+            first.groups,
+        );
+        // An uncertain fence cannot be retried, including as serial dispatches.
+        self.observe(result)?;
+        self.counters.dispatch_count = self.counters.dispatch_count.saturating_add(count);
+        self.counters.shared_fence_savings =
+            self.counters.shared_fence_savings.saturating_add(count - 1);
+        Ok(())
+    }
+
     fn observe<T>(&mut self, result: Result<T, ExecutionError>) -> Result<T, ExecutionError> {
         if result.is_err() {
             self.poisoned = true;
@@ -589,6 +635,18 @@ trait Transport: Send {
         scalars: [u32; 2],
         groups: u32,
     ) -> Result<u64, ExecutionError>;
+    fn dispatch_independent_rows(
+        &mut self,
+        _program: usize,
+        _weight: BufferRegion,
+        _rows: &[[BufferRegion; 2]],
+        _scalars: [u32; 2],
+        _groups: u32,
+    ) -> Result<u64, ExecutionError> {
+        Err(backend(
+            "transport does not support independent linear rows",
+        ))
+    }
 }
 
 struct NativeTransport(ComputeQueue);
@@ -622,6 +680,25 @@ impl Transport for NativeTransport {
         // and disjoint descriptor extents. One to 256 wave64 groups cover the
         // output exactly; the immutable program masks the final partial group.
         unsafe { self.0.dispatch_regions(program, bindings, scalars, groups) }.map_err(backend)
+    }
+
+    fn dispatch_independent_rows(
+        &mut self,
+        program: usize,
+        weight: BufferRegion,
+        rows: &[[BufferRegion; 2]],
+        scalars: [u32; 2],
+        groups: u32,
+    ) -> Result<u64, ExecutionError> {
+        // SAFETY: recording admits only immutable VL overwrite kernels with
+        // identical weight and geometry. Each retained output is disjoint from
+        // all reads and other writes. Up to eight wave64 groups cover each
+        // row and the kernel masks its tail. Queue opening forbids tracing.
+        unsafe {
+            self.0
+                .dispatch_independent_rows(program, weight, rows, scalars, groups)
+        }
+        .map_err(backend)
     }
 }
 
@@ -740,6 +817,7 @@ struct NativeDispatch {
 struct NativeBatch {
     inner: Arc<Inner>,
     semantic_count: usize,
+    independent_rows: bool,
     commands: Vec<NativeDispatch>,
     // Every public/private allocation is retained once, including no-op operands.
     _retained: Vec<Arc<Allocation>>,
@@ -1003,6 +1081,65 @@ fn overlaps(first: BufferRegion, second: BufferRegion) -> bool {
     first.slot == second.slot
         && first.offset < second.offset + u64::from(second.length)
         && second.offset < first.offset + u64::from(first.length)
+}
+
+// Recheck the native descriptors before allocating any recording resources.
+// This supplements per-command planning, which validates owner, program,
+// geometry and extents against the selected profile and retained allocations.
+fn validate_independent_rows(
+    profile: NativeExecutionProfile,
+    plans: &[PlannedCommand],
+) -> Result<(), ExecutionError> {
+    use NativeExecutionProfile::*;
+    if !matches!(
+        profile,
+        Qwen3VlProbe | Qwen3VlVisionProbe | Qwen3VlMultimodalProbe
+    ) {
+        return Err(backend(
+            "independent linear rows require a Qwen3-VL probe profile",
+        ));
+    }
+    if !matches!(plans.len(), 2 | 4) {
+        return Err(incompatible("independent linear row count"));
+    }
+    fn overwrite(plan: &PlannedCommand) -> Result<&NativeDispatch, ExecutionError> {
+        match plan {
+            PlannedCommand::Linear {
+                command,
+                scale: None,
+                ..
+            } => Ok(command),
+            _ => Err(incompatible("independent linear overwrite")),
+        }
+    }
+    let first = overwrite(&plans[0])?;
+    if !(1..=512).contains(&first.scalars[1]) {
+        return Err(ExecutionError::Shape(
+            "independent linear projections require 1..=512 output rows".into(),
+        ));
+    }
+    for (index, plan) in plans.iter().enumerate() {
+        let command = overwrite(plan)?;
+        if command.program != first.program
+            || command.bindings[0] != first.bindings[0]
+            || command.scalars != first.scalars
+            || command.groups != first.groups
+        {
+            return Err(incompatible("independent linear weight or geometry"));
+        }
+        let output = command.bindings[2];
+        for (other_index, other) in plans.iter().enumerate() {
+            let other = overwrite(other)?;
+            if overlaps(output, other.bindings[1])
+                || (index != other_index && overlaps(output, other.bindings[2]))
+            {
+                return Err(backend(
+                    "independent linear outputs overlap another operand",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl NativeExecutionDevice {
@@ -2180,6 +2317,10 @@ impl ExecutionDevice for NativeExecutionDevice {
                 .map(|command| self.plan(command))
                 .collect::<Result<Vec<_>, _>>()?
         };
+        let independent_rows = commands.has_independent_rows();
+        if independent_rows {
+            validate_independent_rows(self.profile(), &plans)?;
+        }
         let mut resources = RecordingResources::new(self, &plans)?;
         let mut native = Vec::new();
         for plan in plans {
@@ -2191,6 +2332,7 @@ impl ExecutionDevice for NativeExecutionDevice {
             Arc::new(NativeBatch {
                 inner: Arc::clone(&self.inner),
                 semantic_count: commands.len(),
+                independent_rows,
                 commands: native,
                 _retained: resources.retained,
             }),
@@ -2207,17 +2349,21 @@ impl ExecutionDevice for NativeExecutionDevice {
         }
         {
             let mut state = self.state()?;
-            for command in &native.commands {
-                state.counters.dispatch_attempts =
-                    state.counters.dispatch_attempts.saturating_add(1);
-                let result = state.transport.dispatch(
-                    command.program,
-                    command.bindings,
-                    command.scalars,
-                    command.groups,
-                );
-                state.observe(result)?;
-                state.counters.dispatch_count = state.counters.dispatch_count.saturating_add(1);
+            if native.independent_rows {
+                state.dispatch_independent_rows(&native.commands)?;
+            } else {
+                for command in &native.commands {
+                    state.counters.dispatch_attempts =
+                        state.counters.dispatch_attempts.saturating_add(1);
+                    let result = state.transport.dispatch(
+                        command.program,
+                        command.bindings,
+                        command.scalars,
+                        command.groups,
+                    );
+                    state.observe(result)?;
+                    state.counters.dispatch_count = state.counters.dispatch_count.saturating_add(1);
+                }
             }
             state.counters.logical_submissions =
                 state.counters.logical_submissions.saturating_add(1);
@@ -2247,6 +2393,10 @@ impl ExecutionDevice for NativeExecutionDevice {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "native_rows_tests.rs"]
+mod native_rows_tests;
 
 #[cfg(test)]
 #[path = "native_vision_tests.rs"]
@@ -2368,7 +2518,7 @@ mod profile_tests {
         .unwrap()
     }
 
-    fn prepared(
+    pub(super) fn prepared(
         device: &NativeExecutionDevice,
         kind: u32,
         rows: usize,

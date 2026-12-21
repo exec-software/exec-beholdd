@@ -153,6 +153,7 @@ impl NativeFiniteCheck {
             Arc::new(NativeBatch {
                 inner: Arc::clone(&self.device.inner),
                 semantic_count: 1,
+                independent_rows: false,
                 commands,
                 _retained: retained,
             }),
