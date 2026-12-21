@@ -3,7 +3,7 @@ use std::str;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, TryLockError};
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use beholdd_backend::cpu::Cpu;
 use beholdd_format::Gguf;
 use beholdd_memory::{
@@ -35,6 +35,10 @@ mod native_qwen35;
 )]
 mod native_phase;
 
+#[path = "native_demiurge.rs"]
+mod native_demiurge;
+use native_demiurge::LoadedDemiurge;
+
 #[path = "native_embedding.rs"]
 mod native_embedding;
 use native_embedding::LoadedEncoder;
@@ -50,6 +54,7 @@ struct RegistryEntry {
     config: ModelConfig,
     loaded: Mutex<Option<Arc<LoadedModel>>>,
     encoder: Mutex<Option<Arc<LoadedEncoder>>>,
+    demiurge: Mutex<Option<Arc<LoadedDemiurge>>>,
 }
 
 struct LoadedModel {
@@ -148,6 +153,7 @@ impl NativeRuntime {
                     config: model.clone(),
                     loaded: Mutex::new(None),
                     encoder: Mutex::new(None),
+                    demiurge: Mutex::new(None),
                 },
             );
         }
@@ -186,6 +192,12 @@ impl NativeRuntime {
             self.registry
                 .iter()
                 .map(|(id, entry)| (id.as_str(), &entry.encoder)),
+            requested,
+        )?);
+        drop(take_other_loaded(
+            self.registry
+                .iter()
+                .map(|(id, entry)| (id.as_str(), &entry.demiurge)),
             requested,
         )?);
         Ok(())
@@ -379,11 +391,16 @@ impl InferenceRuntime for NativeRuntime {
         {
             architectures.push("nomic-bert");
         }
+        let mut model_formats = vec!["gguf"];
+        if self.config.models.iter().any(|m| m.demiurge.is_some()) {
+            architectures.push("moeoe-byte");
+            model_formats.push("pytorch-pt");
+        }
         RuntimeDescriptor {
             runtime: RuntimeKind::Native,
             execution_backends,
             architectures,
-            model_formats: vec!["gguf"],
+            model_formats,
             operations: RuntimeOperations { unload: true },
         }
     }
@@ -393,6 +410,9 @@ impl InferenceRuntime for NativeRuntime {
             .registry
             .get(model)
             .ok_or_else(|| UnloadError::NotFound(model.to_owned()))?;
+        if entry.config.demiurge.is_some() {
+            return unload_registered_model(&self.execution, &entry.demiurge);
+        }
         if entry.config.task == ModelTask::Embedding {
             return unload_registered_model(&self.execution, &entry.encoder);
         }
@@ -422,6 +442,19 @@ impl InferenceRuntime for NativeRuntime {
                         },
                     });
                 }
+                if entry.config.demiurge.is_some() {
+                    let loaded =
+                        inspect_published_model(&entry.demiurge, |_| true).unwrap_or(false);
+                    return Ok(ModelInfo {
+                        id: id.clone(),
+                        loaded,
+                        compatibility: if loaded {
+                            ModelCompatibility::Compatible(ModelCapabilities::CompletionOnly)
+                        } else {
+                            ModelCompatibility::Unverified
+                        },
+                    });
+                }
                 let observed = inspect_published_model(&entry.loaded, |model| {
                     observe_liveness(&model.execution, &model.probe, |probe| {
                         model.model.probe(probe)
@@ -439,6 +472,17 @@ impl InferenceRuntime for NativeRuntime {
                 })
             })
             .collect()
+    }
+
+    fn model_profile(&self, model: &str) -> Option<crate::ModelProfile> {
+        let profile = self.registry.get(model)?.config.demiurge.as_ref()?;
+        Some(crate::ModelProfile {
+            display_name: profile.display_name.clone(),
+            context_bytes: beholdd_model::demiurge::WINDOW,
+            max_output_bytes: profile.max_output_bytes,
+            checkpoint_sha256: profile.sha256.clone(),
+            metrics_path: profile.metrics_path.clone(),
+        })
     }
 
     fn model_task(&self, model: &str) -> ModelTask {
@@ -499,6 +543,9 @@ impl InferenceRuntime for NativeRuntime {
             return Err(EmbeddingError::WrongTask.into());
         }
         control().context("checking chat-template control before admission")?;
+        if entry.config.demiurge.is_some() {
+            return Ok(ChatTemplate::Legacy);
+        }
         let _admission = lock_runtime_execution(&self.execution, control)?;
         let loaded = entry
             .loaded
@@ -597,7 +644,11 @@ impl InferenceRuntime for NativeRuntime {
         Ok(GenerateRequest {
             model: model.to_owned(),
             prompt: prompt.to_owned(),
-            max_new_tokens: resolved,
+            max_new_tokens: entry
+                .config
+                .demiurge
+                .as_ref()
+                .map_or(resolved, |d| resolved.min(d.max_output_bytes)),
         })
     }
 
@@ -622,6 +673,9 @@ impl InferenceRuntime for NativeRuntime {
         }
         if request.max_new_tokens == 0 {
             return Err(RequestError::InvalidOutputLimit.into());
+        }
+        if let Some(profile) = &entry.config.demiurge {
+            return self.generate_demiurge(entry, profile, &request, control, on_text);
         }
         let phases =
             native_phase::Recorder::new(entry.config.execution_backend == ExecutionBackend::Hag);
@@ -750,11 +804,46 @@ impl InferenceRuntime for NativeRuntime {
     }
 }
 
-fn checkpoint_metadata(
-    config: &ModelConfig,
-    control: &mut (dyn FnMut() -> Result<()> + Send),
-) -> Result<Arc<Gguf>> {
-    control().context("checking generation control before checkpoint metadata")?;
+fn fit_budget(
+    payload: u64,
+    workspace: u64,
+    headroom: u64,
+    configured: Option<u64>,
+    retire_previous: impl FnOnce() -> Result<()>,
+    available: impl FnOnce() -> Result<u64>,
+    cold: bool,
+) -> Result<u64> {
+    let required = payload
+        .checked_add(workspace)
+        .and_then(|v| v.checked_add(headroom))
+        .context("resident memory forecast overflow")?;
+    let check = |budget: u64| -> Result<()> {
+        ensure!(
+            required <= budget,
+            "resident model requires {required} bytes, budget is {budget}"
+        );
+        Ok(())
+    };
+    // Preserve a healthy warm model if the request cannot fit an explicit limit.
+    if let Some(budget) = configured {
+        check(budget)?;
+    }
+    if cold {
+        retire_previous()?;
+    }
+    // Compute the implicit limit only after releasing any previous owner.
+    let available = available()?;
+    let budget = configured.unwrap_or(available / 2);
+    check(budget)?;
+    let additional = if cold { budget } else { workspace };
+    ensure!(
+        additional <= available,
+        "resident model needs {additional} available bytes, only {available} remain"
+    );
+    Ok(budget)
+}
+
+fn check_model_storage(config: &ModelConfig) -> Result<StorageOverride> {
     let storage_override = if config.allow_unsafe_storage {
         StorageOverride::AllowUnsafe
     } else {
@@ -763,6 +852,15 @@ fn checkpoint_metadata(
     check_checkpoint_storage([&config.path], storage_override).with_context(|| {
         format!("preflighting checkpoint path for model {:?}; set allow_unsafe_storage: true only to explicitly accept network, rotational, mixed, or unknown storage", config.id)
     })?;
+    Ok(storage_override)
+}
+
+fn checkpoint_metadata(
+    config: &ModelConfig,
+    control: &mut (dyn FnMut() -> Result<()> + Send),
+) -> Result<Arc<Gguf>> {
+    control().context("checking generation control before checkpoint metadata")?;
+    let storage_override = check_model_storage(config)?;
     control().context("checking generation control before GGUF metadata")?;
     let checkpoint = Arc::new(
         Gguf::open(&config.path)
@@ -941,6 +1039,7 @@ struct Utf8Sink<'a> {
     callback: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
     pending: Vec<u8>,
     text: String,
+    replace_invalid: bool,
 }
 
 impl<'a> Utf8Emitter<'a> {
@@ -979,6 +1078,7 @@ impl<'a> Utf8Sink<'a> {
             callback,
             pending: Vec::new(),
             text: String::new(),
+            replace_invalid: false,
         }
     }
 
@@ -1005,6 +1105,12 @@ impl<'a> Utf8Sink<'a> {
                         continue;
                     }
                     if let Some(length) = error.error_len() {
+                        if self.replace_invalid {
+                            (self.callback)("�")?;
+                            self.text.push('�');
+                            self.pending.drain(..length);
+                            continue;
+                        }
                         bail!(
                             "generated token bytes contain invalid UTF-8 at the current boundary ({length}-byte invalid sequence)"
                         );
@@ -1015,8 +1121,11 @@ impl<'a> Utf8Sink<'a> {
         }
     }
 
-    fn finish(self) -> Result<String> {
-        if !self.pending.is_empty() {
+    fn finish(mut self) -> Result<String> {
+        if self.replace_invalid && !self.pending.is_empty() {
+            (self.callback)("�")?;
+            self.text.push('�');
+        } else if !self.pending.is_empty() {
             bail!(
                 "generation ended with an incomplete {}-byte UTF-8 sequence",
                 self.pending.len()

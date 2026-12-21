@@ -137,6 +137,7 @@ dependencies = [
  "anyhow",
  "beholdd-core",
  "serde_json",
+ "sha2",
  "thiserror",
 ]
 

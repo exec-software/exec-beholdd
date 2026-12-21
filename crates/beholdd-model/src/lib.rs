@@ -19,6 +19,7 @@
 
 pub mod artifact;
 pub mod deepseek4;
+pub mod demiurge;
 pub mod execution;
 pub mod laguna;
 /// MiMo-V2 family (`mimo2`): hybrid sliding-window/full attention with sinks, asymmetric

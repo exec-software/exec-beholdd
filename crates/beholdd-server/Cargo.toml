@@ -7,7 +7,7 @@ repository.workspace = true
 
 [features]
 default = ["managed-workers"]
-managed-workers = ["beholdd-runtime/managed-workers", "dep:libc"]
+managed-workers = ["beholdd-runtime/managed-workers"]
 hag-openmythos = ["hag-native", "beholdd-runtime/hag-openmythos"]
 hag-native = ["beholdd-runtime/hag-native"]
 
@@ -22,7 +22,7 @@ tokio = { version = "=1.52.3", features = ["macros", "net", "rt-multi-thread", "
 tokio-stream = "=0.1.18"
 
 [target.'cfg(unix)'.dependencies]
-libc = { version = "0.2", optional = true }
+libc = "0.2"
 
 [dev-dependencies]
 beholdd-embed = { path = "../beholdd-embed", default-features = false }

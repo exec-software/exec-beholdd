@@ -15,7 +15,8 @@ const FACTORS: usize = 4;
 const CHANNELS: usize = WIDTH / SLOTS;
 const EXPERT: usize = WIDTH * CHANNELS;
 const BANK: usize = SLOTS * FACTORS * EXPERT;
-const WINDOW: usize = 512;
+/// Maximum byte context and per-request output bound.
+pub const WINDOW: usize = 512;
 const EPSILON: f32 = 1e-6;
 
 type Hidden = [f32; WIDTH];

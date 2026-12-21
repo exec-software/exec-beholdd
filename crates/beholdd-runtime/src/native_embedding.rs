@@ -7,7 +7,7 @@ use beholdd_backend::cpu::Cpu;
 use beholdd_memory::{available_memory, FullyResidentSource};
 use beholdd_model::nomic::{NomicBert, WIDTH};
 
-use super::{checkpoint_metadata, lock_runtime_execution, NativeRuntime};
+use super::{checkpoint_metadata, fit_budget, lock_runtime_execution, NativeRuntime};
 use crate::{EmbeddingError, Embeddings, ModelTask, MAX_EMBEDDING_BATCH};
 
 pub(super) struct LoadedEncoder {
@@ -50,45 +50,6 @@ fn workspace_for(model: &NomicBert, batch: &[Vec<usize>]) -> Result<u64> {
         .max()
         .context("empty embedding batch")?;
     model.workspace_bytes(longest)
-}
-
-fn fit_budget(
-    payload: u64,
-    workspace: u64,
-    headroom: u64,
-    configured: Option<u64>,
-    retire_previous: impl FnOnce() -> Result<()>,
-    available: impl FnOnce() -> Result<u64>,
-    cold: bool,
-) -> Result<u64> {
-    let required = payload
-        .checked_add(workspace)
-        .and_then(|v| v.checked_add(headroom))
-        .context("embedding memory forecast overflow")?;
-    let check = |budget: u64| -> Result<()> {
-        ensure!(
-            required <= budget,
-            "Nomic embedding requires {required} bytes, budget is {budget}"
-        );
-        Ok(())
-    };
-    // Preserve a healthy warm model if the request cannot fit an explicit limit.
-    if let Some(budget) = configured {
-        check(budget)?;
-    }
-    if cold {
-        retire_previous()?;
-    }
-    // Compute the implicit limit only after releasing any previous owner.
-    let available = available()?;
-    let budget = configured.unwrap_or(available / 2);
-    check(budget)?;
-    let additional = if cold { budget } else { workspace };
-    ensure!(
-        additional <= available,
-        "Nomic embedding needs {additional} available bytes, only {available} remain"
-    );
-    Ok(budget)
 }
 
 impl NativeRuntime {

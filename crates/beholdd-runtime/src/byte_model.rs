@@ -142,8 +142,12 @@ impl InferenceRuntime for ConfiguredRuntime {
                 ..RuntimeDescriptor::default()
             }
         };
-        profile.architectures.push("moeoe-byte");
-        profile.model_formats.push("pytorch-pt");
+        if !profile.architectures.contains(&"moeoe-byte") {
+            profile.architectures.push("moeoe-byte");
+        }
+        if !profile.model_formats.contains(&"pytorch-pt") {
+            profile.model_formats.push("pytorch-pt");
+        }
         profile.execution_backends.push("pytorch-cpu");
         profile.operations = RuntimeOperations { unload: true };
         profile
@@ -174,13 +178,15 @@ impl InferenceRuntime for ConfiguredRuntime {
     }
 
     fn model_profile(&self, model: &str) -> Option<ModelProfile> {
-        self.byte_model(model).map(|config| ModelProfile {
-            display_name: config.display_name.clone(),
-            context_bytes: CONTEXT_BYTES,
-            max_output_bytes: config.max_output_bytes,
-            checkpoint_sha256: config.sha256.clone(),
-            metrics_path: config.metrics_path.clone(),
-        })
+        self.byte_model(model)
+            .map(|config| ModelProfile {
+                display_name: config.display_name.clone(),
+                context_bytes: CONTEXT_BYTES,
+                max_output_bytes: config.max_output_bytes,
+                checkpoint_sha256: config.sha256.clone(),
+                metrics_path: config.metrics_path.clone(),
+            })
+            .or_else(|| self.native.model_profile(model))
     }
 
     fn model_task(&self, model: &str) -> crate::ModelTask {

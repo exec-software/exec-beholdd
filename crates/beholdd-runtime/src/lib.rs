@@ -22,8 +22,8 @@ pub mod video;
 #[cfg(feature = "managed-workers")]
 pub use byte_model::{ByteModelConfig, ConfiguredRuntime};
 pub use config::{
-    ExecutionBackend, HagConfig, HagQwen35Config, ModelConfig, ModelTask, RuntimeConfig,
-    DEFAULT_RUNTIME_HEADROOM_BYTES,
+    DemiurgeConfig, ExecutionBackend, HagConfig, HagQwen35Config, ModelConfig, ModelTask,
+    RuntimeConfig, DEFAULT_RUNTIME_HEADROOM_BYTES,
 };
 pub use native::NativeRuntime;
 #[cfg(feature = "managed-workers")]
