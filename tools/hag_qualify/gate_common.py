@@ -186,10 +186,24 @@ def validate_ui_client_host(profile, value='separate'):
     return value
 
 
+def require_model_backend(descriptor, backend, *, replay_root=None):
+    """Live discovery must name its route. Only older frozen contracts may omit it."""
+    if type(descriptor) is not dict or backend not in ('cpu', 'hag'):
+        raise ValueError('invalid model execution backend check')
+    if 'execution_backend' not in descriptor and replay_root is not None:
+        contract = read_json(replay_root / 'qualification-contract.json')
+        if 'require_model_execution_backend' not in contract:
+            return
+    if descriptor.get('execution_backend') != backend:
+        raise ValueError(f'model execution backend differs: expected {backend}')
+
+
 def approved_contract(root=ROOT):
     contract = read_json(root / 'qualification-contract.json')
     if contract.get('status') != 'approved_before_execution':
         raise ValueError('answer fixtures and bounds must be approved before execution')
+    if 'require_model_execution_backend' in contract and contract['require_model_execution_backend'] is not True:
+        raise ValueError('model execution backend evidence cannot be disabled')
     spec = profile_spec(contract.get('profile'))
     ui_client_host = validate_ui_client_host(spec['profile'], contract.get('ui_client_host')
         if spec['profile'] in UI_PROFILES else contract.get('ui_client_host', 'separate'))

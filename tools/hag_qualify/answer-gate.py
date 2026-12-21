@@ -21,7 +21,7 @@ import time
 
 from profiles import fixture_profile, profile_spec, profile_limits, GROUNDED_PROFILE, GROUNDED_PROFILES, PROJECT_PROFILE, HISTORY_PROFILE, TEMPLATE_HISTORY_PROFILE, C2048_PROFILES, profile_deadlines
 from answer_quality import quality_assessment
-from gate_common import client_identity
+from gate_common import client_identity, require_model_backend
 from gate_common import PHASE_ENVIRONMENT, approved_contract, phase_diagnostics
 
 ROOT = Path(__file__).resolve().parent
@@ -212,6 +212,7 @@ class Server:
         status, value = self.json('GET', '/v1/models')
         require(status == 200 and len(value.get('data', [])) == 1, 'model list differs')
         model = value['data'][0]
+        require_model_backend(model, self.backend)
         require(model.get('id') == MODEL_ID and model.get('loaded') is loaded, 'model residency differs')
         limit = model.get('execution_limits', {}).get('max_evaluated_tokens')
         require((type(limit) is int and limit == self.capacity) if self.backend == 'hag' else limit is None,
@@ -224,7 +225,7 @@ class Server:
                 and value.get('service') == 'beholdd' and value.get('generation') == 2
                 and value.get('execution_backends') == (['cpu', 'hag'] if self.backend == 'hag' else ['cpu']),
                 'runtime identity differs')
-        self.model(False)
+        return self.model(False)['execution_backend']
 
     def event(self, count):
         deadline = time.monotonic() + 15
@@ -668,6 +669,7 @@ def grounded_client_record(server, fixture, path, prefix, stream, profile):
     require(status == 200 and type(listed) is dict and type(listed.get('data')) is list
             and len(listed['data']) == 1, 'grounded model descriptor list differs')
     descriptor = listed['data'][0]
+    require_model_backend(descriptor, 'hag')
     require(type(descriptor) is dict and descriptor.get('id') == MODEL_ID
             and type(descriptor.get('loaded')) is bool
             and type(descriptor.get('execution_limits')) is dict
@@ -825,6 +827,7 @@ def qualified_prerequisite(root, stage, identities, profile=None):
             and result.get('checkpoint_sha256') == identities['checkpoint_sha256']
             and result.get('gate_files') == identities['gate_files'], 'prerequisite identity/qualification differs: ' + stage)
     report = read_json(root / (stage + '-report.json'))
+    require_model_backend(report, 'cpu' if stage == 'cpu-reference' else 'hag', replay_root=root)
     require(result.get('probe') == report, 'prerequisite log report differs: ' + stage)
     require(result.get('client_identity') == report.get('client_identity') == identities.get('client_identity'),
             'prerequisite client identity differs: ' + stage)
@@ -899,7 +902,7 @@ def execute(stage, root=ROOT):
         require(not path.exists(), 'CPU reference already exists')
         answers = []
         with Server(root, 'cpu', stage, limits['capacity'], profile, **server_options) as server:
-            server.identity()
+            report['execution_backend'] = server.identity()
             for fixture in fixtures:
                 answer, _ = complete(server, fixture, root / (stage + '-' + fixture['id'] + '-response.json'), profile)
                 answers.append(answer)
@@ -924,7 +927,7 @@ def execute(stage, root=ROOT):
             report['answers_result_sha256'] = answers_sha
         events = []
         with Server(root, 'hag', stage, limits['capacity'], profile, **server_options) as server:
-            server.identity()
+            report['execution_backend'] = server.identity()
             if stage == 'answers':
                 answers = []
                 if profile in GROUNDED_PROFILES:

@@ -221,6 +221,7 @@ class AnswerGateTests(unittest.TestCase):
              patch.object(gate, 'qualified_prerequisite', return_value=(None, prior, 'answers-result')), \
              patch('builtins.print'):
             server_type.return_value.__enter__.return_value.event.side_effect = events
+            server_type.return_value.__enter__.return_value.identity.return_value = 'hag'
             gate.execute('timing', self.root)
         complete.assert_called_once()
         python_stream.assert_not_called()
@@ -491,6 +492,24 @@ class AnswerGateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gate.event_success(server, 1, answer)
 
+    def test_live_discovery_requires_the_actual_model_route_even_when_features_match(self):
+        for backend in ('cpu', 'hag'):
+            server = gate.Server(self.root, backend, 'cpu-reference' if backend == 'cpu' else 'answers')
+            model = {'id': gate.MODEL_ID, 'loaded': False, 'execution_backend': backend,
+                     'execution_limits': {'max_evaluated_tokens': 128 if backend == 'hag' else None}}
+            info = {'runtime': 'native', 'service': 'beholdd', 'generation': 2,
+                    'execution_backends': ['cpu', 'hag'] if backend == 'hag' else ['cpu']}
+            with patch.object(server, 'json', side_effect=[(200, info), (200, {'data': [model]})]):
+                self.assertEqual(server.identity(), backend)
+            for bad in ({}, {'execution_backend': 'cpu' if backend == 'hag' else 'hag'},
+                        {'execution_backend': None}, {'execution_backend': True}):
+                descriptor = {key: value for key, value in model.items() if key != 'execution_backend'}
+                descriptor.update(bad)
+                with self.subTest(backend=backend, bad=bad), patch.object(
+                        server, 'json', side_effect=[(200, info), (200, {'data': [descriptor]})]):
+                    with self.assertRaisesRegex(ValueError, 'model execution backend'):
+                        server.identity()
+
     def test_cpu_stage_records_one_request_and_one_capacity_ceiling(self):
         gate.write_json(self.root / 'answer-fixtures.json', FIXTURE_DOCUMENT)
         answer = gate.generation(200, response(), fixture())
@@ -499,6 +518,7 @@ class AnswerGateTests(unittest.TestCase):
              patch.object(gate, 'Server') as server_type, \
              patch.object(gate, 'complete', return_value=(answer, .1)) as complete, \
              patch.object(gate, 'audit_events', return_value=[]), patch('builtins.print'):
+            server_type.return_value.__enter__.return_value.identity.return_value = 'cpu'
             gate.execute('cpu-reference', self.root)
         server_type.assert_called_once_with(self.root, 'cpu', 'cpu-reference', 128, 'list-c128')
         complete.assert_called_once()
@@ -535,6 +555,7 @@ class AnswerGateTests(unittest.TestCase):
                  patch('builtins.print'):
                 server = server_type.return_value.__enter__.return_value
                 server.event.side_effect = events
+                server_type.return_value.__enter__.return_value.identity.return_value = 'cpu' if stage == 'cpu-reference' else 'hag'
                 gate.execute(stage, root)
             self.assertEqual(complete.call_count, 3)
             self.assertEqual([call.args[1]['id'] for call in complete.call_args_list], list(expected))
@@ -579,6 +600,7 @@ class AnswerGateTests(unittest.TestCase):
                  patch('builtins.print'):
                 server = server_type.return_value.__enter__.return_value
                 server.event.side_effect = events
+                server_type.return_value.__enter__.return_value.identity.return_value = 'cpu' if stage == 'cpu-reference' else 'hag'
                 gate.execute(stage, root)
             self.assertEqual([call.args[3] for call in complete.call_args_list], [profile] * 3)
             report = gate.read_json(root / (stage + '-report.json'))
@@ -629,6 +651,7 @@ class AnswerGateTests(unittest.TestCase):
              patch('builtins.print'):
             server = server_type.return_value.__enter__.return_value
             server.event.side_effect = events
+            server_type.return_value.__enter__.return_value.identity.return_value = 'hag'
             gate.execute('timing', self.root)
         complete.assert_called_once()
         self.assertEqual(complete.call_args.args[1]['id'], 'list_1_to_8')
@@ -659,6 +682,7 @@ class AnswerGateTests(unittest.TestCase):
              patch.object(gate, 'qualified_prerequisite', return_value=(None, prior, 'answers-result')), \
              patch('builtins.print'):
             server_type.return_value.__enter__.return_value.event.side_effect = events
+            server_type.return_value.__enter__.return_value.identity.return_value = 'hag'
             gate.execute('timing', self.root)
         self.assertEqual(complete.call_args.args[3], profile)
         self.assertEqual([call.args[1]['id'] for call in stream.call_args_list], ['list_1_to_8'] * 3)
@@ -865,7 +889,7 @@ class AnswerGateTests(unittest.TestCase):
 
     def test_prerequisite_binds_qualified_result_to_identical_report_and_freeze(self):
         identity = {'binary_sha256': 'b', 'source_manifest_sha256': 's', 'checkpoint_sha256': 'c', 'gate_files': {}}
-        report = {'reference_sha256': 'r'}
+        report = {'execution_backend': 'cpu', 'reference_sha256': 'r'}
         result = {'mode': 'cpu-reference', 'qualified': True, 'failures': [], 'exit_code': 0,
                   **identity, 'probe': report}
         gate.write_json(self.root / 'cpu-reference-result.json', result)
@@ -880,13 +904,13 @@ class AnswerGateTests(unittest.TestCase):
     def test_backend_parity_prerequisite_cannot_cross_profile_or_policy_metadata(self):
         profile = 'backend-parity-c128'
         identities = {'binary_sha256': 'b', 'source_manifest_sha256': 's', 'checkpoint_sha256': 'c', 'gate_files': {}}
-        report = {'profile': profile, **policy(profile)}
+        report = {'profile': profile, 'execution_backend': 'cpu', **policy(profile)}
         result = {'mode': 'cpu-reference', 'profile': profile, 'qualified': True, 'failures': [],
                   'exit_code': 0, **identities, 'probe': report}
         gate.write_json(self.root / 'cpu-reference-report.json', report)
         gate.write_json(self.root / 'cpu-reference-result.json', result)
         self.assertEqual(gate.qualified_prerequisite(self.root, 'cpu-reference', identities, profile)[1], report)
-        for changed in ({'profile': 'semantic-c128'}, {'qualification_kind': 'semantic_and_backend_parity'},
+        for changed in ({'profile': 'semantic-c128'}, {'execution_backend': 'hag'}, {'qualification_kind': 'semantic_and_backend_parity'},
                         {'require_semantic_match': True}, {'quality_is_diagnostic': False},
                         {'require_semantic_match': 0}, {'quality_is_diagnostic': 1}):
             bad_report = {**report, **changed}
@@ -911,7 +935,7 @@ class AnswerGateTests(unittest.TestCase):
             artifact = {'schema': 1, 'execution': 'cpu-reference', 'capacity': 128, 'identities': identities,
                         'profile': artifact_profile, 'answers': answers, 'cpu_exit_code': 0, 'final_unloaded': True}
             gate.write_json(root / 'cpu-reference.json', artifact)
-            report = {'profile': report_profile, **policy(report_profile), 'reference_sha256': gate.digest(root / 'cpu-reference.json'),
+            report = {'profile': report_profile, 'execution_backend': 'cpu', **policy(report_profile), 'reference_sha256': gate.digest(root / 'cpu-reference.json'),
                       'answers': answers}
             gate.write_json(root / 'cpu-reference-report.json', report)
             gate.write_json(root / 'cpu-reference-result.json', {'mode': 'cpu-reference', 'qualified': True,
@@ -1078,6 +1102,7 @@ class GroundedGateTests(unittest.TestCase):
                  patch.object(gate, 'qualified_prerequisite', return_value=(None, prior, 'answers-result')), \
                  patch('builtins.print'):
                 server_type.return_value.__enter__.return_value.event.side_effect = events
+                server_type.return_value.__enter__.return_value.identity.return_value = 'cpu' if stage == 'cpu-reference' else 'hag'
                 gate.execute(stage, root)
             python_chat.assert_not_called()
             chat.assert_called_once()
@@ -1293,6 +1318,7 @@ class HistoryGateTests(unittest.TestCase):
             server = server_type.return_value.__enter__.return_value
             server.open.return_value = connection, reply
             with self.assertRaisesRegex(ValueError, '^thinking tags are stray, nested, repeated or malformed$'):
+                server_type.return_value.__enter__.return_value.identity.return_value = 'cpu'
                 gate.execute('cpu-reference', self.root)
         server_type.assert_called_once_with(self.root, 'cpu', 'cpu-reference', 2048, self.profile)
         server_type.return_value.__exit__.assert_called_once()
@@ -1347,6 +1373,7 @@ class HistoryGateTests(unittest.TestCase):
                  patch.object(gate, 'qualified_prerequisite', return_value=(None, prior, 'answers-result')), \
                  patch('builtins.print'):
                 server_type.return_value.__enter__.return_value.event.side_effect = events
+                server_type.return_value.__enter__.return_value.identity.return_value = 'cpu' if stage == 'cpu-reference' else 'hag'
                 gate.execute(stage, root)
             self.assertEqual(cpu.call_count, int(stage == 'cpu-reference'))
             self.assertEqual(chat.call_count, int(stage != 'cpu-reference'))

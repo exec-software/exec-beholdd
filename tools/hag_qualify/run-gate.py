@@ -21,7 +21,7 @@ from gate_common import (ROOT, STOP_CGROUP_BYTES, PROCESS_MEMORY_STOP, model_pat
 from profiles import (fixture_profile, profile_spec, profile_limits, GROUNDED_PROFILE, GROUNDED_PROFILES,
                       PROJECT_PROFILE, LIFECYCLE_PROFILE, GENERATED_HISTORY_PROFILE, UI_HISTORY_PROFILE, UI_STOP_PROFILE, UI_PROFILES, C2048_PROFILES, profile_deadlines, profile_modes)
 from answer_quality import quality_assessment
-from gate_common import client_identity
+from gate_common import client_identity, require_model_backend
 
 
 def timestamp():
@@ -332,6 +332,7 @@ def validate_grounded_client(root, stem, record, request, identity, mode, profil
         raise ValueError('grounded client envelope differs')
     require_fields(envelope, {'profile': profile, 'request': request})
     descriptor = envelope['model_descriptor']
+    require_model_backend(descriptor, 'hag', replay_root=root)
     require_fields(descriptor, {'id':'hag-context-qwen3-0.6b', 'object':'model', 'owned_by':'beholdd',
                                 'execution_limits':{'max_evaluated_tokens':limits['capacity']}, 'loaded':mode == 'stream'})
     client = record.get('client')
@@ -583,6 +584,7 @@ def probe_evidence(mode, text, root=ROOT):
     if type(report) is not dict:
         raise ValueError('answer report must be an object')
     require_client_identity(report, client)
+    require_model_backend(report, 'cpu' if mode == 'cpu-reference' else 'hag', replay_root=root)
     limits = profile_limits(contract['profile'])
     grounded = contract['profile'] in GROUNDED_PROFILES
     if grounded and client is None:

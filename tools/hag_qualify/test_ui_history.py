@@ -77,7 +77,7 @@ class Evidence:
                route='/v1/beholdd/info')
         for name, loaded in (('cold', False), ('after-turn-1', True), ('after-turn-2', True), ('unloaded', False)):
             record(name + '-model', {'data': [{'id': proof.MODEL_ID, 'loaded': loaded,
-                   'execution_limits': {'max_evaluated_tokens': 2048} if backend == 'hag' else {}}]})
+                   'execution_backend': backend, 'execution_limits': {'max_evaluated_tokens': 2048} if backend == 'hag' else {}}]})
         for number in (1, 2):
             record(f'unload-{number}', {'id': proof.MODEL_ID, 'loaded': False}, 'POST',
                    f'/v1/models/{proof.MODEL_ID}/unload', {})

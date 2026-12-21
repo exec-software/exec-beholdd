@@ -286,6 +286,7 @@ class Gates(unittest.TestCase):
         reference = next(item for item in self.references if item['fixture_id'] == timing_id)
         evaluated = [reference['evaluated_positions']] * self.contract['stage_request_counts']['timing'] if timing else [item['evaluated_positions'] for item in self.references]
         report = {'stage': mode, 'profile': self.profile, 'execution': 'cpu-reference' if mode == 'cpu-reference' else 'native-hag-' + mode,
+                  'execution_backend': 'cpu' if mode == 'cpu-reference' else 'hag',
                   'qualification_kind': self.contract['qualification_kind'],
                   'require_semantic_match': self.contract['require_semantic_match'],
                   'quality_is_diagnostic': not self.contract['require_semantic_match'],
@@ -378,7 +379,7 @@ class Gates(unittest.TestCase):
                 client.update(result=reference['text'],callbacks=[])
             envelope = {'profile':self.profile,'request':wire,
                         'model_descriptor':{'id':'hag-context-qwen3-0.6b','object':'model','owned_by':'beholdd',
-                                            'loaded':stream,'execution_limits':{'max_evaluated_tokens':limits['capacity']}}}
+                                            'loaded':stream,'execution_backend':'hag','execution_limits':{'max_evaluated_tokens':limits['capacity']}}}
             for name,value in [(artifact,record),(stem+'-client-request.json',envelope),
                                (stem+'-client-process.json',{'pid':800+index,'exit_code':0,'timed_out':False,'identity':self.client})]:
                 (self.root/name).write_text(json.dumps(value))
@@ -794,14 +795,38 @@ class Gates(unittest.TestCase):
         with self.assertRaises(ValueError):
             runner.probe_evidence('answers',log('answers',self.report('answers')),self.root)
 
+    def test_fresh_reports_bind_model_route_and_legacy_reports_only_allow_absence(self):
+        path = self.root / 'qualification-contract.json'
+        self.assertIs(self.contract['require_model_execution_backend'], True)
+        legacy = dict(self.contract)
+        del legacy['require_model_execution_backend']
+        for mode in ('cpu-reference', 'answers', 'timing'):
+            report = self.report(mode)
+            expected = report.pop('execution_backend')
+            for contract in (self.contract, legacy):
+                path.write_text(json.dumps(contract))
+                if contract is legacy:
+                    self.assertEqual(runner.probe_evidence(mode, log(mode, report), self.root), report)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'model execution backend'):
+                        runner.probe_evidence(mode, log(mode, report), self.root)
+                for route in (None, False, 'cpu' if expected == 'hag' else 'hag'):
+                    with self.subTest(mode=mode, route=route), self.assertRaisesRegex(ValueError, 'model execution backend'):
+                        runner.probe_evidence(mode, log(mode, {**report, 'execution_backend': route}), self.root)
+        for flag in (False, None, 1):
+            path.write_text(json.dumps({**self.contract, 'require_model_execution_backend': flag}))
+            with self.assertRaisesRegex(ValueError, 'cannot be disabled'):
+                common.approved_contract(self.root)
+
     def test_grounded_descriptor_and_wire_body_are_bound(self):
         self.set_grounded()
         path = self.root/'timing-round-1-client-request.json'
         original = common.read_json(path)
-        for kind in ('profile','capacity','request'):
+        for kind in ('profile','capacity','route','request'):
             value = copy.deepcopy(original)
             if kind == 'profile': value['profile'] = 'backend-parity-c128'
             elif kind == 'capacity': value['model_descriptor']['execution_limits']['max_evaluated_tokens'] = None
+            elif kind == 'route': value['model_descriptor']['execution_backend'] = 'cpu'
             else: value['request']['max_tokens'] = 4096
             path.write_text(json.dumps(value))
             with self.subTest(kind=kind), self.assertRaises(ValueError):
