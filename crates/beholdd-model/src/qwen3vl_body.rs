@@ -1,9 +1,10 @@
-//! Development-only Qwen3-VL-8B text execution with streamed packed weights.
+//! Development-only Qwen3-VL-8B decoding with streamed packed weights.
 //!
 //! All 254 language matrices use one caller-selected execution device. The
 //! hybrid schedules keep attention, KV, normalization and residuals on the
 //! host with optional device SwiGLU. The resident schedule keeps the entire
-//! transformer and KV on the device. Sampling stays on the host in all cases.
+//! transformer and KV on the device and can consume one encoded still.
+//! Sampling stays on the host in all cases.
 //! A device error is terminal for the current request.
 mod projection;
 mod resident;

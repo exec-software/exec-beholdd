@@ -35,6 +35,22 @@ pub struct VisionFeatures {
 }
 
 impl VisionFeatures {
+    pub(super) fn from_device(
+        text_checkpoint_id: CheckpointId,
+        width: usize,
+        height: usize,
+        merged: Vec<f32>,
+        deepstack: [Vec<f32>; 3],
+    ) -> Self {
+        Self {
+            text_checkpoint_id,
+            width,
+            height,
+            merged,
+            deepstack,
+        }
+    }
+
     /// Identity of the language model paired with the visual encoder at bind time.
     pub fn text_checkpoint_id(&self) -> CheckpointId {
         self.text_checkpoint_id

@@ -3,7 +3,7 @@
 //! This stage consumes an already oriented, tightly packed RGB8 image. It neither
 //! resizes nor pads pixels. The optional position stage stops before vision attention.
 
-mod position;
+pub(super) mod position;
 
 use anyhow::{ensure, Context, Result};
 use beholdd_backend::{Device, Weight};
@@ -121,14 +121,14 @@ pub(super) fn patch_coordinates(index: usize, grid_width: usize) -> (usize, usiz
     (x, y)
 }
 
-struct Image<'a> {
+pub(super) struct Image<'a> {
     width: usize,
     height: usize,
     rgb: &'a [u8],
 }
 
 impl<'a> Image<'a> {
-    fn new(width: usize, height: usize, rgb: &'a [u8]) -> Result<Self> {
+    pub(super) fn new(width: usize, height: usize, rgb: &'a [u8]) -> Result<Self> {
         let expected = super::memory::rgb8_bytes(width, height)?;
         ensure!(
             rgb.len() == expected,
@@ -137,7 +137,7 @@ impl<'a> Image<'a> {
         Ok(Self { width, height, rgb })
     }
 
-    fn fill_patch(&self, index: usize, patch: &mut [f32; INPUT]) {
+    pub(super) fn fill_patch(&self, index: usize, patch: &mut [f32; INPUT]) {
         let (x, y) = patch_coordinates(index, self.width / PATCH);
         let (x0, y0) = (x * PATCH, y * PATCH);
         // Each GGUF kernel has axes [x, y, channel, output], fastest first.

@@ -12,6 +12,8 @@ use beholdd_format::{gguf::Value, CheckpointId, Gguf, GgufTensor};
 use crate::{Config, QwenArchitecture, QwenModel};
 
 pub mod encoder;
+mod recorded;
+pub use recorded::{DeviceVisionMemory, DeviceVisionPlan};
 mod memory;
 pub mod patch;
 
@@ -19,6 +21,8 @@ pub use memory::VisionMemory;
 
 const IMAGE_SIZE: usize = 768;
 const PATCH: usize = 16;
+#[cfg(all(target_os = "linux", feature = "hag-native"))]
+pub(crate) const MAX_MERGED_AXIS: usize = IMAGE_SIZE / PATCH / MERGE;
 const MERGE: usize = 2;
 const WIDTH: usize = 1152;
 const HEADS: usize = 16;

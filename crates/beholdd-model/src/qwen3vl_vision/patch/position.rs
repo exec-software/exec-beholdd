@@ -52,7 +52,7 @@ pub(super) fn add(
     )
 }
 
-fn taps(index: usize, length: usize) -> [(usize, f32); 2] {
+pub(in crate::qwen3vl_vision) fn taps(index: usize, length: usize) -> [(usize, f32); 2] {
     // Both target axes contain at least one full merge group. The two
     // endpoints map exactly to the corresponding learned-table endpoints.
     let sample = (index * (SIDE - 1)) as f32 / (length - 1) as f32;
