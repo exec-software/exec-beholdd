@@ -1,6 +1,12 @@
-# Phi-4 Mini Instruct Q8_0 numeric decoder
+# Phi-4 Mini Instruct Q8_0 CPU decoder
 
-[MiniModel](../../crates/beholdd-model/src/phi4mini/mod.rs) is an experimental CPU decoder for a single Phi-4 Mini Instruct conversion. It accepts numeric token IDs and caller-supplied stops. Tokenization, HTTP service registration, accelerator execution and model qualification remain separate work.
+[MiniModel](../../crates/beholdd-model/src/phi4mini/mod.rs) is an experimental CPU decoder for a single Phi-4 Mini Instruct conversion. It accepts numeric token IDs and caller-supplied stops. The [opt-in text profile](../serving.md#experimental-text-profiles) selects it with `experimental_text: phi4-mini-instruct`. No profile enables Mini acceleration. Model qualification remains open.
+
+## Text contract
+
+The tokenizer follows the [o200k_base Unicode word alternatives](https://github.com/openai/tiktoken/blob/main/tiktoken_ext/openai_public.py#L87-L112) with the GGUF's own byte vocabulary and 199,742 merge ranks. The splitter preserves input bytes, keeps contractions attached and groups numbers in runs of up to three. The runtime checks the spelling and IDs of the role and end markers. No BOS or EOS is inserted automatically.
+
+A user question `Q` becomes `<|user|>Q<|end|><|assistant|>`. An optional system turn uses the same format. Chat accepts plain text and returns literal generated text. Both stop IDs below are suppressed. Use the [offline capture procedure](../development.md#mini-and-coder-next-score-captures) to compare full score rows independently of the tokenizer.
 
 ## Checkpoint contract
 

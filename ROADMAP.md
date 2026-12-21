@@ -107,28 +107,36 @@ not an architecture failure, and this extension makes no llama-identical token c
 The dense profile rejects `qwen3next`, `qwen35` and `qwen35moe`. See
 [`docs/research/native-qwen3-dense.md`](docs/research/native-qwen3-dense.md).
 
-### Next native architecture — `nemotron_h_moe` — OPEN
+### Experimental text profiles — OPEN
 
-NVIDIA Nemotron 3 Super 120B A12B is the next native architecture target. It is not a
-Qwen alias and is not supported today: its 88-block GGUF interleaves 40 recurrent SSM
-blocks, 8 full-attention blocks, and 40 latent-MoE blocks with 512 experts, top-22 routing,
-and a separate shared expert. The strict dispatcher must continue to reject
-`nemotron_h_moe` until the staged gates pass.
+The [six opt-in CPU entries](docs/serving.md#experimental-text-profiles) cover
+the two Phi-4 14B exports, Phi-4 Mini, Nemotron 3 Nano 4B, Qwen3.6-35B-A3B
+and both pinned quantizations of Qwen3-Coder-Next. Each needs independent
+tokenizer and score comparisons and a [serving lifecycle check](docs/development.md#experimental-text-qualification).
+Check Mini on both sides of the LongRoPE transition and Coder-Next on both
+shard layouts. These profiles do not change the default registry.
+
+### Nemotron 3 Super qualification — OPEN
+
+The [offline CPU graph](docs/research/native-nemotron-super.md) binds and
+composes 88 blocks for NVIDIA Nemotron 3 Super 120B A12B. It interleaves 40
+recurrent SSM blocks, eight full-attention blocks and 40 latent-MoE blocks
+with 512 experts, top-22 routing and a separate shared expert. The serving
+dispatcher continues to reject `nemotron_h_moe` until the staged gates pass.
 
 The parity fixture is the three-shard Q4_K_M conversion from
 `lmstudio-community/NVIDIA-Nemotron-3-Super-120B-A12B-GGUF`, pinned at revision
 `16410500b9bdc62081c34cc2dff52471e001f970` and totaling `86,051,079,584` bytes. Its
-current copy is on a read-only CIFS weights share; that is a source to stage and hash, not
-a reason to bypass beholdd's unsafe-storage refusal. The implementation order is:
+current copy is on a read-only CIFS weights share. Stage it on local solid-state
+storage with enough capacity for all three files before using the verifier.
 
-1. verify all three pinned shard hashes after staging to local solid-state storage;
-2. add a strict, separate metadata/tensor binder with adversarial refusal tests;
-3. gate SSM, sparse full-attention, and latent/shared MoE sublayers independently;
-4. compose mixed-block prefill/decode with explicit SSM and KV-state ownership;
-5. compare captured states, complete logits, and greedy tokens against a pinned oracle;
-6. qualify resident/streaming execution and the existing embedded/HTTP/SSE surface.
+1. Verify all three pinned shard hashes on local storage.
+2. Exercise the strict binder on real and malformed layouts.
+3. Check SSM, sparse full-attention and latent/shared MoE sublayers independently.
+4. Compare mixed-block prefill and cached decode with fresh prefixes.
+5. Compare captured states, routed IDs, complete logits and greedy tokens against a pinned oracle.
+6. Qualify resident and streaming execution, then the embedded, HTTP and SSE surfaces.
 
-No implemented-architecture list or model capability changes before those gates pass.
 Exact Q4_K_M, historical Q8_0, upstream BF16, architecture, and license provenance is in
 [`docs/research/native-nemotron-h-moe.md`](docs/research/native-nemotron-h-moe.md).
 
@@ -425,7 +433,9 @@ The experimental Qwen3.6 path combines a 40-layer hybrid decoder with its
 own BF16 projector. [Product replacement](docs/research/native-qwen36-vision.md)
 still needs independent reference and end-to-end evidence for that exact pair
 before changing Antimatter. The [GPU migration](docs/qwen3vl-hag-coverage.md)
-starts with the 8B output head. Image serving remains on CPU.
+has an explicit 8B output-head probe for isolated projection and for CPU
+text generation with a prepared HAG head. Hardware checks are pending.
+Image serving remains on CPU.
 
 ---
 

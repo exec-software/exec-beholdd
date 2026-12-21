@@ -66,19 +66,21 @@ Both upstream license files retain the notice: Copyright 2024 Alibaba Cloud.
   stop IDs; those are separate runtime admission requirements.
 
 The experimental profiles recognize the SHA-256 of the complete UTF-8
-template from each local Q8_0 GGUF. The repository stores the digests below.
+template from each supported local GGUF. The repository stores the digests below.
 The [text renderer](../protocol/experimental_text.rs) reads the fixed
 Reasoning Plus system turn as literal text only after a full digest match.
 
 | Profile | Bytes | SHA-256 |
 | --- | ---: | --- |
+| Phi-4 Mini Instruct | 423 | `febf589225c9728ab791f52e8897d7607a823d45368f0a4c92fa68997b40cce9` |
+| Qwen3-Coder-Next Q6_K and Q8_0 | 6,053 | `702779c11cc81aad7a7e2f3d4390570f8918f86cc46adf8985cb795ed5287435` |
 | Phi-4 14B | 462 | `fe4120415a3858b873955c92ce3a103a95bc97c2cb00b72e62659aaf0f891ee5` |
 | Phi-4 Reasoning Plus 14B | 1,767 | `4e88dcaabb2b09ddb706f789a9ca66bc60dc4cb05fc142ae20b418b46198829e` |
 | Nemotron 3 Nano 4B | 10,504 | `ab7813c3abdd9cb655905a410728b26c7884eca45ddfab8d9f931553485a7862` |
 | Qwen3.6-35B-A3B | 7,764 | `e84f32a23fdda27689f868aa4a1a5621f41133e51a48d7f3efcbea2839574259` |
 
-Phi and Nano emit literal chat text. Both Phi variants reject thinking
-options. Nano accepts omitted thinking options or `enable_thinking: false`.
+Phi, Nano and Coder-Next emit literal chat text. All Phi variants and
+Coder-Next reject thinking options. Nano accepts omitted thinking options or `enable_thinking: false`.
 The Qwen3.6 subset uses the OpenMythos reasoning grammar and excludes tools,
 developer messages and the history preservation option.
 

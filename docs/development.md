@@ -539,7 +539,7 @@ single listener. Neither test requires a GPU or an external inference server.
 
 ### Experimental text qualification
 
-The [four CPU profiles](serving.md#experimental-text-profiles) are opt-in.
+The [six CPU profiles](serving.md#experimental-text-profiles) are opt-in.
 Compile the standalone targets first. The following commands are for later
 qualification on a guarded host with the relevant local checkpoints.
 
@@ -555,7 +555,8 @@ python3 tools/run_dev_guarded.py -- env BEHOLDD_EXPERIMENTAL_MODEL="$MODEL" \
 ```
 
 Set `CONFIG` to a copy of the example registry containing only staged models.
-Set `MODEL` to one Phi or Nano file for the final command and repeat for each.
+For the last command, set `MODEL` to the first or only GGUF of a Phi, Nano
+or Coder-Next export. Repeat for each, including both Coder-Next splits.
 Binding reads metadata and validates the execution plan. It neither reads
 matrix payloads nor proves a decode result. Preserve the exact input bytes,
 token IDs and model hashes with the eventual comparison record.
@@ -567,7 +568,8 @@ token IDs and model hashes with the eventual comparison record.
   merge ranks. See the pinned [GGUF splitting rules](https://github.com/ggml-org/llama.cpp/blob/4da6337767f973e2b4d0797e5b323d77d8565e4a/src/llama-vocab.cpp#L263-L286)
   and [profile mapping](https://github.com/ggml-org/llama.cpp/blob/4da6337767f973e2b4d0797e5b323d77d8565e4a/src/llama-vocab.cpp#L2014-L2025).
 * Compare complete score rows and greedy continuations with an independent
-  reference. Follow the [Phi-4](research/native-phi4.md), [Nano](research/native-nemotron-nano.md)
+  reference. Follow the [Phi-4](research/native-phi4.md), [Nano](research/native-nemotron-nano.md),
+  [Mini](research/native-phi4-mini.md), [Coder-Next](research/native-qwen3-coder-next.md)
   and [Qwen3.6](research/native-qwen36-vision.md) notes. Check the literal
   Reasoning Plus end markers as well as token-level stop behavior.
 * Replay each fixed prompt through embedded, HTTP and SSE clients. Compare
@@ -578,6 +580,44 @@ token IDs and model hashes with the eventual comparison record.
   Compare cached and fresh prompts on both sides of the eight-position
   boundary, then repeat the paired image requests before claiming a speedup.
   The [HAG head procedure](qwen3vl-hag-coverage.md) is a separate hardware check.
+
+### Mini and Coder-Next score captures
+
+For later numerical comparison, use local solid-state copies with previously
+verified hashes. Pass the only Mini file or the exact first Coder-Next shard.
+The diagnostic reads numeric IDs verbatim and never adds BOS, EOS or a chat
+turn. Use one to sixteen in-vocabulary IDs and one to four sampling steps.
+The example uses two arbitrary numeric IDs to exercise the decoder.
+
+```sh
+python3 tools/run_dev_guarded.py -- cargo build --release --locked --offline \
+  -p beholdd-model --no-default-features --example native_text_trace
+python3 tools/run_dev_guarded.py -- target/release/examples/native_text_trace \
+  phi4-mini "$MINI" mini.bin 2 42 17
+python3 tools/run_dev_guarded.py -- target/release/examples/native_text_trace \
+  qwen3-coder-next "$CODER_FIRST" coder.bin 2 42 17
+```
+
+The [writer](../crates/beholdd-model/examples/native_text_trace.rs) checks
+file identities and the memory forecast with 512 MiB of headroom. It publishes
+a complete new file without replacing an existing path. The eight ASCII
+bytes `P4MNv001` identify Mini and `Q3CNv001` identify Coder-Next. Integers
+are little-endian u32 and scores are little-endian f32. The header gives
+the input count, sampled row count and vocabulary width. Input IDs follow.
+Each row starts with the selected ID followed by one score per vocabulary
+entry, including the row that selected a stop.
+
+Freeze the tolerances before collecting results. Compare an independently
+produced capture and a candidate with identical inputs and quantization.
+
+```sh
+python3 tools/compare_native_text.py reference.bin coder.bin --atol "$ATOL" --rtol "$RTOL"
+```
+
+The comparator requires identical greedy choices. Each score difference
+must be at most `atol + rtol × abs(reference)`. Zero tolerances request
+exact numeric equality. Keep the [Super trace procedure](research/native-nemotron-h-moe.md)
+separate because it also captures per-block states and routing.
 
 ### Qwen3-VL-8B text and patch checks
 

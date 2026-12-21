@@ -244,6 +244,22 @@ count equals the input count plus the number of selections (including a stop)
 minus one. Reject missing, reordered, non-finite or trailing data. Captures contain
 prompt IDs and model outputs and should be treated as private.
 
+#### Comparing a Super trace
+
+Create the reference independently from the same verified split, input IDs
+and step limit. Freeze the absolute and relative tolerances before collecting
+candidate output. Run the [streaming comparator](../../tools/compare_nemotron_super.py)
+against the two captures.
+
+```sh
+python3 tools/compare_nemotron_super.py reference.bin super.bin --atol "$ATOL" --rtol "$RTOL"
+```
+
+The comparator checks the revision, schedule, router order, greedy choices
+and termination exactly. Each hidden value and score must differ by at most
+`atol + rtol × abs(reference)`. A comparison between two candidate runs checks
+repeatability only. Independent expected values are still required.
+
 ### N1 — Strict binder and tensor manifest
 
 The separate `nemotron_h_moe` binder validates the complete metadata whitelist,

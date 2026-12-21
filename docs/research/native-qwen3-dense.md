@@ -1,10 +1,9 @@
 # Dense Qwen3 native execution gate
 
-Dense `qwen3` is the next bounded architecture implemented after `qwen3moe`. It is useful
-Hub breadth and a proof that the architecture boundary can share attention/tokenization
-without pretending that later Qwen families are aliases. It does **not** close
-Antimatter's current `qwen3next` text-model gap or its `qwen35moe` vision-model gap.
-Those architecture tags remain rejected.
+Dense `qwen3` and `qwen3moe` share attention and tokenization while
+retaining separate binders. The experimental [Coder-Next](native-qwen3-coder-next.md)
+and [Qwen3.6](native-qwen36-vision.md) implementations use separate graphs.
+The dense profile still rejects their architecture tags.
 
 ## Executable contract
 

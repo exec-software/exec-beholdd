@@ -14,9 +14,10 @@ CPU serving supports `qwen3`, `qwen3moe` and
 an explicitly paired CPU model. The [offline command](docs/serving.md#offline-image-questions)
 also reads local PPM and BMP files. The 8B Instruct profile uses an F16
 projector. Qwen3.6-35B-A3B image chat requires its own Q8_0 language model
-and BF16 projector. Four [experimental CPU text profiles](docs/serving.md#experimental-text-profiles)
-cover Phi-4 14B, Phi-4 Reasoning Plus 14B, Nemotron 3 Nano 4B and
-Qwen3.6-35B-A3B without a projector. All four await qualification.
+and BF16 projector. Six [experimental CPU text profiles](docs/serving.md#experimental-text-profiles)
+cover Phi-4 14B, Phi-4 Reasoning Plus 14B, Phi-4 Mini Instruct, Nemotron 3
+Nano 4B, Qwen3-Coder-Next and Qwen3.6-35B-A3B without a projector.
+All six await qualification.
 HAG is an explicitly selected experimental backend, including scoped dense-Qwen3
 qualification and ongoing OpenMythos development. CPU remains the default.
 See the [8B GPU operator inventory](docs/qwen3vl-hag-coverage.md) for the
@@ -54,7 +55,7 @@ appropriate memory budget. For a smaller bring-up fixture, use
 [config.dev.example.yaml](config.dev.example.yaml) with Qwen3-0.6B Q8_0.
 For Qwen3-VL-8B-Instruct text requests, use
 [config.qwen3vl-text.example.yaml](config.qwen3vl-text.example.yaml).
-For the four unqualified Q8_0 text profiles, start with
+For the experimental text profiles, start with
 [config.experimental-text.example.yaml](config.experimental-text.example.yaml).
 For text generation and embeddings on one listener, use
 [config.embedding.example.yaml](config.embedding.example.yaml).
@@ -116,8 +117,8 @@ before moving traffic. A legacy backend name alone cannot select native HAG.
 | Vulkan | Experimental packed operators and bounded routed-MoE qualification |
 | HAG | Explicit experimental Linux AMDGPU serving; model/device/context-specific qualification |
 | HIP/rocWMMA | Isolated research benchmarks, not a serving backend |
-| Experimental text | Phi-4, Phi-4 Reasoning Plus, Nemotron 3 Nano 4B and Qwen3.6-35B-A3B on CPU |
-| Other architectures | OpenMythos/Qwen3.5 experimental HAG profile, MiMo correctness work and Nemotron Super preparation |
+| Experimental text | Phi-4, Phi-4 Reasoning Plus, Phi-4 Mini, Nemotron 3 Nano 4B, Qwen3-Coder-Next and Qwen3.6-35B-A3B on CPU |
+| Other architectures | OpenMythos/Qwen3.5 experimental HAG profile, MiMo correctness work and an [offline Nemotron Super CPU decoder](docs/research/native-nemotron-super.md) |
 | Other operating systems | Not currently implemented and validated |
 
 Backend compilation does not establish model support. HAG qualification is tied

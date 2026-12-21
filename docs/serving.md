@@ -93,7 +93,7 @@ Each `models` entry accepts exactly these fields:
 | `id` | required | Stable string used by the API and embedded requests. IDs must be unique, nonempty, and have no surrounding whitespace. |
 | `path` | required | GGUF file, first shard of a split GGUF, or the pinned Demiurge checkpoint. Relative paths resolve beside the YAML file. |
 | `demiurge` | optional | Select [native byte completion](demiurge.md#standalone-cpu-serving). Requires `display_name`, `sha256`, CPU, resident weights, exact fit and no prefetch. |
-| `experimental_text` | absent | Select one pinned [experimental CPU text profile](#experimental-text-profiles). Single-file exact streaming only. |
+| `experimental_text` | absent | Select one pinned [experimental CPU text profile](#experimental-text-profiles). Exact streaming only. Coder-Next requires the first file of a pinned split. |
 | `vision_projector_path` | absent | Pair a supported language checkpoint with its own visual projector for [image chat](#image-chat). Mutually exclusive with `experimental_text`. |
 | `task` | default `completion` | Select `embedding` for the Nomic v1.5 F16 encoder. This task requires CPU, resident weights, exact fit, zero streaming caches and no prefetch. |
 | `execution_backend` | default `cpu` | `cpu` or explicit experimental `hag`; HAG requires Linux and the `hag-native` build feature. |
@@ -145,19 +145,19 @@ the same first token as llama.cpp's activation-requantized Q8_0 CPU path, so no 
 token-parity claim is made. See the [dense Qwen3 gate record](research/native-qwen3-dense.md).
 Qwen3.6 (`qwen35moe`) has a text-only profile below and a separate
 [paired route](#image-chat) for images.
-Qwen3-Coder-Next (`qwen3next`), dense Qwen3.5 (`qwen35`), and
-GPT-OSS (`gpt-oss`) are different architectures and are rejected today. Nemotron 3
-Super (`nemotron_h_moe`) is also rejected today and is the next explicit native
-architecture target. Its hybrid SSM/attention state and latent/shared MoE require a
-separate binder and execution path; recognizing its GGUF header must not publish a model
-or capability. The frozen Q4_K_M fixture, staged gates, and Q4/Q8/BF16 provenance are in
-the [native Nemotron plan](research/native-nemotron-h-moe.md).
+Qwen3-Coder-Next (`qwen3next`) needs its own experimental text profile.
+Dense Qwen3.5 (`qwen35`) and GPT-OSS (`gpt-oss`) remain unsupported. Nemotron 3
+Super (`nemotron_h_moe`) has an [offline CPU decoder](research/native-nemotron-super.md).
+Serving rejects it pending the [checkpoint and numerical qualification gates](research/native-nemotron-h-moe.md).
 
 ## Experimental text profiles
 
 Use [the example registry](../config.experimental-text.example.yaml) for
-development. Each entry selects a single Q8_0 GGUF with a known chat template.
-Set paths to local copies and omit any entries you do not need.
+development. Five profiles use one Q8_0 GGUF each. Coder-Next uses either
+the two-file Q6_K export or the three-file Q8_0 export. Keep the original
+filenames together and point the entry at shard one. The runtime checks
+storage for every shard before parsing the first header. Set paths to
+local copies and omit entries you do not need.
 The server never selects a profile from the model ID or filename.
 Registration stays lazy. The runtime checks geometry, tensor layout, tokenizer
 and the exact chat template before accepting an experimental decoder.
@@ -167,6 +167,8 @@ A profile match does not verify the payload or establish numerical parity.
 | --- | --- | --- | ---: |
 | `phi4` | [Phi-4 14B](research/native-phi4.md) | `phi3` | 16,384 |
 | `phi4-reasoning-plus` | [Phi-4 Reasoning Plus 14B](research/native-phi4.md) | `phi3` | 32,768 |
+| `phi4-mini-instruct` | [Phi-4 Mini Instruct](research/native-phi4-mini.md) | `phi3` | 131,072 |
+| `qwen3-coder-next` | [Qwen3-Coder-Next 80B](research/native-qwen3-coder-next.md) | `qwen3next` | 262,144 |
 | `nemotron-3-nano-4b` | [Nemotron 3 Nano 4B](research/native-nemotron-nano.md) | `nemotron_h` | 1,048,576 |
 | `qwen3.6-35b-a3b` | [Qwen3.6-35B-A3B](research/native-qwen36-vision.md) | `qwen35moe` | 262,144 |
 
@@ -180,14 +182,17 @@ advertises completion only. The configuration refuses HAG, projectors,
 managed byte models or embedding tasks on the same entry.
 
 Both raw completions and text chat support greedy JSON and SSE responses.
-For Phi and Nano, send an optional leading system message followed by
+For Phi, Nano and Coder-Next, send an optional leading system message followed by
 alternating user and assistant text ending with a user turn. Omit tools,
 reasoning metadata and thinking options. Nano also accepts
 `enable_thinking: false`. Its renderer inserts an empty system turn when
-absent and closes the initial empty thinking block. The two Phi profiles
-have distinct turn markers. Reasoning Plus retains the checkpoint's fixed
-system turn. Generated text is literal for all three, including any
-model-produced reasoning tags. Qwen3.6 retains the existing text chat
+absent and closes the initial empty thinking block. Reasoning Plus retains
+the checkpoint's fixed system turn. Mini and Coder-Next preserve whitespace
+and distinguish an absent system message from an empty one. Both use literal
+text output, as do the other Phi variants and Nano. Coder-Next does not
+enable the older Qwen3 Coder tool protocol. Mini replays the prefix once
+if a decode crosses 4,096 positions. Budget extra latency at that boundary.
+Qwen3.6 retains the existing text chat
 subset with separate reasoning handling. No profile evaluates checkpoint
 Jinja, accepts image parts or grants tool execution.
 
@@ -202,7 +207,7 @@ curl --fail-with-body http://127.0.0.1:6768/v1/chat/completions \
 
 The [qualification checklist](development.md#experimental-text-qualification)
 covers token identity, numerical comparisons and lifecycle checks.
-Phi-4 Mini, Nemotron Super and other exports require separate work.
+Nemotron Super remains limited to the [offline verifier](research/native-nemotron-h-moe.md).
 
 ## Qwen3-VL-8B text only
 
@@ -537,7 +542,7 @@ narrower than the research code. Explicit HAG configuration adds `"hag"` to
 
 These are implementation facts, not a guarantee that any configured file is compatible.
 Per-model binding and residency remain the responsibility of `/v1/models`. GPU operator
-experiments, MiMo's correctness harness, and planned Nemotron support are not serving
+experiments, MiMo's correctness harness, and the offline Nemotron Super decoder are not serving
 capabilities. Alternate runtimes default to `runtime: "unknown"`, empty backend,
 architecture, and format lists, and `operations: {"unload": false}`; the HTTP wrapper
 never labels an arbitrary runtime as native. `generation: 2` identifies the Beholdd

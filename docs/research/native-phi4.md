@@ -13,7 +13,7 @@ per-request sequence state. It does not open a GPU or launch another server.
 Both carry the `phi3` architecture tag. The [binder](../../crates/beholdd-model/src/phi4/bind.rs)
 checks the metadata, vocabulary controls and all 243 tensors before payload
 reads. Phi-4 Mini has a different width, tokenizer, partial rotary embedding
-and frequency factors. It needs a separate profile.
+and frequency factors. It uses a [separate profile](native-phi4-mini.md).
 
 The [decoder](../../crates/beholdd-model/src/phi4/mod.rs) reads one Q8_0
 embedding row and runs 40 pre-normalized blocks. The fused attention
