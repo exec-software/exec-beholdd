@@ -7,21 +7,31 @@
 #![warn(missing_docs)]
 
 /// Beholdd-owned audio generation.
+#[cfg(feature = "managed-workers")]
 pub mod audio;
+#[cfg(feature = "managed-workers")]
 mod byte_model;
 mod config;
 /// Beholdd-owned image generation.
+#[cfg(feature = "managed-workers")]
 pub mod image;
 mod native;
+#[cfg(feature = "managed-workers")]
 pub mod video;
 
+#[cfg(feature = "managed-workers")]
 pub use byte_model::{ByteModelConfig, ConfiguredRuntime};
 pub use config::{
     ExecutionBackend, HagConfig, HagQwen35Config, ModelConfig, ModelTask, RuntimeConfig,
     DEFAULT_RUNTIME_HEADROOM_BYTES,
 };
 pub use native::NativeRuntime;
+#[cfg(feature = "managed-workers")]
 pub use video::{VideoConfig, VideoEngine, VideoError, VideoJobs, VideoOutput};
+
+/// Native-only builds dispatch configured requests directly to the native runtime.
+#[cfg(not(feature = "managed-workers"))]
+pub type ConfiguredRuntime = NativeRuntime;
 
 use anyhow::Result;
 use serde::Serialize;

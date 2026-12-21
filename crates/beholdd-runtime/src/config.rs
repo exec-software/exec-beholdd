@@ -16,15 +16,19 @@ pub const DEFAULT_RUNTIME_HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
     /// Optional Beholdd-owned media backend. Its process and job state belong to this server.
+    #[cfg(feature = "managed-workers")]
     #[serde(default)]
     pub video: Option<crate::video::VideoConfig>,
     /// Optional image generation runtime with independent model and output ownership.
+    #[cfg(feature = "managed-workers")]
     #[serde(default)]
     pub image: Option<crate::image::ImageConfig>,
     /// Optional owned audio generation architectures.
+    #[cfg(feature = "managed-workers")]
     #[serde(default)]
     pub audio: Option<crate::audio::AudioConfig>,
     /// Optional hash-pinned PyTorch byte checkpoints.
+    #[cfg(feature = "managed-workers")]
     #[serde(default)]
     pub byte_models: Vec<crate::ByteModelConfig>,
     /// Models exposed by this process.
@@ -41,11 +45,15 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "managed-workers")]
             video: None,
+            #[cfg(feature = "managed-workers")]
             image: None,
+            #[cfg(feature = "managed-workers")]
             audio: None,
-            models: Vec::new(),
+            #[cfg(feature = "managed-workers")]
             byte_models: Vec::new(),
+            models: Vec::new(),
             memory_budget_bytes: None,
             runtime_headroom_bytes: DEFAULT_RUNTIME_HEADROOM_BYTES,
         }
@@ -72,17 +80,20 @@ impl RuntimeConfig {
                 model.path = base.join(&model.path);
             }
         }
-        for model in &mut config.byte_models {
-            model.resolve_paths(base);
-        }
-        if let Some(video) = &mut config.video {
-            video.resolve_paths(base);
-        }
-        if let Some(image) = &mut config.image {
-            image.resolve_paths(base);
-        }
-        if let Some(audio) = &mut config.audio {
-            audio.resolve_paths(base);
+        #[cfg(feature = "managed-workers")]
+        {
+            for model in &mut config.byte_models {
+                model.resolve_paths(base);
+            }
+            if let Some(video) = &mut config.video {
+                video.resolve_paths(base);
+            }
+            if let Some(image) = &mut config.image {
+                image.resolve_paths(base);
+            }
+            if let Some(audio) = &mut config.audio {
+                audio.resolve_paths(base);
+            }
         }
         config.validate()?;
         Ok(config)
@@ -93,16 +104,38 @@ impl RuntimeConfig {
         Self::from_path(&default_config_path()?)
     }
 
+    /// Check that a standalone caller can serve every configured model without
+    /// workers, even if another dependency enabled them through Cargo feature
+    /// unification. Ordinary model validation still runs during parsing and
+    /// runtime construction.
+    pub fn validate_standalone(&self) -> Result<()> {
+        #[cfg(feature = "managed-workers")]
+        for (field, configured) in [
+            ("byte_models", !self.byte_models.is_empty()),
+            ("audio", self.audio.is_some()),
+            ("image", self.image.is_some()),
+            ("video", self.video.is_some()),
+        ] {
+            if configured {
+                bail!("{field} requires managed workers and cannot run in standalone mode");
+            }
+        }
+        Ok(())
+    }
+
     /// Validate values supplied programmatically as strictly as parsed YAML.
     pub fn validate(&self) -> Result<()> {
-        if let Some(video) = &self.video {
-            video.validate()?;
-        }
-        if let Some(image) = &self.image {
-            image.validate()?;
-        }
-        if let Some(audio) = &self.audio {
-            audio.validate()?;
+        #[cfg(feature = "managed-workers")]
+        {
+            if let Some(video) = &self.video {
+                video.validate()?;
+            }
+            if let Some(image) = &self.image {
+                image.validate()?;
+            }
+            if let Some(audio) = &self.audio {
+                audio.validate()?;
+            }
         }
         let mut ids = HashSet::new();
         ids.try_reserve(self.models.len())
@@ -138,6 +171,7 @@ impl RuntimeConfig {
                 );
             }
         }
+        #[cfg(feature = "managed-workers")]
         for model in &self.byte_models {
             model.validate()?;
             if !ids.insert(model.id.as_str()) {
@@ -522,6 +556,74 @@ mod tests {
     }
 
     #[test]
+    fn standalone_rejects_managed_settings_even_when_features_are_unified() {
+        // All four sections are valid worker settings when support is compiled in.
+        // Parsing a configuration must never start a process or open a checkpoint.
+        for (field, settings) in [
+            (
+                "byte_models",
+                r#"
+  - id: bytes
+    display_name: Test
+    checkpoint: absent.pt
+    sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    python: unused
+    worker: unused
+    implementation: unused"#,
+            ),
+            (
+                "audio",
+                r#"
+  models:
+    - model: hexgrad/Kokoro-82M
+      python: unused
+      worker: unused
+      model_dir: unused
+      output_dir: unused"#,
+            ),
+            (
+                "image",
+                "{python: unused, worker: unused, model_dir: unused, output_dir: unused}",
+            ),
+            (
+                "video",
+                "{python: unused, worker: unused, model_dir: unused, output_dir: unused}",
+            ),
+        ] {
+            let parsed =
+                RuntimeConfig::from_yaml_str(&format!("models: []\n{field}: {settings}\n"));
+            #[cfg(feature = "managed-workers")]
+            let error = parsed.unwrap().validate_standalone().unwrap_err();
+            #[cfg(not(feature = "managed-workers"))]
+            let error = parsed.unwrap_err();
+            let message = error.root_cause().to_string();
+            assert!(message.contains(field), "{message}");
+            #[cfg(not(feature = "managed-workers"))]
+            assert!(message.contains("unknown field"), "{message}");
+        }
+    }
+
+    #[test]
+    fn empty_worker_sections_are_known_only_to_worker_builds() {
+        for section in [
+            "byte_models: []",
+            "audio: null",
+            "image: null",
+            "video: null",
+        ] {
+            let parsed = RuntimeConfig::from_yaml_str(section);
+            #[cfg(feature = "managed-workers")]
+            parsed.unwrap().validate_standalone().unwrap();
+            #[cfg(not(feature = "managed-workers"))]
+            assert!(parsed
+                .unwrap_err()
+                .root_cause()
+                .to_string()
+                .contains("unknown field"));
+        }
+    }
+
+    #[test]
     fn duplicate_ids_and_partial_prefetch_are_rejected() {
         assert!(RuntimeConfig::from_yaml_str(
             "models:\n  - { id: coder, path: a.gguf }\n  - { id: coder, path: b.gguf }\n"
@@ -550,6 +652,7 @@ mod tests {
         let config =
             RuntimeConfig::from_yaml_str(include_str!("../../../config.embedding.example.yaml"))
                 .unwrap();
+        config.validate_standalone().unwrap();
         assert_eq!(config.models.len(), 2);
         assert_eq!(config.models[0].task, ModelTask::Completion);
         assert_eq!(config.models[1].task, ModelTask::Embedding);

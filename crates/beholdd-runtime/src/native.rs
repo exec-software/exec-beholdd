@@ -1091,6 +1091,18 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "managed-workers"))]
+    #[test]
+    fn configured_runtime_is_native_without_managed_workers() -> Result<()> {
+        let config = RuntimeConfig::from_yaml_str("models: [{id: local, path: absent.gguf}]")?;
+        let runtime: NativeRuntime = crate::ConfiguredRuntime::new(config)?;
+        assert_eq!(runtime.descriptor().runtime, RuntimeKind::Native);
+        assert_eq!(runtime.configured_backend("local"), Some("cpu"));
+        assert!(!runtime.models()?[0].loaded);
+        Ok(())
+    }
+
+    #[cfg(feature = "managed-workers")]
     #[test]
     fn configured_runtime_keeps_native_metadata_and_byte_limits_separate() -> Result<()> {
         let fixture = TemplateMetadataFixture::new(Some("exact template"))?;
