@@ -2,7 +2,9 @@
 """Compare an isolated Beholdd CPU server with an independent f64 Nomic encoder.
 
 Run inside the development supervisor with Python 3.11+, NumPy, the built CLI
-and a local copy of nomic-embed-text-v1.5.f16.gguf. No downloads or model SDK.
+and a local copy of nomic-embed-text-v1.5.f16.gguf. Pass --completion-checkpoint
+with the pinned Qwen3-0.6B Q8_0 file to verify switching in a single server.
+No downloads or model SDK.
 
 References:
   https://huggingface.co/nomic-ai/nomic-embed-text-v1.5/blob/main/config.json
@@ -13,13 +15,8 @@ References:
 
 import argparse
 import hashlib
-import json
 import os
 from pathlib import Path
-import selectors
-import socket
-import subprocess
-import tempfile
 
 # Keep the reference CPU cost bounded even on hosts with threaded BLAS.
 for variable in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS", "BLIS_NUM_THREADS"):
@@ -28,10 +25,10 @@ for variable in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS", "
 import numpy as np
 
 if __package__:
-    from .native_cpu_smoke import HOST, request, require
+    from . import native_cpu_smoke as cpu
     from .qwen3moe_ref import read_gguf
 else:
-    from native_cpu_smoke import HOST, request, require
+    import native_cpu_smoke as cpu
     from qwen3moe_ref import read_gguf
 
 CHECKPOINT = "f7af6f66802f4df86eda10fe9bbcfc75c39562bed48ef6ace719a251cf1c2fdb"
@@ -87,16 +84,16 @@ def encode(tensors, ids):
 
 def reference(checkpoint):
     with checkpoint.open("rb") as stream:
-        require(hashlib.file_digest(stream, "sha256").hexdigest() == CHECKPOINT,
-                "expected the pinned Nomic Embed Text v1.5 F16 GGUF checkpoint")
+        cpu.require(hashlib.file_digest(stream, "sha256").hexdigest() == CHECKPOINT,
+                    "expected the pinned Nomic Embed Text v1.5 F16 GGUF checkpoint")
     stream, meta, table = read_gguf(checkpoint)
     with stream:
-        require(meta["general.architecture"] == "nomic-bert" and len(table) == 112,
-                "expected the 12-layer Nomic BERT layout")
+        cpu.require(meta["general.architecture"] == "nomic-bert" and len(table) == 112,
+                    "expected the 12-layer Nomic BERT layout")
         vocab = meta["tokenizer.ggml.tokens"]
         for (_, ids), words in zip(CASES, (["▁hello", "▁world"], ["▁good", "▁morning", "▁!"])):
-            require([vocab[i] for i in ids] == ["[CLS]", *words, "[SEP]"],
-                    "fixture token identities differ")
+            cpu.require([vocab[i] for i in ids] == ["[CLS]", *words, "[SEP]"],
+                        "fixture token identities differ")
 
         def tensors(name):
             kind, dims, offset = table[name]
@@ -119,93 +116,98 @@ def compare(port, reference_vectors, indices, dimensions=None):
     payload = {"model": MODEL, "input": texts[0] if len(texts) == 1 else texts}
     if dimensions is not None:
         payload["dimensions"] = dimensions
-    response = request(port, "/v1/embeddings", payload)
-    require(response["object"] == "list" and response["model"] == MODEL and
-            len(response["data"]) == len(indices), "incorrect embedding response shape")
+    response = cpu.request(port, "/v1/embeddings", payload)
+    cpu.require(response["object"] == "list" and response["model"] == MODEL and
+                len(response["data"]) == len(indices), "incorrect embedding response shape")
     count = sum(len(CASES[i][1]) for i in indices)
     usage = response["usage"]
-    require(usage["prompt_tokens"] == usage["total_tokens"] == count, "token usage differs")
+    cpu.require(usage["prompt_tokens"] == usage["total_tokens"] == count, "token usage differs")
     width = dimensions if dimensions is not None else WIDTH
     for position, (item, index) in enumerate(zip(response["data"], indices)):
-        require(item["index"] == position and item["object"] == "embedding", "incorrect result order")
+        cpu.require(item["index"] == position and item["object"] == "embedding",
+                    "incorrect result order")
         actual = np.asarray(item["embedding"], dtype=np.float64)
         expected = normalized(reference_vectors[index], width)
-        require(actual.shape == (width,) and np.isfinite(actual).all(), "invalid embedding vector")
+        cpu.require(actual.shape == (width,) and np.isfinite(actual).all(), "invalid embedding vector")
         magnitude = np.linalg.norm(actual)
-        require(abs(magnitude - 1.0) <= 2e-5, f"output L2 norm differs: {magnitude}")
+        cpu.require(abs(magnitude - 1.0) <= 2e-5, f"output L2 norm differs: {magnitude}")
         maximum = np.max(np.abs(actual - expected))
         cosine = (actual @ expected) / magnitude
         summary = f"case={index} dimensions={width} max_abs={maximum:.7g} cosine={cosine:.10f}"
-        require(maximum < 2e-4 and cosine > 0.999999, "Nomic reference mismatch: " + summary)
+        cpu.require(maximum < 2e-4 and cosine > 0.999999, "Nomic reference mismatch: " + summary)
         print(summary)
 
 
-def check_server(port, reference_vectors):
-    def check_model(loaded):
-        models = request(port, "/v1/models")["data"]
-        require(len(models) == 1 and models[0]["id"] == MODEL and
-                models[0]["task"] == "embedding" and models[0]["execution_backend"] == "cpu" and
-                models[0]["loaded"] is loaded,
-                "unexpected model route or residency")
-        if loaded:
-            require(models[0]["capabilities"] == ["embedding"], "unexpected bound capabilities")
+def rejected(port, path, payload, param, code):
+    # A rejected stream must still be a JSON HTTP error, before SSE opens.
+    reply = cpu.request(port, path, payload, expected_status=400)
+    error = reply["error"]
+    cpu.require(error["type"] == "invalid_request_error" and error["param"] == param
+                and error["code"] == code and "data" not in reply and "choices" not in reply,
+                f"{path} returned the wrong error: {reply}")
 
-    check_model(False)
+
+def check_server(port, reference_vectors, mixed):
+    tasks = {MODEL: "embedding"}
+    if mixed:
+        tasks[cpu.MODEL] = "completion"
+    cpu.check_registry(port, tasks)
+
+    rejected(port, "/v1/completions", {"model": MODEL, "prompt": "Hello", "stream": True},
+             "model", "model_task_mismatch")
+    rejected(port, "/v1/chat/completions",
+             {"model": MODEL, "messages": [{"role": "user", "content": "Hi"}]},
+             "model", "model_task_mismatch")
+    for fields, param, code in [
+        ({"input": []}, "input", "invalid_value"),
+        ({"input": ["hello", "  "]}, "input", "invalid_value"),
+        ({"input": ["hello"] * 33}, "input", "invalid_value"),
+        ({"dimensions": 0}, "dimensions", "invalid_value"),
+        ({"dimensions": WIDTH + 1}, "dimensions", "invalid_value"),
+        ({"encoding_format": "base64"}, "encoding_format", "unsupported_value"),
+    ]:
+        rejected(port, "/v1/embeddings", {"model": MODEL, "input": "hello", **fields}, param, code)
+    cpu.check_registry(port, tasks)
     compare(port, reference_vectors, [0])
-    check_model(True)
-    # Different sequence lengths and reversed fixture order exercise batching.
+    cpu.check_registry(port, tasks, MODEL)
+
+    if mixed:
+        rejected(port, "/v1/embeddings", {"model": cpu.MODEL, "input": "hello"},
+                 "model", "model_task_mismatch")
+        cpu.check_registry(port, tasks, MODEL)
+        cpu.greedy_completion(port)
+        cpu.check_registry(port, tasks, cpu.MODEL)
+
+    # The second item exceeds 2048 positions once CLS and SEP are counted.
+    # Preflight must reject the whole batch without evicting a resident decoder.
+    rejected(port, "/v1/embeddings", {"model": MODEL, "input": ["hello", "hello " * 2047]},
+             "input", "context_length_exceeded")
+    cpu.check_registry(port, tasks, cpu.MODEL if mixed else MODEL)
     compare(port, reference_vectors, [1, 0], dimensions=31)
-    request(port, f"/v1/models/{MODEL}/unload", {})
-    check_model(False)
+    cpu.check_registry(port, tasks, MODEL)
+    cpu.request(port, f"/v1/models/{MODEL}/unload", {})
+    cpu.check_registry(port, tasks)
 
 
-def run(binary, checkpoint):
-    binary = binary.resolve(strict=True)
+def run(binary, checkpoint, completion_checkpoint=None):
     checkpoint = checkpoint.resolve(strict=True)
+    models = [{"id": MODEL, "path": os.fspath(checkpoint), "task": "embedding",
+               "execution_backend": "cpu", "weight_mode": "resident", "fit_policy": "exact",
+               "memory_budget_bytes": 1024**3}]
+    if completion_checkpoint is not None:
+        models.append(cpu.completion_model(completion_checkpoint))
     vectors = reference(checkpoint)
-    with tempfile.TemporaryDirectory(prefix="beholdd-embedding-") as temp:
-        root = Path(temp)
-        empty = root / "empty"
-        empty.mkdir()
-        config = root / "config.yaml"
-        config.write_text(json.dumps({
-            "memory_budget_bytes": 1024**3, "runtime_headroom_bytes": 128 * 1024**2,
-            "models": [{"id": MODEL, "path": os.fspath(checkpoint), "task": "embedding",
-                        "execution_backend": "cpu", "weight_mode": "resident", "fit_policy": "exact"}],
-        }), encoding="utf-8")
-        with socket.socket() as sock:
-            sock.bind((HOST, 0))
-            port = sock.getsockname()[1]
-        process = subprocess.Popen(
-            [binary, "serve", "--config", config, "--host", HOST, "--port", str(port)],
-            env={"HOME": temp, "BEHOLDD_HOME": temp, "PATH": os.fspath(empty)},
-            cwd=root, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-        )
-        try:
-            with selectors.DefaultSelector() as selector:
-                selector.register(process.stderr, selectors.EVENT_READ)
-                require(selector.select(timeout=10), "server startup timed out")
-                line = process.stderr.readline().strip()
-            require(line == f"beholdd v2 listening on http://{HOST}:{port}",
-                    f"unexpected startup message: {line!r}")
-            check_server(port, vectors)
-        finally:
-            process.terminate()
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-                raise
-            finally:
-                process.stderr.close()
-        require(process.returncode == 0, f"unclean shutdown ({process.returncode})")
-    print("PASS: Nomic f64 reference, native CPU, empty PATH, lazy load, batch, dimensions, unload, SIGTERM")
+    with cpu.isolated_server(binary, models) as port:
+        check_server(port, vectors, completion_checkpoint is not None)
+    print("PASS: Nomic f64 reference, error handling, batch, dimensions, unload, SIGTERM"
+          + (", Nomic/Qwen3 switching" if completion_checkpoint is not None else ""))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("--completion-checkpoint", type=Path,
+                        help="also exercise the pinned Qwen3-0.6B Q8_0 model on the same listener")
     args = parser.parse_args()
-    run(args.binary, args.checkpoint)
+    run(args.binary, args.checkpoint, args.completion_checkpoint)
