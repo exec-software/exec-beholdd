@@ -424,3 +424,161 @@ fn failed_decode_cancelled_prefill_and_sink_errors_discard_all_kv() -> Result<()
     assert_eq!(source.inner.cleanups.load(Ordering::Relaxed), 6);
     Ok(())
 }
+
+// The native planner only needs header geometry and the immutable HAG
+// profile. None of these checks opens a queue or submits GPU work.
+#[cfg(all(target_os = "linux", feature = "hag-native"))]
+mod hag {
+    use super::*;
+    use beholdd_backend::hag::native_execution::{
+        NativeExecutionProfile, NativeExecutionStats, NativeRecordingFootprint,
+    };
+
+    const PROFILE: NativeExecutionProfile = NativeExecutionProfile::Qwen3VlProbe;
+
+    fn cached_row(previous: NativeExecutionStats, end: u64) -> NativeExecutionStats {
+        // Seven packed matrices (306,176 B), an embedding (144 B) and a
+        // head (420 B). Fifteen status packets and two scores come back.
+        // Attention's workspace grows with the visible prefix, even when
+        // the 1,028-byte weighted RMS still dominates peak auxiliary use.
+        NativeExecutionStats {
+            uploaded_weight_bytes: previous.uploaded_weight_bytes + 306_740,
+            host_write_bytes: previous.host_write_bytes + 331_112 + 12 * end,
+            host_read_bytes: previous.host_read_bytes + 3_848,
+            logical_submissions: previous.logical_submissions + 33,
+            dispatch_attempts: previous.dispatch_attempts + 42,
+            dispatch_count: previous.dispatch_count + 42,
+            auxiliary_peak_bytes: 1_028u64.max(12 * end + 8),
+            ..previous
+        }
+    }
+
+    #[test]
+    fn native_receipts_match_uneven_prefill_and_each_cached_row() -> Result<()> {
+        let gguf = checkpoint()?;
+        // Seven positions split as seven scalar chunks, 2+2+2+1 or 4+2+1.
+        // Each chunk uploads one set of projections and performs 14 checks.
+        // Per position there are 15 logical and 24 physical operations,
+        // plus 15/14 per chunk and 3/4 per sampled row.
+        for (width, live, initial, packed, submissions, dispatches, writes, reads) in [
+            (1, 45_340, 50_732, 2_144_660, 213, 270, 2_352_436, 25_352),
+            (2, 52_508, 57_900, 1_226_132, 168, 228, 1_430_192, 14_600),
+            (4, 66_844, 72_236, 919_956, 153, 214, 1_134_736, 11_016),
+        ] {
+            let (model, text) = fixture(&gguf)?;
+            let plan = text
+                .with_prefill_size(width)?
+                .into_resident(&model, &gguf, 16)?;
+            let (config, recording) = plan.hag_requirements()?;
+            assert_eq!(config.weight_capacity_bytes, 53_760);
+            assert_eq!(u64::from(config.tensor_capacity_bytes), live);
+            assert_eq!(config.auxiliary_capacity_bytes, 1_028);
+            let largest_batch = 3 * width as u64;
+            assert_eq!(
+                recording,
+                NativeRecordingFootprint {
+                    batches: 1,
+                    dispatches: largest_batch,
+                    weight_allocations: 1,
+                    tensor_allocations: 4,
+                    auxiliary_allocations: 2,
+                    retained_allocation_references: 6,
+                    max_batch_commands: 1,
+                    max_batch_dispatches: largest_batch,
+                    ..Default::default()
+                }
+            );
+            assert!(recording.host_bytes()? > 0);
+            let charge = config.allocation_bytes_for_profile(PROFILE)?;
+            let ready = NativeExecutionStats {
+                allocation_bytes: charge,
+                tensor_live_bytes: live,
+                tensor_peak_bytes: live,
+                host_write_bytes: initial,
+                ..Default::default()
+            };
+            assert_eq!(plan.hag_expected(charge, 7, 0)?, ready);
+            let prompt = NativeExecutionStats {
+                weight_peak_bytes: 53_760,
+                auxiliary_peak_bytes: 1_028,
+                uploaded_weight_bytes: packed,
+                logical_submissions: submissions,
+                dispatch_attempts: dispatches,
+                dispatch_count: dispatches,
+                host_write_bytes: writes,
+                host_read_bytes: reads,
+                ..ready
+            };
+            assert_eq!(plan.hag_expected(charge, 7, 1)?, prompt);
+            let first = cached_row(prompt, 8);
+            assert_eq!(plan.hag_expected(charge, 7, 2)?, first);
+            assert_eq!(plan.hag_expected(charge, 7, 3)?, cached_row(first, 9));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn short_capacity_trims_prefill_and_rejects_unreachable_snapshots() -> Result<()> {
+        let gguf = checkpoint()?;
+        let (model, text) = fixture(&gguf)?;
+        let plan = text.with_prefill_size(4)?.into_resident(&model, &gguf, 3)?;
+        let b2 = fixture(&gguf)?
+            .1
+            .with_prefill_size(2)?
+            .into_resident(&model, &gguf, 3)?;
+        let (config, recording) = plan.hag_requirements()?;
+        assert_eq!(plan.memory(), b2.memory());
+        assert_eq!(recording.max_batch_dispatches, 6);
+        assert_eq!((config, recording), b2.hag_requirements()?);
+        let charge = config.allocation_bytes_for_profile(PROFILE)?;
+        let at_capacity = plan.hag_expected(charge, 3, 1)?;
+        assert_eq!(at_capacity, b2.hag_expected(charge, 3, 1)?);
+        assert_eq!(
+            at_capacity.uploaded_weight_bytes,
+            2 * 306_176 + 3 * 144 + 420
+        );
+        for (prompt, samples) in [
+            (0, 0),
+            (0, 1),
+            (4, 0),
+            (4, 1),
+            (3, 2),
+            (1, 4),
+            (usize::MAX, 2),
+            (2, usize::MAX),
+        ] {
+            assert!(plan.hag_expected(charge, prompt, samples).is_err());
+        }
+        assert!(plan.hag_expected(charge - 1, 1, 0).is_err());
+        assert!(plan.hag_expected(charge + 1, 1, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn attention_peak_tracks_the_visible_prefix_and_not_the_reserved_cache() -> Result<()> {
+        let gguf = checkpoint_with_context(128)?;
+        let (model, text) = fixture(&gguf)?;
+        let plan = text
+            .with_prefill_size(4)?
+            .into_resident(&model, &gguf, 128)?;
+        let (config, _) = plan.hag_requirements()?;
+        assert_eq!(config.auxiliary_capacity_bytes, 1_544);
+        // CPU attention snapshots both cached tensors, query and output
+        // and allocates one score per position, alongside the host row.
+        assert_eq!(plan.memory().host_row_bytes, 274_944);
+        let charge = config.allocation_bytes_for_profile(PROFILE)?;
+        let prefill = plan.hag_expected(charge, 84, 1)?;
+        assert_eq!(prefill.auxiliary_peak_bytes, 1_028);
+        let tie = plan.hag_expected(charge, 84, 2)?;
+        assert_eq!(tie, cached_row(prefill, 85));
+        assert_eq!(tie.auxiliary_peak_bytes, 1_028);
+        let over = plan.hag_expected(charge, 84, 3)?;
+        assert_eq!(over, cached_row(tie, 86));
+        assert_eq!(over.auxiliary_peak_bytes, 1_040);
+        assert_eq!(
+            plan.hag_expected(charge, 128, 1)?.auxiliary_peak_bytes,
+            1_544
+        );
+        Ok(())
+    }
+}
