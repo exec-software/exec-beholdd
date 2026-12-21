@@ -1,11 +1,13 @@
 //! Native GPT-2 byte-level BPE tokenizers as stored in GGUF metadata.
 //!
 //! `qwen2` and `qwen35` use distinct pretokenizers. Qwen3.5 joins Unicode combining
-//! marks to letter runs; it is not an alias for the older segmentation rule.
+//! marks to letter runs. Phi-4 Mini uses the ordered GPT-4o case and mark rules.
 //!
 //! Token pieces are bytes, not independently valid UTF-8 strings. In particular, one
 //! Unicode scalar may be split across several tokens. Use [`Qwen2Tokenizer::decode_bytes`]
 //! while streaming, and validate UTF-8 only after complete pieces have been joined.
+
+mod gpt4o;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -50,6 +52,7 @@ enum PreTokenizer {
     Qwen2,
     Qwen35,
     Dbrx,
+    Gpt4o,
     Pixtral,
 }
 
@@ -90,6 +93,13 @@ impl Qwen2Tokenizer {
             "qwen2" => PreTokenizer::Qwen2,
             "qwen35" => PreTokenizer::Qwen35,
             "dbrx" if gguf.arch() == Some("phi3") => PreTokenizer::Dbrx,
+            "gpt-4o"
+                if gguf.arch() == Some("phi3")
+                    && meta.get("general.name").and_then(Value::as_str)
+                        == Some("Phi 4 Mini Instruct") =>
+            {
+                PreTokenizer::Gpt4o
+            }
             "pixtral" if matches!(gguf.arch(), Some("nemotron_h" | "nemotron_h_moe")) => {
                 PreTokenizer::Pixtral
             }
@@ -345,6 +355,7 @@ impl Qwen2Tokenizer {
             PreTokenizer::Qwen2 => "qwen2",
             PreTokenizer::Qwen35 => "qwen35",
             PreTokenizer::Dbrx => "dbrx",
+            PreTokenizer::Gpt4o => "gpt-4o",
             PreTokenizer::Pixtral => "pixtral",
         }
     }
@@ -412,12 +423,7 @@ impl Qwen2Tokenizer {
     }
 
     fn encode_plain(&self, text: &str, output: &mut Vec<u32>) -> Result<()> {
-        let words = match self.pretokenizer {
-            PreTokenizer::Qwen2 => qwen2_words(text),
-            PreTokenizer::Qwen35 => qwen35_words(text),
-            PreTokenizer::Dbrx | PreTokenizer::Pixtral => bpe_words(text, false, 3),
-        };
-        for word in words {
+        for word in bpe_words(text, self.pretokenizer) {
             let byte_map = byte_to_unicode();
             // Pixtral prefers the whole byte-encoded pretoken when present,
             // even if its merge ranks would choose a different decomposition.
@@ -616,20 +622,19 @@ fn is_number(character: char) -> bool {
     character.general_category_group() == GeneralCategoryGroup::Number
 }
 
-fn qwen2_words(text: &str) -> Vec<&str> {
-    bpe_words(text, false, 1)
-}
-
-fn qwen35_words(text: &str) -> Vec<&str> {
-    bpe_words(text, true, 1)
-}
-
-/// Exact ordered alternatives from llama.cpp b11223 (4da633776), llama-vocab.cpp.
-/// Qwen35 changes the letter-run body from L to L|M and excludes M from punctuation.
-/// The optional prefix still excludes only CR, LF, L and N, not M. Contractions are
-/// explicitly ASCII case-insensitive. Qwen splits numbers into individual
-/// Unicode N scalars. DBRX and Pixtral allow runs of up to three.
-fn bpe_words(text: &str, include_marks: bool, number_limit: usize) -> Vec<&str> {
+/// Qwen, DBRX and Pixtral follow llama.cpp b11223 (4da633776). Qwen35
+/// includes marks in words and excludes them from punctuation. Its optional
+/// prefix still excludes only CR, LF, L and N. Contractions are ASCII case
+/// insensitive. The common rules keep Qwen's single-digit segmentation and
+/// DBRX/Pixtral's groups of up to three digits. GPT-4o changes the letter
+/// alternatives, attaches contractions, and accepts slash after a newline.
+fn bpe_words(text: &str, profile: PreTokenizer) -> Vec<&str> {
+    let include_marks = profile == PreTokenizer::Qwen35;
+    let gpt4o = profile == PreTokenizer::Gpt4o;
+    let number_limit = match profile {
+        PreTokenizer::Qwen2 | PreTokenizer::Qwen35 => 1,
+        PreTokenizer::Dbrx | PreTokenizer::Pixtral | PreTokenizer::Gpt4o => 3,
+    };
     let is_word = |character: char| {
         is_letter(character)
             || (include_marks && character.general_category_group() == GeneralCategoryGroup::Mark)
@@ -652,7 +657,13 @@ fn bpe_words(text: &str, include_marks: bool, number_limit: usize) -> Vec<&str> 
     while position < characters.len() {
         let current = characters[position].1;
 
-        if current == '\'' {
+        if gpt4o {
+            if let Some(len) = gpt4o::word_len(&characters[position..]) {
+                position += len;
+                push(position, &mut start, &mut ranges);
+                continue;
+            }
+        } else if current == '\'' {
             if let Some(next) = character(position + 1).map(|value| value.to_ascii_lowercase()) {
                 if matches!(next, 's' | 't' | 'm' | 'd') {
                     position += 2;
@@ -670,7 +681,8 @@ fn bpe_words(text: &str, include_marks: bool, number_limit: usize) -> Vec<&str> 
             }
         }
 
-        if current != '\r'
+        if !gpt4o
+            && current != '\r'
             && current != '\n'
             && !is_number(current)
             && (is_word(current) || character(position + 1).is_some_and(is_word))
@@ -709,7 +721,9 @@ fn bpe_words(text: &str, include_marks: bool, number_limit: usize) -> Vec<&str> 
             {
                 position += 1;
             }
-            while matches!(character(position), Some('\r' | '\n')) {
+            while matches!(character(position), Some('\r' | '\n'))
+                || (gpt4o && character(position) == Some('/'))
+            {
                 position += 1;
             }
             push(position, &mut start, &mut ranges);
@@ -755,6 +769,14 @@ fn bpe_words(text: &str, include_marks: bool, number_limit: usize) -> Vec<&str> 
 mod tests {
     use super::*;
 
+    fn qwen2_words(text: &str) -> Vec<&str> {
+        bpe_words(text, PreTokenizer::Qwen2)
+    }
+
+    fn qwen35_words(text: &str) -> Vec<&str> {
+        bpe_words(text, PreTokenizer::Qwen35)
+    }
+
     struct TokenizerFixture {
         path: std::path::PathBuf,
     }
@@ -771,6 +793,14 @@ mod tests {
         }
 
         fn with_profile(pre: &str, extra_merges: &[(String, String)]) -> Result<Self> {
+            Self::with_identity(pre, extra_merges, None)
+        }
+
+        fn with_identity(
+            pre: &str,
+            extra_merges: &[(String, String)],
+            identity: Option<(&str, &str)>,
+        ) -> Result<Self> {
             static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
             let mut tokens = byte_to_unicode()
@@ -794,7 +824,12 @@ mod tests {
             bytes.extend_from_slice(b"GGUF");
             bytes.extend_from_slice(&3u32.to_le_bytes());
             bytes.extend_from_slice(&0u64.to_le_bytes());
-            bytes.extend_from_slice(&10u64.to_le_bytes());
+            let fields = if identity.is_some() { 12_u64 } else { 10 };
+            bytes.extend_from_slice(&fields.to_le_bytes());
+            if let Some((arch, name)) = identity {
+                push_string_metadata(&mut bytes, "general.architecture", arch);
+                push_string_metadata(&mut bytes, "general.name", name);
+            }
             push_string_metadata(&mut bytes, "tokenizer.ggml.model", "gpt2");
             push_string_metadata(&mut bytes, "tokenizer.ggml.pre", pre);
             push_string_array_metadata(&mut bytes, "tokenizer.ggml.tokens", &tokens);
@@ -876,11 +911,11 @@ mod tests {
     #[test]
     fn dbrx_and_pixtral_numeric_groups_are_three_unicode_scalars() {
         assert_eq!(
-            bpe_words("1234567890 ١٢٣٤𝟜", false, 3),
+            bpe_words("1234567890 ١٢٣٤𝟜", PreTokenizer::Dbrx),
             ["123", "456", "789", "0", " ", "١٢٣", "٤𝟜"]
         );
         assert_eq!(
-            bpe_words("I'm e\u{301}x!\r\n", false, 3),
+            bpe_words("I'm e\u{301}x!\r\n", PreTokenizer::Dbrx),
             ["I", "'m", " e", "\u{301}x", "!\r\n"]
         );
         assert_eq!(qwen2_words("1234"), ["1", "2", "3", "4"]);
@@ -895,6 +930,46 @@ mod tests {
         assert_eq!(tokenizer.encode("ab", false)?, [256, 257]);
         tokenizer.pretokenizer = PreTokenizer::Dbrx;
         assert_eq!(tokenizer.encode("ab", false)?, [97, 98, 257]);
+        Ok(())
+    }
+
+    #[test]
+    fn mini_profile_keeps_strict_gguf_merges_and_special_handling() -> Result<()> {
+        let mini = Some(("phi3", "Phi 4 Mini Instruct"));
+        let merges = [
+            ("'".to_string(), "s".to_string()),
+            ("ab".to_string(), "'s".to_string()),
+            ("ab".to_string(), "C".to_string()),
+            ("1".to_string(), "2".to_string()),
+            ("12".to_string(), "3".to_string()),
+            ("123".to_string(), "4".to_string()),
+        ];
+        let file = TokenizerFixture::with_identity("gpt-4o", &merges, mini)?;
+        let t = Qwen2Tokenizer::from_gguf(&Gguf::open(&file.path)?)?;
+        assert_eq!(t.pretokenizer(), "gpt-4o");
+        // This synthetic vocabulary appends <eos> automatically.
+        let eos = t.eos_token_id();
+        assert_eq!(t.encode("ab's", false)?, [258, eos]);
+        assert_eq!(t.encode("abC", false)?, [256, 67, eos]);
+        assert_eq!(t.encode("1234", false)?, [261, 52, eos]);
+        assert_eq!(t.encode("ab<eos>ab", true)?, [256, eos, 256, eos]);
+        let text = "ab's <eos> e\u{301} 甲🙂\n";
+        let ids = t.encode(text, false)?;
+        assert_eq!(t.decode(&ids, false)?, text);
+        assert_eq!(t.decode(&[eos], true)?, "<eos>");
+        let bad = [("missing".to_owned(), "s".to_owned())];
+        let file = TokenizerFixture::with_identity("gpt-4o", &bad, mini)?;
+        let err = Qwen2Tokenizer::from_gguf(&Gguf::open(&file.path)?).unwrap_err();
+        assert!(err.to_string().contains("unknown left token"));
+        for identity in [
+            None,
+            Some(("phi3", "Phi 4")),
+            Some(("qwen2", "Phi 4 Mini Instruct")),
+        ] {
+            let file = TokenizerFixture::with_identity("gpt-4o", &[], identity)?;
+            let err = Qwen2Tokenizer::from_gguf(&Gguf::open(&file.path)?).unwrap_err();
+            assert!(err.to_string().contains("unsupported tokenizer.ggml.pre"));
+        }
         Ok(())
     }
 
