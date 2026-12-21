@@ -414,12 +414,19 @@ open, and gets the same tokens as the server.
 
 ### Native multimodal follow-up — OPEN
 
-The model-list contract now reports explicit, binding-derived per-model compatibility and
-capabilities. A lazy configured path is `unverified` with no capabilities; only a model
-successfully bound and published by the runtime reports `"completion"`. The current
-capability type is deliberately completion-only. OpenAI text content parts are normalized
-before prompt rendering; `image_url` is recognized and rejected with a stable unsupported-
-content error. This is protocol groundwork, not native vision support.
+A lazy model has no verified capabilities until the runtime binds and
+publishes it. The `qwen3vl` CPU profile accepts text completions. The chat
+renderer recognizes the exact 8B Instruct template and rejects `image_url`
+and visual placeholders before streaming.
+
+The [standalone still-image encoder](docs/development.md#qwen3-vl-still-image-encoder-comparison)
+now runs the paired 8B projector on prepared RGB8 pixels through the patch
+projection, learned positions, 27 vision layers and four mergers. The
+[CPU comparisons](docs/development.md#local-cpu-results-for-the-paired-checkpoints)
+cover text logits and visual features separately. The next 8B step is to
+connect the visual embeddings and three DeepStack outputs to the language
+decoder with the corresponding multimodal rotary positions. The HTTP
+server must continue to reject images until that path is validated.
 
 Removing Antimatter's working llama.cpp vision path requires native `qwen35moe` text
 parity, its hybrid Gated DeltaNet/full-attention execution, the separate 27-layer vision

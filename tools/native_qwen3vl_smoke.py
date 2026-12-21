@@ -24,9 +24,12 @@ def model_entry(checkpoint):
     with checkpoint.open("rb") as source:
         cpu.require(hashlib.file_digest(source, "sha256").hexdigest() == CHECKPOINT,
                     "expected Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf")
+    # The checksum pass charges file cache to this same supervised cgroup.
+    # Leave room for it under memory.high and keep the ordinary admission
+    # checks enabled. This probe uses only a short single-token request.
     return {"id": MODEL, "path": os.fspath(checkpoint), "execution_backend": "cpu",
-            "weight_mode": "streaming", "fit_policy": "exact", "memory_budget_bytes": 1536 << 20,
-            "runtime_headroom_bytes": 512 << 20}
+            "weight_mode": "streaming", "fit_policy": "exact", "memory_budget_bytes": 960 << 20,
+            "runtime_headroom_bytes": 384 << 20}
 
 
 def refusals(port):
@@ -72,7 +75,7 @@ def run(binary, checkpoint, probe):
             cpu.require(last["model"] == MODEL and last["choices"][0]["finish_reason"] == "length"
                         and usage["completion_tokens"] == 1 and usage["total_tokens"] == usage["prompt_tokens"] + 1
                         and (usage["prompt_tokens"] > 2 if chat else usage["prompt_tokens"] == 2)
-                        and text, f"unexpected completion: {last}")
+                        and (bool(text) if chat else text == " I"), f"unexpected completion: {last}")
             print(f"PASS: {probe} {text!r}, usage={usage}", flush=True)
             cpu.check_registry(port, tasks, MODEL)
             refusals(port)

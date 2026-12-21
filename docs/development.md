@@ -575,7 +575,9 @@ The comparison requires matching prompt IDs and greedy token, and checks all
 maximum absolute error, 0.002 RMS error and 0.999999 minimum cosine similarity.
 The HTTP tests check raw JSON, chat SSE, cold and warm visual request refusals,
 capabilities, unloading and shutdown with an empty executable search path.
-The projector tests validate the paired manifest and compare a 32×32 RGB image's
+The HTTP probes use 960 MiB with 384 MiB of headroom for their short requests,
+leaving space for the checksum pass in the same supervised cgroup. The
+projector tests validate the paired manifest and compare a 32×32 RGB image's
 four patch vectors against scalar convolution. They do not run the vision
 transformer or establish image understanding.
 
@@ -607,6 +609,29 @@ relative L2 error at most 0.001 and cosine similarity at least 0.999999.
 The image exercises the learned grid's four corners. Separate unit tests
 cover non-square grids and fractional interpolation. These checks stop before
 the language decoder and do not qualify the HTTP server for visual inputs.
+
+#### Local CPU results for the paired checkpoints
+
+With the pinned files above, the streamed Rust decoder and float64 reference
+both chose ID 358 (` I`, including the leading space) for `Hello!` (IDs 9707, 0).
+Across all 151,936 logits, the maximum absolute error was 0.000057402 and RMS
+error was 0.000010628. The Rust decoder read 4,792,685,056 bytes with caching
+disabled and reported lifetime peak RSS of 577,802,240 bytes. This measurement
+covers a two-token prompt and a single output token.
+
+The four visual rows were compared independently against the float64 encoder
+with the same checkpoint and synthetic RGB pixels.
+
+| Output | Maximum absolute error | Relative L2 error |
+| --- | ---: | ---: |
+| DeepStack 8 | 0.000005076 | 0.000002513 |
+| DeepStack 16 | 0.000004095 | 0.000002900 |
+| DeepStack 24 | 0.000004124 | 0.000004338 |
+| Final merger | 0.000008816 | 0.000004271 |
+
+These results measure CPU numerical agreement for the specified fixtures.
+They give no evidence about language generation conditioned on images, GPU
+execution, throughput or other checkpoint families.
 
 ### Demiurge checkpoint comparison
 
