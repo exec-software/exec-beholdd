@@ -545,6 +545,18 @@ mod tests {
         .is_err());
     }
 
+    #[test]
+    fn mixed_native_example_is_valid_without_hardware_or_weights() {
+        let config =
+            RuntimeConfig::from_yaml_str(include_str!("../../../config.embedding.example.yaml"))
+                .unwrap();
+        assert_eq!(config.models.len(), 2);
+        assert_eq!(config.models[0].task, ModelTask::Completion);
+        assert_eq!(config.models[1].task, ModelTask::Embedding);
+        assert_eq!(config.models[1].weight_mode, WeightMode::Resident);
+        assert_eq!(config.models[1].execution_backend, ExecutionBackend::Cpu);
+    }
+
     fn hag_model() -> ModelConfig {
         let mut model = ModelConfig::new("native", "model.gguf");
         model.execution_backend = ExecutionBackend::Hag;

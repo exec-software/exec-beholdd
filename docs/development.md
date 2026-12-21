@@ -517,3 +517,22 @@ python3 tools/run_dev_guarded.py -- python3 tools/native_cpu_smoke.py \
 
 The test needs local solid-state storage and uses a 2 GiB execution budget
 inside the development supervisor's 3 GiB limit. It does not exercise the GPU.
+
+### Native embedding and mixed-model verification
+
+The following test uses NumPy for an independent double-precision reference.
+The executable itself runs with an empty PATH. Obtain the
+[matching Nomic F16 GGUF](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/blob/main/nomic-embed-text-v1.5.f16.gguf)
+locally. The script checks checkpoint hashes before running inference.
+
+```sh
+python3 tools/run_dev_guarded.py -- python3 tools/native_embedding_smoke.py \
+    /absolute/path/to/beholdd /absolute/path/to/nomic-embed-text-v1.5.f16.gguf \
+    --completion-checkpoint /absolute/path/to/Qwen3-0.6B-Q8_0.gguf
+```
+
+Omit `--completion-checkpoint` for the encoder-only check. The reference compares
+a full vector and a reversed batch of unequal lengths at reduced width, including
+token counts, elementwise error, cosine similarity and vector norms. Supplying
+both checkpoints also exercises task mismatch errors and model eviction on a
+single listener. Neither test requires a GPU or an external inference server.

@@ -27,6 +27,9 @@ jobs:
 
       # Compile the serving stack together so a merge cannot strand a backend
       # behind an unconnected feature or an outdated runtime adapter.
+      - name: Check native dependency and release guards
+        run: python3 tools/test_build_public_release.py
+
       - name: Verify the checked-in HAG snapshot
         run: python3 tools/test_sync_hag.py
 

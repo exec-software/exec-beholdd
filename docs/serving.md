@@ -53,16 +53,16 @@ disconnected request keeps admission until its worker finishes. Shutdown does no
 forcibly cancel an in-flight GPU operation or impose a deadline on active work.
 
 Creating the runtime registers configured IDs but does not open or allocate a model. The
-first `/v1/chat/completions` request for an ID performs storage checks, binds the GGUF and
+first inference request for an ID performs storage checks, binds the GGUF and
 tokenizer, makes a fit plan, and materializes the configured weight source. With the
 resident example that first request reads the full 32.48 GB checkpoint, so startup
 latency belongs to that request. Before a successful bind, `/v1/models` reports
 `loaded: false`, `compatibility: "unverified"`, and an empty `capabilities` array; a bad or
 unsupported configured path therefore makes no executable-model claim. A published model
-reports `compatibility: "compatible"` and `capabilities: ["completion"]`, while `loaded`
+reports `compatibility: "compatible"` and one capability (`completion` or `embedding`), while `loaded`
 continues to come from the live model/weight-source probe.
 
-M3 keeps at most one model bound in a `NativeRuntime`. Before a request loads or uses its
+A `NativeRuntime` keeps at most one GGUF model bound across both tasks. Before a request loads or uses its
 selected ID, the runtime evicts every other bound model (including resident weights,
 streaming caches, and prefetch workers). Switching IDs therefore reloads the model on its
 next request. This explicit policy prevents independently forecast per-model budgets from
@@ -89,6 +89,7 @@ Each `models` entry accepts exactly these fields:
 |---|---|---|
 | `id` | required | Stable string used by the API and embedded requests. IDs must be unique, nonempty, and have no surrounding whitespace. |
 | `path` | required | Only GGUF file, or first shard of a split GGUF. Relative paths resolve beside the YAML file. |
+| `task` | default `completion` | Select `embedding` for the Nomic v1.5 F16 encoder. This task requires CPU, resident weights, exact fit, zero streaming caches and no prefetch. |
 | `execution_backend` | default `cpu` | `cpu` or explicit experimental `hag`; HAG requires Linux and the `hag-native` build feature. |
 | `hag` | absent | Required only for HAG: strict object with absolute `device: /dev/dri/renderD<number>`, positive `memory_budget_bytes` for GPU allocation, and optional `context_capacity` from 1 through 16384 (default 2048 evaluated positions). CPU entries reject this object. |
 | `weight_mode` | default `streaming` | `streaming` reads exact weight ranges on demand; `resident` materializes every encoded weight before generation. |
@@ -320,6 +321,7 @@ The server exposes these routes:
 | `GET /v1/beholdd/info` | Versioned serving-runtime identity and implemented operations; does not inspect or load checkpoints. |
 | `GET /v1/models` | OpenAI-style model list with observed `loaded`, binding-derived `compatibility`, explicit `capabilities`, and `execution_limits` on each entry. |
 | `POST /v1/models/{id}/unload` | Release an idle registered model; return `{"id":"...","loaded":false}`. |
+| `POST /v1/embeddings` | One text or a batch of texts, returning normalized float vectors. |
 | `POST /v1/completions` | Single raw text prompt, with JSON or SSE output. |
 | `POST /v1/chat/completions` | Non-streaming JSON or SSE chat completion. The first request lazily loads its model. |
 
@@ -362,7 +364,8 @@ route even while the model is unloaded. A custom runtime may omit the field.
 Use `compatibility` and `loaded` to check what has actually been bound.
 
 Each HAG model entry includes `execution_limits.max_evaluated_tokens` equal to
-its configured `hag.context_capacity` (2048 by default); CPU reports
+its configured `hag.context_capacity` (2048 by default). Nomic entries report
+2048 positions per input. CPU completion entries report
 `{"max_evaluated_tokens": null}`.
 This is a metadata-free implementation limit; it does not open a checkpoint,
 establish compatibility or publish residency. The runtime API exposes the same
@@ -388,6 +391,36 @@ admission. Cleanup runs on a blocking worker, so health, identity, and model-lis
 stay responsive; disconnecting the unload request does not prematurely release admission.
 Concurrent completion requests wait until accepted cleanup is finished. These management
 routes inherit the server's loopback-local trust model; they do not add authentication.
+
+### Text embeddings
+
+[config.embedding.example.yaml](../config.embedding.example.yaml) registers
+a Qwen completion model and a Nomic Embed Text v1.5 F16 GGUF encoder. Set
+each path to a local checkpoint. The encoder runs on CPU in the server process.
+Use literal task prefixes such as `search_query: ` and `search_document: ` as
+described in the [Nomic model card](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5).
+Beholdd leaves prefix selection to the caller.
+
+```sh
+curl --fail http://127.0.0.1:6768/v1/embeddings \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"nomic-embed","input":["search_query: local inference","search_document: Beholdd runs locally."],"dimensions":256,"encoding_format":"float"}'
+```
+
+Supply a string or 1–32 nonempty strings. Each input gets its own bidirectional
+attention context of up to 2048 WordPiece tokens including CLS and SEP. A single
+overlong input rejects the batch without truncation. Only float encoding is
+supported. The response has one `data[index].embedding` per input in order and
+counts all encoded tokens in both usage fields. The default 768-dimensional
+result uses mean pooling and L2 normalization. For a smaller `dimensions`
+value (1–767), the encoder centers the full pooled vector, takes the requested
+prefix and normalizes again. No padding is shared between inputs.
+
+The registry advertises `task: "embedding"` while cold and includes `nomic-bert`
+in the runtime architecture list when configured. Only a successful first encode
+publishes the `embedding` capability. Completion routes reject embedding IDs and
+vice versa. Both tasks share admission, cancellation and unloading. For direct
+Rust calls use `Embed::embed(model, &inputs, dimensions)` from `beholdd-embed`.
 
 ### Raw text completions
 

@@ -2,12 +2,13 @@
 
 Beholdd is a modular inference engine and HTTP server written in Rust. It provides
 native model execution, explicit memory budgeting, exact-byte weight streaming,
-and an in-process embedding API. Unsupported models and execution modes are
+text embeddings, and an in-process API. Unsupported models and execution modes are
 reported as errors; requests do not fall back to an external inference server.
 
 The project is under active development. Linux is the implemented platform.
-CPU serving is available for GGUF checkpoints with the exact architecture tags
-`qwen3` and `qwen3moe`. HAG is an explicitly selected experimental backend, including scoped dense-Qwen3
+CPU serving supports `qwen3` and `qwen3moe` GGUF text generation and
+[Nomic Embed Text v1.5 F16](docs/serving.md#text-embeddings) vectors.
+HAG is an explicitly selected experimental backend, including scoped dense-Qwen3
 qualification and ongoing OpenMythos development. CPU remains the default.
 Vulkan and HIP operator benchmarks are separate from serving qualification.
 
@@ -34,6 +35,8 @@ Before requesting inference, obtain a supported checkpoint under its own license
 and edit [config.example.yaml](config.example.yaml) to name its location and an
 appropriate memory budget. For a smaller bring-up fixture, use
 [config.dev.example.yaml](config.dev.example.yaml) with Qwen3-0.6B Q8_0.
+For text generation and embeddings on one listener, use
+[config.embedding.example.yaml](config.embedding.example.yaml).
 Relative checkpoint paths resolve beside the
 configuration file. Weights are not included or downloaded automatically.
 
@@ -41,7 +44,7 @@ The example describes a Qwen3-Coder-30B Q8_0 checkpoint of approximately 32.48 G
 its 40 GB execution budget is not suitable for every machine. Review
 [serving configuration](docs/serving.md#configuration) before using it. Model IDs
 are registered at startup, but checkpoint loading is lazy and begins with the
-first completion request.
+first inference request.
 
 The server listens on `127.0.0.1:6768` by default. Keep it on loopback unless you
 provide appropriate network access controls; the native serving interface is not
@@ -53,7 +56,7 @@ curl http://127.0.0.1:6768/v1/beholdd/info
 curl http://127.0.0.1:6768/v1/models
 ```
 
-See [Native serving](docs/serving.md) for raw and chat completions, SSE, tool-call
+See [Native serving](docs/serving.md) for embeddings, raw and chat completions, SSE, tool-call
 translation, model unloading, and the `beholdd-embed` API.
 
 ## Moving off the legacy server
@@ -62,15 +65,15 @@ Run this executable with its own config on port 6768. The older supervisor on
 6767 uses a different schema and may launch external backends. Move one model
 at a time by pointing its client at the new listener and checking
 `/v1/models`. The per-model `execution_backend` names the configured route.
-Verify a completion and the observed `loaded` state before retiring a deployment.
+Verify a completion or embedding and the observed `loaded` state before retiring a deployment.
 
-The GGUF text path uses Beholdd's tokenizer, forward pass and native kernels.
-It needs neither a llama.cpp executable nor a linked llama library. GGUF is the
-input format. Reference comparisons in the source tree remain useful for
-testing. The optional [byte](docs/demiurge.md), [image](docs/image-generation.md),
+GGUF generation and embeddings use Beholdd's tokenizers, forward passes and native kernels.
+Both run without a llama.cpp executable or linked llama library. GGUF is the
+input format. The source tree retains historical reference comparisons and
+[attribution for IQ codebook data](crates/beholdd-kernel/src/iquant_tables.rs). The optional [byte](docs/demiurge.md), [image](docs/image-generation.md),
 [video](docs/wan-video.md) and [audio](docs/audio-generation.md) workers have
-separate dependencies. A native text build does not replace those workers,
-a vision-language model, or an embeddings service.
+separate dependencies. Vision-language generation and other embedding
+architectures remain outside the native text build.
 
 For a reproducible [CPU smoke test](docs/development.md#standalone-cpu-smoke-test),
 use the pinned small checkpoint with an empty executable search path. For
@@ -81,10 +84,10 @@ before moving traffic. A legacy backend name alone cannot select native HAG.
 
 | Area | Status |
 | --- | --- |
-| Native CPU serving | Dense `qwen3` and routed `qwen3moe` GGUF checkpoints |
+| Native CPU serving | Dense `qwen3`, routed `qwen3moe`, and Nomic Embed Text v1.5 F16 GGUF |
 | Storage formats | Checked GGUF and Safetensors readers; serving currently requires GGUF |
 | Memory policy | Explicit budgets, resident or streamed weights, cgroup-aware admission, storage checks |
-| HTTP API | Health, capability discovery, model list/unload, raw and chat completions, SSE |
+| HTTP API | Health, capability discovery, model list/unload, embeddings, raw and chat completions, SSE |
 | Embedded API | The same native runtime without an HTTP listener |
 | Vulkan | Experimental packed operators and bounded routed-MoE qualification |
 | HAG | Explicit experimental Linux AMDGPU serving; model/device/context-specific qualification |
