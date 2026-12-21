@@ -9,6 +9,7 @@ mod numerics;
 #[cfg(all(target_os = "linux", feature = "hag-native"))]
 mod hag_qwen3vl_head_probe {
     mod blocks;
+    mod resident;
     mod scores;
     use std::{
         ffi::{OsStr, OsString},
@@ -42,9 +43,9 @@ mod hag_qwen3vl_head_probe {
     use serde_json::{json, Value};
 
     const USAGE: &str = "usage: hag_qwen3vl_head_probe --native|--native-text /dev/dri/renderDNNN streamed|resident TEXT PROJECTOR\n\
-    hag_qwen3vl_head_probe --cpu-blocks|--cpu-ffn TEXT PROJECTOR\n\
+    hag_qwen3vl_head_probe --cpu-blocks|--cpu-ffn|--cpu-resident TEXT PROJECTOR\n\
     hag_qwen3vl_head_probe --native-blocks /dev/dri/renderDNNN TEXT PROJECTOR\n\
-    hag_qwen3vl_head_probe --native-ffn /dev/dri/renderDNNN TEXT PROJECTOR --atol A --rtol R\n\
+    hag_qwen3vl_head_probe --native-ffn|--native-resident /dev/dri/renderDNNN TEXT PROJECTOR --atol A --rtol R\n\
     Use absolute paths and finite tolerances in 0..=1.";
     const PROFILE: NativeExecutionProfile = NativeExecutionProfile::Qwen35Probe;
     const MIB: u64 = 1 << 20;
@@ -284,6 +285,12 @@ mod hag_qwen3vl_head_probe {
     pub fn run() -> Result<Value> {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         let trace = std::env::var_os("HAG_TRACE_SUBMISSION");
+        if matches!(
+            args.first().and_then(|arg| arg.to_str()),
+            Some("--cpu-resident" | "--native-resident")
+        ) {
+            return resident::run(&args, trace.as_deref());
+        }
         if matches!(
             args.first().and_then(|arg| arg.to_str()),
             Some("--cpu-blocks" | "--native-blocks" | "--cpu-ffn" | "--native-ffn")
