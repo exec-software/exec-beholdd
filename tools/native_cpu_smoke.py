@@ -28,8 +28,8 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def request(port, path, payload=None, *, expected_status=200):
-    connection = http.client.HTTPConnection(HOST, port, timeout=90)
+def request(port, path, payload=None, *, expected_status=200, timeout=90):
+    connection = http.client.HTTPConnection(HOST, port, timeout=timeout)
     try:
         body = json.dumps(payload) if payload is not None else None
         connection.request("POST" if body is not None else "GET", path, body,

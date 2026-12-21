@@ -8,7 +8,7 @@ claim of production throughput or a clean service-lifecycle test.
 
 The current native boundary is intentionally narrow:
 
-- GGUF checkpoints with exact `general.architecture` tags `qwen3` or `qwen3moe`;
+- GGUF checkpoints with exact `general.architecture` tags `qwen3`, `qwen3moe` or the `qwen3vl` 8B text profile;
 - CPU execution by default, with explicit experimental HAG selection for the
   bounded dense Qwen3-0.6B graph described below;
 - exact resident or exact streamed checkpoint bytes, selected explicitly;
@@ -147,6 +147,36 @@ architecture target. Its hybrid SSM/attention state and latent/shared MoE requir
 separate binder and execution path; recognizing its GGUF header must not publish a model
 or capability. The frozen Q4_K_M fixture, staged gates, and Q4/Q8/BF16 provenance are in
 the [native Nemotron plan](research/native-nemotron-h-moe.md).
+
+## Qwen3-VL-8B text only
+
+Use [the streaming configuration](../config.qwen3vl-text.example.yaml) for the
+single-file `Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf`. This dense CPU route accepts
+text in raw and chat completions. It needs only the language checkpoint.
+The 8B checkpoint has 36 layers. The text binder checks dense tensor shapes,
+rotary sections, tokenizer and reserved visual token IDs. With text alone, the three rotary coordinates coincide.
+The ordinary dense attention calculation therefore applies at each position.
+
+Chat selects the [pinned template](../crates/beholdd-server/src/templates/README.md)
+by its bytes. It preserves previous assistant text literally and uses the Qwen
+JSON tool syntax. Omit thinking options, separate reasoning fields and developer
+messages. Media parts and visual placeholders return HTTP 400 before a stream
+opens. Only completion is advertised on a loaded model. The [experimental still-image
+encoder](development.md#qwen3-vl-still-image-encoder-comparison) is a separate
+library path. The server does not inject visual features into the language
+decoder. HAG serving for this profile remains unavailable.
+
+The example reserves 512 MiB of its 1.5 GiB budget for headroom. Packed K-quant
+CPU matrix products expand one 256-value block per worker at a time, up to
+8 KiB of decoded weights across eight workers. The encoded tensor, activations,
+KV cache, tokenizer, and other allocations still consume memory. Streaming
+trades storage reads for a smaller working set and can be slow on long prompts.
+
+```sh
+curl --fail http://127.0.0.1:6768/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3-vl-8b-text","messages":[{"role":"user","content":"Hello!"}],"temperature":0,"max_tokens":1,"stream":true}'
+```
 
 ## Experimental HAG selection
 
@@ -349,7 +379,7 @@ narrower than the research code. Explicit HAG configuration adds `"hag"` to
   "generation": 2,
   "runtime": "native",
   "execution_backends": ["cpu"],
-  "architectures": ["qwen3", "qwen3moe"],
+  "architectures": ["qwen3", "qwen3moe", "qwen3vl"],
   "model_formats": ["gguf"],
   "operations": {"unload": true}
 }

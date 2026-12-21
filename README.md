@@ -6,7 +6,8 @@ text embeddings, and an in-process API. Unsupported models and execution modes a
 reported as errors; requests do not fall back to an external inference server.
 
 The project is under active development. Linux is the implemented platform.
-CPU serving supports `qwen3` and `qwen3moe` GGUF text generation,
+CPU serving supports `qwen3`, `qwen3moe` and
+[Qwen3-VL-8B text generation](docs/serving.md#qwen3-vl-8b-text-only),
 [Nomic Embed Text v1.5 F16](docs/serving.md#text-embeddings) vectors and
 [Demiurge](docs/demiurge.md) byte completion from pinned local checkpoints.
 HAG is an explicitly selected experimental backend, including scoped dense-Qwen3
@@ -42,6 +43,8 @@ Before requesting inference, obtain a supported checkpoint under its own license
 and edit [config.example.yaml](config.example.yaml) to name its location and an
 appropriate memory budget. For a smaller bring-up fixture, use
 [config.dev.example.yaml](config.dev.example.yaml) with Qwen3-0.6B Q8_0.
+For Qwen3-VL-8B-Instruct text requests, use
+[config.qwen3vl-text.example.yaml](config.qwen3vl-text.example.yaml).
 For text generation and embeddings on one listener, use
 [config.embedding.example.yaml](config.embedding.example.yaml).
 For native [Demiurge byte completion](docs/demiurge.md), use
@@ -82,7 +85,7 @@ Both run without a llama.cpp executable or linked llama library. GGUF is the
 input format. The source tree retains historical reference comparisons and
 [attribution for IQ codebook data](crates/beholdd-kernel/src/iquant_tables.rs). The optional [legacy byte worker](docs/demiurge.md), [image](docs/image-generation.md),
 [video](docs/wan-video.md) and [audio](docs/audio-generation.md) workers have
-separate dependencies. Vision-language generation and other embedding
+separate dependencies. Image and video inputs and other embedding
 architectures remain outside the native text build.
 
 For a reproducible [CPU smoke test](docs/development.md#standalone-cpu-smoke-test),
@@ -94,7 +97,7 @@ before moving traffic. A legacy backend name alone cannot select native HAG.
 
 | Area | Status |
 | --- | --- |
-| Native CPU serving | Dense `qwen3`, routed `qwen3moe`, Nomic Embed Text v1.5 F16 and grouped Demiurge byte generation |
+| Native CPU serving | Dense `qwen3`, routed `qwen3moe`, `qwen3vl` 8B text, Nomic Embed Text v1.5 F16 and grouped Demiurge byte generation |
 | Storage formats | Serving accepts GGUF and pinned Demiurge `.pt` files. Safetensors reader available separately |
 | Memory policy | Explicit budgets, resident or streamed weights, cgroup-aware admission, storage checks |
 | HTTP API | Health, capability discovery, model list/unload, embeddings, raw and chat completions, SSE |

@@ -592,7 +592,7 @@ def main():
     shutil.copytree(builder.source / 'docs', bundle / 'docs')
     for name in ['README.md', 'LICENSE', 'Cargo.lock', 'VERSION', 'config.example.yaml',
                  'config.dev.example.yaml', 'config.embedding.example.yaml',
-                 'config.demiurge.example.yaml', 'config.hag.example.yaml']:
+                 'config.qwen3vl-text.example.yaml', 'config.demiurge.example.yaml', 'config.hag.example.yaml']:
         shutil.copyfile(builder.source / name, bundle / name)
     records = {str(path.relative_to(builder.source)): {'sha256': digest(path), 'bytes': path.stat().st_size,
                'executable': bool(path.stat().st_mode & 0o111)} for path in sorted(builder.source.rglob('*')) if path.is_file()}

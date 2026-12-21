@@ -537,6 +537,77 @@ token counts, elementwise error, cosine similarity and vector norms. Supplying
 both checkpoints also exercises task mismatch errors and model eviction on a
 single listener. Neither test requires a GPU or an external inference server.
 
+### Qwen3-VL-8B text and patch checks
+
+Use the existing single-file Qwen3-VL-8B-Instruct UD-Q4_K_XL checkpoint
+(SHA-256 `e3d1a6e87c5cb31e054f2c3bc0dd82ffde052f613de5eef3665b7bd33c9b703e`).
+Set `BEHOLDD_QWEN3_VL_MODEL` to its absolute path. Set
+`BEHOLDD_QWEN3_VL_PROJECTOR` to the matching `mmproj-F16.gguf` for the two
+optional visual checks. Text generation does not read the projector. Use a new output
+directory for each run. The independent Python reference needs NumPy.
+
+```sh
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/beholdd/target}"
+out=$(mktemp -d)
+python3 tools/run_dev_guarded.py -- env CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+  cargo build --locked --release --no-default-features -p beholdd-cli
+python3 tools/run_dev_guarded.py -- env CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+  cargo build --locked --release -p beholdd-model --example decode
+python3 tools/run_dev_guarded.py -- env BEHOLDD_QWEN3_VL_MODEL="$BEHOLDD_QWEN3_VL_MODEL" \
+  BEHOLDD_QWEN3_VL_PROJECTOR="$BEHOLDD_QWEN3_VL_PROJECTOR" \
+  cargo test --locked -p beholdd-model -p beholdd-server --lib --no-default-features \
+  -- real_qwen3vl real_qwen3_vl --ignored
+python3 tools/run_dev_guarded.py -- python3 tools/qwen3vl_text_ref.py \
+  "$BEHOLDD_QWEN3_VL_MODEL" "$out/reference.npz" --tokens 9707 0
+python3 tools/run_dev_guarded.py -- "$CARGO_TARGET_DIR/release/examples/decode" \
+  "$BEHOLDD_QWEN3_VL_MODEL" 1 'Hello!' --weight-mode streaming --fit-policy exact \
+  --memory-budget-bytes 1610612736 --runtime-headroom-bytes 536870912 \
+  --logits-out "$out/native.bin"
+python3 tools/run_dev_guarded.py -- python3 tools/compare_qwen3vl.py "$out/reference.npz" "$out/native.bin"
+for probe in raw chat; do
+  python3 tools/run_dev_guarded.py -- python3 tools/native_qwen3vl_smoke.py \
+    --binary "$CARGO_TARGET_DIR/release/beholdd" --checkpoint "$BEHOLDD_QWEN3_VL_MODEL" --probe "$probe" || break
+done
+```
+
+The comparison requires matching prompt IDs and greedy token, and checks all
+151,936 final scores against a tiled float64 forward pass. The limits are 0.02
+maximum absolute error, 0.002 RMS error and 0.999999 minimum cosine similarity.
+The HTTP tests check raw JSON, chat SSE, cold and warm visual request refusals,
+capabilities, unloading and shutdown with an empty executable search path.
+The projector tests validate the paired manifest and compare a 32×32 RGB image's
+four patch vectors against scalar convolution. They do not run the vision
+transformer or establish image understanding.
+
+### Qwen3-VL still-image encoder comparison
+
+The vision library has a separate entry point for oriented, packed RGB8 still
+images. Both sides must be multiples of 32 in the range 32–768. The library
+has no image codec, resize step, video support or language-model injection.
+Use the same local model paths and output directory as the preceding text test.
+The matching `mmproj-F16.gguf` has SHA-256
+`d406d03ebabefdef86a2c86bf0c1b65f9e046f7a81c218f25de4931b46a07fc4`.
+
+```sh
+python3 tools/run_dev_guarded.py -- env CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+  cargo build --release --locked -p beholdd-model --example qwen3vl_vision
+python3 tools/run_dev_guarded.py -- python3 tools/qwen3vl_vision_ref.py \
+  "$BEHOLDD_QWEN3_VL_PROJECTOR" "$out/vision.npz"
+python3 tools/run_dev_guarded.py -- "$CARGO_TARGET_DIR/release/examples/qwen3vl_vision" \
+  "$BEHOLDD_QWEN3_VL_MODEL" "$BEHOLDD_QWEN3_VL_PROJECTOR" "$out/vision.json"
+python3 tools/run_dev_guarded.py -- python3 tools/compare_qwen3vl_vision.py \
+  "$out/vision.npz" "$out/vision.json"
+```
+
+The native example and tiled NumPy reference independently construct a 32×32
+RGB pattern. They project four patches, add learned positions, run 27 blocks
+and merge one 2×2 group. The comparison checks 4,096 values each from
+DeepStack blocks 8, 16 and 24 and the final merger. Each row must have
+relative L2 error at most 0.001 and cosine similarity at least 0.999999.
+The image exercises the learned grid's four corners. Separate unit tests
+cover non-square grids and fractional interpolation. These checks stop before
+the language decoder and do not qualify the HTTP server for visual inputs.
+
 ### Demiurge checkpoint comparison
 
 To check all three pinned checkpoints without installing PyTorch, point the
