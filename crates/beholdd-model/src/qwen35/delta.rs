@@ -192,6 +192,25 @@ impl DeltaState {
     /// Validation, allocations, and all arithmetic finish before committing either
     /// history. A refused token leaves both histories and `tokens_seen` unchanged.
     pub fn step(&mut self, input: DeltaInput<'_>, weights: DeltaWeights<'_>) -> Result<Vec<f32>> {
+        self.step_inner(input, weights, false)
+    }
+
+    /// Coder-Next keeps each group of value heads adjacent. Newer Qwen3.5
+    /// conversions transpose that group dimension into tiled head order.
+    pub(crate) fn step_interleaved(
+        &mut self,
+        input: DeltaInput<'_>,
+        weights: DeltaWeights<'_>,
+    ) -> Result<Vec<f32>> {
+        self.step_inner(input, weights, true)
+    }
+
+    fn step_inner(
+        &mut self,
+        input: DeltaInput<'_>,
+        weights: DeltaWeights<'_>,
+        interleaved: bool,
+    ) -> Result<Vec<f32>> {
         let shape = self.shape;
         let g = shape.geometry()?;
         check_slice("QKV projection", input.qkv, g.channels)?;
@@ -228,7 +247,11 @@ impl DeltaState {
         let mut output = zeros(g.value_width)?;
         let head_elements = product(shape.head_dim, shape.head_dim)?;
         for h in 0..shape.value_heads {
-            let key_head = h % shape.key_heads;
+            let key_head = if interleaved {
+                h / (shape.value_heads / shape.key_heads)
+            } else {
+                h % shape.key_heads
+            };
             let q_head = &q[key_head * shape.head_dim..(key_head + 1) * shape.head_dim];
             let k_head = &k[key_head * shape.head_dim..(key_head + 1) * shape.head_dim];
             let v_head = &v[h * shape.head_dim..(h + 1) * shape.head_dim];
@@ -537,59 +560,64 @@ mod tests {
     }
 
     #[test]
-    fn projected_tokens_match_independent_scalar_equations_and_tiled_heads() -> Result<()> {
-        let shape = DeltaShape {
-            key_heads: 2,
-            value_heads: 4,
-            ..shape()
-        };
-        let mut state = DeltaState::new(shape, budget(shape)?)?;
-        let conv = [1.0; 8];
-        let a = [-0.3, -0.5, -0.7, -0.9];
-        let dt = [0.0, 0.1, -0.2, 0.3];
-        let alpha = [-1.0, 0.0, 1.0, 2.0];
-        let beta = [-2.0, -1.0, 0.0, 1.0];
-        let z = [1.0, 2.0, 3.0, 4.0];
-        let weights = DeltaWeights {
-            conv: &conv,
-            a: &a,
-            dt: &dt,
-            norm: &[1.25],
-        };
-        let mut reference = [0.0f64; 4];
-        // An independent D=1 formula, without any implementation helpers or matrix loops.
-        let swish = |x: f64| x / (1.0 + (-x).exp());
-        let eps = f64::from(shape.epsilon);
-        for t in 1..=3 {
-            let qkv = [1.0, 2.0, 0.5, -0.75, 0.3 * t as f32, 0.6, 0.9, 1.2];
-            let output = state.step(
-                DeltaInput {
-                    qkv: &qkv,
-                    z: &z,
-                    alpha: &alpha,
-                    beta: &beta,
-                },
-                weights,
-            )?;
-            for h in 0..4 {
-                let raw_q = swish(f64::from(qkv[h % 2]));
-                let raw_k = swish(f64::from(qkv[2 + h % 2]));
-                let q = raw_q / (raw_q * raw_q + eps).sqrt();
-                let k = raw_k / (raw_k * raw_k + eps).sqrt();
-                let v = swish(f64::from(qkv[4 + h]));
-                let rho = (f64::from(a[h])
-                    * (1.0 + (f64::from(alpha[h]) + f64::from(dt[h])).exp()).ln())
-                .exp();
-                let b = 1.0 / (1.0 + (-f64::from(beta[h])).exp());
-                let decayed = rho * reference[h];
-                reference[h] = decayed + k * b * (v - decayed * k);
-                let core = reference[h] * q;
-                let expected = core / (core * core + eps).sqrt() * 1.25 * swish(f64::from(z[h]));
-                close(state.recurrent_state()[h], reference[h]);
-                close(output[h], expected);
+    fn projected_tokens_match_scalar_equations_for_both_head_orders() -> Result<()> {
+        for interleaved in [false, true] {
+            let shape = DeltaShape {
+                key_heads: 2,
+                value_heads: 4,
+                ..shape()
+            };
+            let mut state = DeltaState::new(shape, budget(shape)?)?;
+            let conv = [1.0; 8];
+            let a = [-0.3, -0.5, -0.7, -0.9];
+            let dt = [0.0, 0.1, -0.2, 0.3];
+            let alpha = [-1.0, 0.0, 1.0, 2.0];
+            let beta = [-2.0, -1.0, 0.0, 1.0];
+            let z = [1.0, 2.0, 3.0, 4.0];
+            let weights = DeltaWeights {
+                conv: &conv,
+                a: &a,
+                dt: &dt,
+                norm: &[1.25],
+            };
+            let mut reference = [0.0f64; 4];
+            // An independent D=1 formula, without any implementation helpers or matrix loops.
+            let swish = |x: f64| x / (1.0 + (-x).exp());
+            let eps = f64::from(shape.epsilon);
+            for t in 1..=3 {
+                let qkv = [1.0, 2.0, 0.5, -0.75, 0.3 * t as f32, 0.6, 0.9, 1.2];
+                let output = state.step_inner(
+                    DeltaInput {
+                        qkv: &qkv,
+                        z: &z,
+                        alpha: &alpha,
+                        beta: &beta,
+                    },
+                    weights,
+                    interleaved,
+                )?;
+                for h in 0..4 {
+                    let key_head = if interleaved { h / 2 } else { h % 2 };
+                    let raw_q = swish(f64::from(qkv[key_head]));
+                    let raw_k = swish(f64::from(qkv[2 + key_head]));
+                    let q = raw_q / (raw_q * raw_q + eps).sqrt();
+                    let k = raw_k / (raw_k * raw_k + eps).sqrt();
+                    let v = swish(f64::from(qkv[4 + h]));
+                    let rho = (f64::from(a[h])
+                        * (1.0 + (f64::from(alpha[h]) + f64::from(dt[h])).exp()).ln())
+                    .exp();
+                    let b = 1.0 / (1.0 + (-f64::from(beta[h])).exp());
+                    let decayed = rho * reference[h];
+                    reference[h] = decayed + k * b * (v - decayed * k);
+                    let core = reference[h] * q;
+                    let expected =
+                        core / (core * core + eps).sqrt() * 1.25 * swish(f64::from(z[h]));
+                    close(state.recurrent_state()[h], reference[h]);
+                    close(output[h], expected);
+                }
             }
+            assert_eq!(state.tokens_seen(), 3);
         }
-        assert_eq!(state.tokens_seen(), 3);
         Ok(())
     }
 

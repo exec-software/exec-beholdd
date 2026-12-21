@@ -1,4 +1,4 @@
-//! Qwen3.6 router, selected expert reads and shared SwiGLU branch.
+//! Qwen3.6 and Coder-Next selected expert reads and shared SwiGLU branch.
 use anyhow::{ensure, Result};
 use beholdd_backend::{cpu::Cpu, Device, Weight};
 use beholdd_format::GgufTensor;
@@ -8,29 +8,35 @@ use super::{finite, Experts, Run, TOP, WIDTH};
 
 const EXPERTS: usize = 256;
 
-fn routes(mut logits: Vec<f32>) -> Result<([usize; TOP], [f32; TOP])> {
-    ensure!(logits.len() == EXPERTS, "invalid Qwen3.6 router width");
+fn routes<const N: usize, const K: usize>(mut logits: Vec<f32>) -> Result<([usize; K], [f32; K])> {
+    ensure!(K > 0 && K <= N && logits.len() == N, "invalid router width");
     finite(&logits)?;
     Cpu.softmax(&mut logits)?;
-    let mut ids: [usize; EXPERTS] = std::array::from_fn(|i| i);
+    let mut ids: [usize; N] = std::array::from_fn(|i| i);
     ids.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
-    let selected: [usize; TOP] = std::array::from_fn(|i| ids[i]);
+    let selected: [usize; K] = std::array::from_fn(|i| ids[i]);
     let sum = selected.iter().map(|&i| logits[i]).sum::<f32>();
-    ensure!(sum.is_finite() && sum > 0., "invalid Qwen3.6 route mass");
+    ensure!(sum.is_finite() && sum > 0., "invalid expert route mass");
     Ok((selected, selected.map(|id| logits[id] / sum)))
 }
 
-fn interval(expert: usize, bytes: u64) -> Result<std::ops::Range<u64>> {
+fn interval<const N: usize>(expert: usize, bytes: u64, kind: u32) -> Result<std::ops::Range<u64>> {
+    // A single 2048 x 512 expert, in either direction. The validated
+    // matrix is contiguous in the outer expert dimension.
+    let stride: u64 = match kind {
+        8 => 2048 * 512 / 32 * 34,
+        14 => 2048 * 512 / 256 * 210,
+        _ => anyhow::bail!("unsupported expert storage type"),
+    };
     ensure!(
-        expert < EXPERTS && bytes == EXPERTS as u64 * 2048 * 512 / 32 * 34,
-        "invalid Qwen3.6 expert storage"
+        expert < N && bytes == N as u64 * stride,
+        "invalid expert storage"
     );
-    let stride = bytes / EXPERTS as u64;
     Ok(expert as u64 * stride..(expert + 1) as u64 * stride)
 }
 
 impl Run<'_> {
-    fn expert_linear(
+    fn expert_linear<const N: usize>(
         &mut self,
         tensor: &GgufTensor,
         index: usize,
@@ -38,7 +44,10 @@ impl Run<'_> {
     ) -> Result<Vec<f32>> {
         let cols = tensor.dims()[0] as usize;
         let rows = tensor.dims()[1] as usize;
-        let span = tensor.locator().range(interval(index, tensor.nbytes())?)?;
+        let span =
+            tensor
+                .locator()
+                .range(interval::<N>(index, tensor.nbytes(), tensor.kind().0)?)?;
         (self.control)()?;
         let encoded = self.source.load_range(&span, WeightAccess::Demand)?;
         let mut out = vec![0.; rows];
@@ -57,13 +66,21 @@ impl Run<'_> {
     }
 
     pub(super) fn moe(&mut self, ffn: &Experts, x: &[f32]) -> Result<(Vec<f32>, [usize; TOP])> {
-        let (ids, probabilities) = routes(self.linear(&ffn.router, x)?)?;
+        self.moe_sized::<EXPERTS, TOP>(ffn, x)
+    }
+
+    pub(super) fn moe_sized<const N: usize, const K: usize>(
+        &mut self,
+        ffn: &Experts,
+        x: &[f32],
+    ) -> Result<(Vec<f32>, [usize; K])> {
+        let (ids, probabilities) = routes::<N, K>(self.linear(&ffn.router, x)?)?;
         let [gate, up, down] = &ffn.routed;
         let mut out = vec![0.; WIDTH];
         for (index, scale) in ids.into_iter().zip(probabilities) {
-            let mut activation = self.expert_linear(gate, index, x)?;
-            Cpu.swiglu(&mut activation, &self.expert_linear(up, index, x)?, 0.)?;
-            let projected = self.expert_linear(down, index, &activation)?;
+            let mut activation = self.expert_linear::<N>(gate, index, x)?;
+            Cpu.swiglu(&mut activation, &self.expert_linear::<N>(up, index, x)?, 0.)?;
+            let projected = self.expert_linear::<N>(down, index, &activation)?;
             for (y, v) in out.iter_mut().zip(projected) {
                 *y += scale * v;
             }
@@ -72,13 +89,35 @@ impl Run<'_> {
         let mut activation = self.linear(gate, x)?;
         Cpu.swiglu(&mut activation, &self.linear(up, x)?, 0.)?;
         let shared = self.linear(down, &activation)?;
-        let gate = self.vector(&ffn.shared_gate)?;
+        let gate = match ffn.shared_gate.kind().0 {
+            0 => self.vector(&ffn.shared_gate)?,
+            30 => {
+                (self.control)()?;
+                let tile = self.source.load_range(
+                    &ffn.shared_gate.locator().whole_range(),
+                    WeightAccess::Cyclic,
+                )?;
+                let mut values = vec![0.; WIDTH];
+                Cpu.dequantize(
+                    &mut values,
+                    &Weight {
+                        bytes: tile.bytes(),
+                        kind: ffn.shared_gate.kind(),
+                        rows: 1,
+                        cols: WIDTH,
+                    },
+                )?;
+                finite(&values)?;
+                values
+            }
+            _ => anyhow::bail!("unsupported shared gate type"),
+        };
         let score = gate
             .iter()
             .zip(x)
             .map(|(a, b)| f64::from(*a) * f64::from(*b))
             .sum::<f64>();
-        ensure!(score.is_finite(), "nonfinite Qwen3.6 shared gate");
+        ensure!(score.is_finite(), "nonfinite shared gate");
         let scale = (1. / (1. + (-score).exp())) as f32;
         for (y, v) in out.iter_mut().zip(shared) {
             *y += scale * v;
@@ -95,12 +134,12 @@ mod tests {
     fn stable_selection_and_conditional_normalization() -> Result<()> {
         let mut scores = vec![0.; EXPERTS];
         scores[99] = 2_f32.ln();
-        let (ids, probs) = routes(scores)?;
+        let (ids, probs) = routes::<EXPERTS, TOP>(scores)?;
         assert_eq!(ids, [99, 0, 1, 2, 3, 4, 5, 6]);
         assert!((probs[0] - 2. / 9.).abs() < 1e-6);
         assert!((probs.iter().sum::<f32>() - 1.).abs() < 1e-6);
-        assert!(routes(vec![f32::INFINITY; EXPERTS]).is_err());
-        assert!(routes(vec![0.; EXPERTS - 1]).is_err());
+        assert!(routes::<EXPERTS, TOP>(vec![f32::INFINITY; EXPERTS]).is_err());
+        assert!(routes::<EXPERTS, TOP>(vec![0.; EXPERTS - 1]).is_err());
         Ok(())
     }
     #[test]
@@ -167,18 +206,36 @@ mod tests {
     }
 
     #[test]
+    fn next_uses_ten_of_512_experts_and_preserves_both_packings() -> Result<()> {
+        let mut v = vec![0.; 512];
+        v[511] = 3.;
+        let (ids, weights) = routes::<512, 10>(v)?;
+        assert_eq!(ids, [511, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!((weights.iter().sum::<f32>() - 1.).abs() < 1e-5);
+        for (kind, stride) in [(14, 860_160), (8, 1_114_112)] {
+            assert_eq!(
+                interval::<512>(511, 512 * stride, kind)?,
+                511 * stride..512 * stride
+            );
+            assert!(interval::<512>(512, 512 * stride, kind).is_err());
+            assert!(interval::<512>(511, 512 * stride - 1, kind).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn each_read_covers_only_one_expert() -> Result<()> {
         let bytes = 285_212_672;
         let mut end = 0;
         for i in 0..EXPERTS {
-            let range = interval(i, bytes)?;
+            let range = interval::<EXPERTS>(i, bytes, 8)?;
             assert_eq!(range.start, end);
             assert_eq!(range.end - range.start, 1_114_112);
             end = range.end;
         }
         assert_eq!(end, bytes);
-        assert!(interval(256, bytes).is_err());
-        assert!(interval(0, bytes - 1).is_err());
+        assert!(interval::<EXPERTS>(256, bytes, 8).is_err());
+        assert!(interval::<EXPERTS>(0, bytes - 1, 8).is_err());
         Ok(())
     }
 }

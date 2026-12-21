@@ -29,6 +29,7 @@ pub mod nemotron;
 pub mod nemotron_super;
 pub mod nomic;
 pub mod phi4;
+pub mod phi4mini;
 pub mod qwen35;
 pub mod qwen35moe;
 pub mod qwen3moe;

@@ -3,6 +3,7 @@
 //! The caller owns the source, memory budget, tokenizer and stop policy.
 
 mod bind;
+pub mod coder_next;
 mod expert;
 mod vision;
 
@@ -86,7 +87,7 @@ enum State {
 fn finite(x: &[f32]) -> Result<()> {
     ensure!(
         x.iter().all(|v| v.is_finite()),
-        "nonfinite Qwen3.6 activation"
+        "nonfinite hybrid Qwen activation"
     );
     Ok(())
 }
@@ -113,6 +114,28 @@ impl Run<'_> {
         Ok(out)
     }
 
+    fn full_attention(
+        &mut self,
+        w: &crate::qwen35::config::FullAttention,
+        s: &mut AttentionState,
+        x: &[f32],
+        axes: [usize; 3],
+    ) -> Result<Vec<f32>> {
+        let qg = self.linear(&w.query_gate, x)?;
+        let k = self.linear(&w.key, x)?;
+        let v = self.linear(&w.value, x)?;
+        let out = s.step_with_axes(
+            &Cpu,
+            &qg,
+            &k,
+            &v,
+            &self.vector(&w.query_norm)?,
+            &self.vector(&w.key_norm)?,
+            axes,
+        )?;
+        self.linear(&w.output, &out)
+    }
+
     fn block(
         &mut self,
         block: &Block,
@@ -122,21 +145,7 @@ impl Run<'_> {
     ) -> Result<[usize; TOP]> {
         let x = self.normalize(&block.pre, hidden)?;
         let update = match (&block.attention, state) {
-            (Attention::Full(w), State::Full(s)) => {
-                let qg = self.linear(&w.query_gate, &x)?;
-                let k = self.linear(&w.key, &x)?;
-                let v = self.linear(&w.value, &x)?;
-                let out = s.step_with_axes(
-                    &Cpu,
-                    &qg,
-                    &k,
-                    &v,
-                    &self.vector(&w.query_norm)?,
-                    &self.vector(&w.key_norm)?,
-                    axes,
-                )?;
-                self.linear(&w.output, &out)?
-            }
+            (Attention::Full(w), State::Full(s)) => self.full_attention(w, s, &x, axes)?,
             (Attention::DeltaNet(w), State::Delta(s)) => {
                 let out = s.step(
                     DeltaInput {

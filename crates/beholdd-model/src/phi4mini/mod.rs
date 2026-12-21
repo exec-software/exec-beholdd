@@ -1,4 +1,4 @@
-//! Numeric-only Phi-4 Mini Instruct Q8_0 decoder. This tied-embedding,
+//! Token-ID Phi-4 Mini Instruct Q8_0 decoder. This tied-embedding,
 //! partial-LongRoPE profile is independent of the two 14B Phi-4 graphs.
 
 mod bind;
@@ -18,7 +18,8 @@ use rotary::{Frequencies, Rotation};
 /// Number of rows in Mini's tied input and output table.
 pub const VOCAB: usize = 200_064;
 const ORIGINAL: usize = 4096;
-const CONTEXT: usize = 131_072;
+/// Largest prefix after switching to long factors.
+pub const CONTEXT: usize = 131_072;
 const LAYERS: usize = 32;
 const HEAD: usize = 128;
 const HEADS: usize = 24;
