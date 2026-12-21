@@ -542,7 +542,7 @@ single listener. Neither test requires a GPU or an external inference server.
 Use the existing single-file Qwen3-VL-8B-Instruct UD-Q4_K_XL checkpoint
 (SHA-256 `e3d1a6e87c5cb31e054f2c3bc0dd82ffde052f613de5eef3665b7bd33c9b703e`).
 Set `BEHOLDD_QWEN3_VL_MODEL` to its absolute path. Set
-`BEHOLDD_QWEN3_VL_PROJECTOR` to the matching `mmproj-F16.gguf` for the two
+`BEHOLDD_QWEN3_VL_PROJECTOR` to the matching `mmproj-F16.gguf` for the
 optional visual checks. Text generation does not read the projector. Use a new output
 directory for each run. The independent Python reference needs NumPy.
 
@@ -584,8 +584,8 @@ transformer or establish image understanding.
 ### Qwen3-VL still-image encoder comparison
 
 The vision library has a separate entry point for oriented, packed RGB8 still
-images. Both sides must be multiples of 32 in the range 32–768. The library
-has no image codec, resize step, video support or language-model injection.
+images. Both sides must be multiples of 32 in the range 32–768. This
+encoder check starts after resizing and ends before language-model injection.
 Use the same local model paths and output directory as the preceding text test.
 The matching `mmproj-F16.gguf` has SHA-256
 `d406d03ebabefdef86a2c86bf0c1b65f9e046f7a81c218f25de4931b46a07fc4`.
@@ -629,9 +629,47 @@ with the same checkpoint and synthetic RGB pixels.
 | DeepStack 24 | 0.000004124 | 0.000004338 |
 | Final merger | 0.000008816 | 0.000004271 |
 
-These results measure CPU numerical agreement for the specified fixtures.
-They give no evidence about language generation conditioned on images, GPU
-execution, throughput or other checkpoint families.
+These measurements cover CPU text generation and vision encoding separately.
+
+### Qwen3-VL image-conditioned decoding
+
+Use the preceding model paths, build directory and a fresh output directory.
+Both programs construct the same nonuniform 64×64 RGB pattern. It yields
+four merged cells and advances the text position by two. The Rust example
+inserts those features at the four placeholders and adds DeepStack outputs
+after language layers 0, 1 and 2. It computes one prefill and one cached
+step. The independent NumPy reference recomputes the full prefix twice.
+The second invocation appends the pinned first greedy ID. A changed first
+prediction must fail the comparison.
+
+```sh
+python3 tools/run_dev_guarded.py -- env CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+  cargo build --release --locked -p beholdd-model --example qwen3vl_multimodal
+set -- 9707 151652 151655 151655 151655 151655 151653 0
+python3 tools/run_dev_guarded.py -- env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  python3 tools/qwen3vl_multimodal_ref.py "$BEHOLDD_QWEN3_VL_MODEL" \
+  "$BEHOLDD_QWEN3_VL_PROJECTOR" "$out/first.npz" --fixture pattern --tokens "$@"
+python3 tools/run_dev_guarded.py -- env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  python3 tools/qwen3vl_multimodal_ref.py "$BEHOLDD_QWEN3_VL_MODEL" \
+  "$BEHOLDD_QWEN3_VL_PROJECTOR" "$out/next.npz" --fixture pattern --tokens "$@" 50994
+python3 tools/run_dev_guarded.py -- "$CARGO_TARGET_DIR/release/examples/qwen3vl_multimodal" \
+  "$BEHOLDD_QWEN3_VL_MODEL" "$BEHOLDD_QWEN3_VL_PROJECTOR" "$out/visual.bin"
+python3 tools/run_dev_guarded.py -- python3 tools/compare_qwen3vl.py \
+  "$out/first.npz" "$out/visual.bin" --continuation "$out/next.npz"
+for probe in refusal red blue; do
+  python3 tools/run_dev_guarded.py -- python3 tools/native_vision_smoke.py \
+    --binary "$CARGO_TARGET_DIR/release/beholdd" --model "$BEHOLDD_QWEN3_VL_MODEL" \
+    --projector "$BEHOLDD_QWEN3_VL_PROJECTOR" --probe "$probe" || break
+done
+```
+
+The same full-vocabulary error limits apply independently to both rows. The
+offline command checks use an empty executable search path. Each positive
+probe writes a 32×32 P6 image with the same filename and asks `Red or blue?`
+with a one-token limit. The refusal probe checks injected controls, a wrong
+projector, an insufficient budget and a truncated raster. This tests a narrow
+CPU use case. General image understanding, HTTP vision, GPU execution and
+other checkpoint families need separate validation.
 
 ### Demiurge checkpoint comparison
 

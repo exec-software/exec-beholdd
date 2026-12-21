@@ -161,10 +161,9 @@ Chat selects the [pinned template](../crates/beholdd-server/src/templates/README
 by its bytes. It preserves previous assistant text literally and uses the Qwen
 JSON tool syntax. Omit thinking options, separate reasoning fields and developer
 messages. Media parts and visual placeholders return HTTP 400 before a stream
-opens. Only completion is advertised on a loaded model. The [experimental still-image
-encoder](development.md#qwen3-vl-still-image-encoder-comparison) is a separate
-library path. The server does not inject visual features into the language
-decoder. HAG serving for this profile remains unavailable.
+opens. Only completion is advertised on a loaded model. The [offline vision
+command](#offline-image-questions) loads the additional projector separately.
+HAG serving for this profile remains unavailable.
 
 The example reserves 512 MiB of its 1.5 GiB budget for headroom. Packed K-quant
 CPU matrix products expand one 256-value block per worker at a time, up to
@@ -177,6 +176,43 @@ curl --fail http://127.0.0.1:6768/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen3-vl-8b-text","messages":[{"role":"user","content":"Hello!"}],"temperature":0,"max_tokens":1,"stream":true}'
 ```
+
+## Offline image questions
+
+The experimental `vision` command runs one image and one question in a local
+CPU process. Use the paired Qwen3-VL-8B-Instruct language and F16 projector
+files listed in the [checkpoint checks](development.md#qwen3-vl-8b-text-and-patch-checks).
+Keep both single-file GGUFs on local solid-state storage. Set the two environment
+variables below to their paths. Start with a small image and a short answer.
+
+```sh
+"$CARGO_TARGET_DIR/release/beholdd" vision \
+  --model "$BEHOLDD_QWEN3_VL_MODEL" --projector "$BEHOLDD_QWEN3_VL_PROJECTOR" \
+  --image ./swatch.ppm --prompt 'Red or blue?' --max-tokens 1
+```
+
+The command writes the answer followed by a newline to standard output.
+It requires plain question text of at most 16 KiB. The renderer inserts the
+image before the question. User-supplied visual and chat delimiters are refused.
+Greedy generation defaults to 16 tokens and accepts limits from 1 through 512.
+At a token limit, an incomplete final UTF-8 character is omitted.
+
+Use a binary P6 PPM with maxval 255 or an uncompressed 24-bit Windows BMP.
+The input must be a regular file of at most 64 MiB with a header of at most
+64 KiB, at most 8,192 pixels per side and at most 16,777,216 pixels total.
+The reader uses two scanlines for bilinear resizing. It scales the long side
+down to 768 if needed and rounds each axis to a multiple of 32 with a minimum
+of 32. One 32×32 cell contributes one visual token. Larger images and long
+answers can be slow. The command accepts no network URLs or video.
+
+`--memory-budget-bytes` defaults to 1,610,612,736. Admission reserves 512 MiB
+for runtime overhead and takes the larger of the encoder and decoder memory
+estimates. The latter includes all four visual feature arrays, the largest
+direct weight read, CPU scratch space, activations and KV cache. The command
+checks available memory before loading and again before inference. This is a
+working-set estimate. Use the [development guard](development.md) for enforced
+resource limits when testing. No server, external model process or image
+converter is launched.
 
 ## Experimental HAG selection
 

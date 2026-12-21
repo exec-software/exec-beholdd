@@ -419,14 +419,14 @@ publishes it. The `qwen3vl` CPU profile accepts text completions. The chat
 renderer recognizes the exact 8B Instruct template and rejects `image_url`
 and visual placeholders before streaming.
 
-The [standalone still-image encoder](docs/development.md#qwen3-vl-still-image-encoder-comparison)
-now runs the paired 8B projector on prepared RGB8 pixels through the patch
-projection, learned positions, 27 vision layers and four mergers. The
-[CPU comparisons](docs/development.md#local-cpu-results-for-the-paired-checkpoints)
-cover text logits and visual features separately. The next 8B step is to
-connect the visual embeddings and three DeepStack outputs to the language
-decoder with the corresponding multimodal rotary positions. The HTTP
-server must continue to reject images until that path is validated.
+The [offline 8B command](docs/serving.md#offline-image-questions) now reads
+one local PPM or BMP, runs all 27 vision layers, injects merged embeddings
+and three DeepStack outputs into the CPU decoder and carries interleaved
+rotary positions through cached generation. The [paired comparison](docs/development.md#qwen3-vl-image-conditioned-decoding)
+checks the first two generated tokens against independent full-prefix passes.
+The next serving steps are bounded in-memory image decoding, structured
+requests and cancellation, admission and lifecycle tests with both files.
+HTTP stays text-only. Never treat a client-supplied path as a local file.
 
 Removing Antimatter's working llama.cpp vision path requires native `qwen35moe` text
 parity, its hybrid Gated DeltaNet/full-attention execution, the separate 27-layer vision

@@ -10,6 +10,8 @@ CPU serving supports `qwen3`, `qwen3moe` and
 [Qwen3-VL-8B text generation](docs/serving.md#qwen3-vl-8b-text-only),
 [Nomic Embed Text v1.5 F16](docs/serving.md#text-embeddings) vectors and
 [Demiurge](docs/demiurge.md) byte completion from pinned local checkpoints.
+The [offline vision command](docs/serving.md#offline-image-questions) answers
+a question about one local still with Qwen3-VL-8B and its F16 projector on CPU.
 HAG is an explicitly selected experimental backend, including scoped dense-Qwen3
 qualification and ongoing OpenMythos development. CPU remains the default.
 Vulkan and HIP operator benchmarks are separate from serving qualification.
