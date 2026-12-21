@@ -51,6 +51,12 @@ class NativeTextComparison(unittest.TestCase):
         self.candidate.write_bytes(b)
         return tool.compare(self.reference, self.candidate, atol=atol, rtol=rtol)
 
+    def test_refuses_the_same_capture_through_an_alias(self):
+        self.reference.write_bytes(fixture())
+        self.candidate.hardlink_to(self.reference)
+        with self.assertRaisesRegex(ValueError, "distinct capture files"):
+            tool.compare(self.reference, self.candidate, atol=0, rtol=0)
+
     def test_all_layouts_and_final_stops(self):
         for magic, stop in [(b"PHI4v001", 100257), (b"P4MNv001", 200020),
                             (b"Q3CNv001", 151663), (b"NH4Bv001", None)]:

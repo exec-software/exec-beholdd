@@ -97,7 +97,7 @@ def capture(path):
         if not stat.S_ISREG(opened.st_mode) or stamp(opened) != stamp(before):
             raise ValueError(f"{path}: file changed on open")
         yield stream, read_header(stream, opened.st_size)
-        if stream.read(1) or stamp(os.fstat(stream.fileno())) != stamp(opened):
+        if stream.read(1) or stream.tell() != opened.st_size or stamp(os.fstat(stream.fileno())) != stamp(opened):
             raise ValueError(f"{path}: trailing data or file changed during comparison")
 
 
@@ -123,6 +123,8 @@ def compare(reference, candidate, *, atol, rtol):
     worst_abs = worst_rel = (-1.0, None)
     failures = 0
     with capture(reference) as (left, header), capture(candidate) as (right, other):
+        if os.path.samestat(os.fstat(left.fileno()), os.fstat(right.fileno())):
+            raise ValueError("expected two distinct capture files")
         for name in ("magic", "context", "width", "rows"):
             a, b = getattr(header, name), getattr(other, name)
             if a != b:

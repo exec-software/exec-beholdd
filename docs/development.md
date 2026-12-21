@@ -607,8 +607,9 @@ the input count, sampled row count and vocabulary width. Input IDs follow.
 Each row starts with the selected ID followed by one score per vocabulary
 entry, including the row that selected a stop.
 
-Freeze the tolerances before collecting results. Compare an independently
-produced capture and a candidate with identical inputs and quantization.
+Use Python 3.10 or later. Freeze the tolerances before collecting results.
+Compare two distinct files made with identical inputs and quantization.
+The reference must come from an independent implementation.
 
 ```sh
 python3 tools/compare_native_text.py reference.bin coder.bin --atol "$ATOL" --rtol "$RTOL"
