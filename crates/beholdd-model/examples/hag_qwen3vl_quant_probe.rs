@@ -6,6 +6,8 @@
 
 #[path = "hag_qwen3vl_quant_probe/activation.rs"]
 mod activation;
+#[path = "qwen3vl_diagnostics/numerics.rs"]
+mod numerics;
 
 use std::{
     ffi::{OsStr, OsString},
@@ -41,7 +43,7 @@ type Node = (PathBuf, u8);
 
 enum Selection {
     Packed(Option<Node>),
-    Activation(Option<(Node, activation::Tolerance)>),
+    Activation(Option<(Node, numerics::Tolerance)>),
 }
 
 fn parse(args: &[OsString], trace: Option<&OsStr>) -> Result<Selection> {
@@ -70,7 +72,7 @@ fn parse(args: &[OsString], trace: Option<&OsStr>) -> Result<Selection> {
         {
             Ok(Selection::Activation(Some((
                 render(node)?,
-                activation::Tolerance::parse(atol, rtol)?,
+                numerics::Tolerance::parse(atol, rtol)?,
             ))))
         }
         _ => anyhow::bail!(USAGE),

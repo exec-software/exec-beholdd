@@ -3,6 +3,7 @@
 //! and both pairs of guard regions must survive every pass bit for bit.
 
 use super::*;
+use crate::numerics::{ComparisonStats as Errors, Tolerance};
 use beholdd_backend::{execution::ExecutionError, Device};
 
 const WIDTH: usize = 12_288;
@@ -10,26 +11,6 @@ const SLICE: usize = 4096;
 const PADDED: usize = WIDTH + 2 * GUARD;
 const PASSES: usize = 2;
 const BODY: std::ops::Range<usize> = GUARD..GUARD + WIDTH;
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Tolerance {
-    absolute: f64,
-    relative: f64,
-}
-
-impl Tolerance {
-    pub(super) fn parse(absolute: &OsStr, relative: &OsStr) -> Result<Self> {
-        let bound = |value: &OsStr| -> Result<f64> {
-            let n = value.to_str().context(USAGE)?.parse::<f64>()?;
-            ensure!(n.is_finite() && (0.0..=1.0).contains(&n), USAGE);
-            Ok(n)
-        };
-        Ok(Self {
-            absolute: bound(absolute)?,
-            relative: bound(relative)?,
-        })
-    }
-}
 
 struct Inputs {
     gate: Vec<f32>,
@@ -78,15 +59,6 @@ fn exact(actual: &[f32], expected: &[f32]) -> bool {
             .all(|(a, b)| a.to_bits() == b.to_bits())
 }
 
-#[derive(Default)]
-struct Errors {
-    compared: usize,
-    bitwise: usize,
-    max_absolute: f64,
-    max_relative_nonzero: f64,
-    max_fraction: f64,
-}
-
 impl Errors {
     fn observe(
         &mut self,
@@ -103,31 +75,8 @@ impl Errors {
             "incorrect gate extent or changed gate guard"
         );
         ensure!(exact(up, &case.up), "up input or guard changed");
-        for (i, (&a, &b)) in gate[BODY].iter().zip(&case.expected).enumerate() {
-            ensure!(a.is_finite() && b.is_finite(), "nonfinite activation {i}");
-            let same = a.to_bits() == b.to_bits();
-            let error = (f64::from(a) - f64::from(b)).abs();
-            let magnitude = f64::from(b).abs();
-            if let Some(t) = tolerance {
-                let limit = t.absolute + t.relative * magnitude;
-                ensure!(error <= limit, "activation {i} differs: actual {a}, reference {b}, error {error} exceeds {limit}");
-                if limit > 0. {
-                    self.max_fraction = self.max_fraction.max(error / limit);
-                }
-            } else {
-                ensure!(
-                    same,
-                    "CPU activation {i} differs: actual {a:?}, reference {b:?}"
-                );
-            }
-            self.max_absolute = self.max_absolute.max(error);
-            if magnitude > 0. {
-                self.max_relative_nonzero = self.max_relative_nonzero.max(error / magnitude);
-            }
-            self.bitwise += usize::from(same);
-            self.compared += 1;
-        }
-        Ok(())
+        self.include(&gate[BODY], &case.expected, tolerance)
+            .context("comparing SwiGLU activation")
     }
 
     fn report(&self, tolerance: Option<Tolerance>) -> Result<Value> {
@@ -311,6 +260,7 @@ pub(super) fn rehearse(target: Option<(Node, Tolerance)>, start: Instant) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+use crate::numerics::{ComparisonStats as Errors, Tolerance};
 
     #[test]
     fn activation_requires_a_complete_explicit_native_request() -> Result<()> {

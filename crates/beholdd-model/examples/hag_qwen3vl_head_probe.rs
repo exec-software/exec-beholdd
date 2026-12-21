@@ -3,6 +3,10 @@
 //! serving registration or whole-graph qualification. See docs/qwen3vl-hag-coverage.md.
 
 #[cfg(all(target_os = "linux", feature = "hag-native"))]
+#[path = "qwen3vl_diagnostics/numerics.rs"]
+mod numerics;
+
+#[cfg(all(target_os = "linux", feature = "hag-native"))]
 mod hag_qwen3vl_head_probe {
     mod blocks;
     mod scores;
