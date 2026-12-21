@@ -679,6 +679,27 @@ projector, an insufficient budget and a truncated raster. This tests a narrow
 CPU use case. General image understanding, HTTP vision, GPU execution and
 other checkpoint families need separate validation.
 
+### Image chat checks
+
+Use the two checkpoint variables above and a freshly built standalone CLI.
+The helper starts a temporary loopback server with an empty executable search
+path. Pillow generates fixtures in the test client. The server decodes both
+formats in Rust. Keep each probe under its own resource guard.
+
+```sh
+for probe in refusal text png jpeg; do
+  python3 tools/run_dev_guarded.py -- python3 tools/native_image_chat_smoke.py \
+    --binary "$CARGO_TARGET_DIR/release/beholdd" --model "$BEHOLDD_QWEN3_VL_MODEL" \
+    --projector "$BEHOLDD_QWEN3_VL_PROJECTOR" --probe "$probe" || break
+done
+```
+
+The color probes send identical text with a red PNG and a blue JPEG, check
+finish reason and usage, exercise cold and warm refusals, and verify unload.
+The [GPU coverage example](qwen3vl-hag-coverage.md) separately rehearses the
+Q6_K head on CPU. The Q5_K matrix shader in the backend is a test-only
+candidate. No production shader profile can dispatch it.
+
 ### Demiurge checkpoint comparison
 
 To check all three pinned checkpoints without installing PyTorch, point the

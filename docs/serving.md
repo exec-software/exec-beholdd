@@ -140,7 +140,8 @@ strict real-checkpoint bind and stable native decode gate on Qwen3-0.6B-Q8_0;
 its independent f64 result agrees with beholdd but does not select
 the same first token as llama.cpp's activation-requantized Q8_0 CPU path, so no llama.cpp
 token-parity claim is made. See the [dense Qwen3 gate record](research/native-qwen3-dense.md).
-Qwen3.6 (`qwen35moe`), Qwen3-Coder-Next (`qwen3next`), dense Qwen3.5 (`qwen35`), and
+Qwen3.6 (`qwen35moe`) needs the separate experimental [paired route](#image-chat).
+Qwen3-Coder-Next (`qwen3next`), dense Qwen3.5 (`qwen35`), and
 GPT-OSS (`gpt-oss`) are different architectures and are rejected today. Nemotron 3
 Super (`nemotron_h_moe`) is also rejected today and is the next explicit native
 architecture target. Its hybrid SSM/attention state and latent/shared MoE require a
@@ -177,6 +178,62 @@ curl --fail http://127.0.0.1:6768/v1/chat/completions \
   -d '{"model":"qwen3-vl-8b-text","messages":[{"role":"user","content":"Hello!"}],"temperature":0,"max_tokens":1,"stream":true}'
 ```
 
+## Image chat
+
+Start with [config.vision.example.yaml](../config.vision.example.yaml). Set
+`path` and `vision_projector_path` to the matching 8B language and F16 projector
+files on local solid-state storage. Relative paths resolve beside the YAML.
+Choose CPU, exact streaming, no caches or prefetch, and an explicit budget
+with at least 512 MiB of runtime headroom. The same entry accepts plain text.
+
+```sh
+"$CARGO_TARGET_DIR/release/beholdd" serve --config config.vision.example.yaml \
+  --host 127.0.0.1 --port 6768
+```
+
+From another terminal, use a small PNG named `swatch.png`. The client builds
+an inline payload. Only the client opens the image file.
+
+```sh
+python3 - <<'PYTHON' | curl --fail-with-body http://127.0.0.1:6768/v1/chat/completions \
+  -H 'Content-Type: application/json' --data-binary @-
+import base64, json, pathlib
+data = base64.b64encode(pathlib.Path("swatch.png").read_bytes()).decode("ascii")
+parts = [{"type": "text", "text": "Red or blue? One word only."},
+         {"type": "image_url", "image_url": {"url": "data:image/png;base64," + data}}]
+print(json.dumps({"model": "qwen3-vl-8b", "temperature": 0, "max_tokens": 3,
+                  "stream": False, "messages": [{"role": "user", "content": parts}]}))
+PYTHON
+```
+
+An image request accepts an optional plain system string followed by a single
+user message with at most 64 ordered parts. Include plain question text and
+exactly one `image_url` with padded standard base64 PNG or JPEG. Text can
+precede or follow the image. The limit across all text is 16 KiB. The server
+refuses remote URLs, local paths, raw media delimiters, animation, video,
+tools, explicit thinking controls and streaming for image questions. Greedy
+answers accept 1 through 2,048 output tokens, subject to memory and context.
+Start small. CPU processing time grows with the prompt, cell count and answer.
+
+A server with a paired model allows two concurrent chat body slots, a 30-second
+body timeout and at most 12 MiB per image chat request. Text requests retain
+the 2 MiB limit. The JSON preflight counts up to 65,536 array starts, object
+starts and separators outside strings. Compressed images are limited to 8 MiB.
+Oversize bodies or compressed payloads return 413. Invalid images return 400.
+The runtime checks both files, template, device and working set before
+publishing the pair. The image consumes one visual token per resized 32×32
+cell, plus boundary tokens. A disconnect requests cancellation and the worker
+holds its execution slot until it exits. Unloading releases both checkpoints.
+The embedded `describe_image` call takes compressed bytes directly. Use
+`describe_image_controlled` to supply a cancellation callback.
+
+The experimental Qwen3.6-35B-A3B profile requires the LM Studio Q8_0 language
+GGUF and its matching BF16 merger. Use a separate ID and replace both paths.
+It uses hybrid attention and a single visual feature array. The image prompt
+uses the template's closed thinking block. This path has separate [product
+qualification gates](research/native-qwen36-vision.md). There is no automatic
+switch to another backend. Neither paired model enables GPU execution.
+
 ## Offline image questions
 
 The experimental `vision` command runs one image and one question in a local
@@ -197,10 +254,12 @@ image before the question. User-supplied visual and chat delimiters are refused.
 Greedy generation defaults to 16 tokens and accepts limits from 1 through 512.
 At a token limit, an incomplete final UTF-8 character is omitted.
 
-Use a binary P6 PPM with maxval 255 or an uncompressed 24-bit Windows BMP.
-The input must be a regular file of at most 64 MiB with a header of at most
-64 KiB, at most 8,192 pixels per side and at most 16,777,216 pixels total.
-The reader uses two scanlines for bilinear resizing. It scales the long side
+Use one still PNG, JPEG, binary P6 PPM with maxval 255, or uncompressed
+24-bit Windows BMP. The file must be regular and at most 64 MiB. PPM and
+BMP headers are limited to 64 KiB. All readers enforce 8,192 pixels per
+side and 16,777,216 pixels total. PNG and JPEG decode in process and apply
+EXIF orientation. Transparent pixels composite over white. The bilinear
+resizer uses two source scanlines. It scales the long side
 down to 768 if needed and rounds each axis to a multiple of 32 with a minimum
 of 32. One 32×32 cell contributes one visual token. Larger images and long
 answers can be slow. The command accepts no network URLs or video.
@@ -537,7 +596,7 @@ headers. Planning may read tokenizer metadata but does not read weight payloads,
 open the GPU, publish a model or reset caches. Message content may be a
 string, null where the role permits it, or an OpenAI content array made entirely of
 `{"type":"text","text":"..."}` parts. Text parts are concatenated in order before
-prompt rendering. An `image_url` part is recognized but current native models reject it
+prompt rendering. Outside [paired image chat](#image-chat), models reject an `image_url` part
 with HTTP 400, `type: "invalid_request_error"`, `param: "messages"`, and
 `code: "unsupported_content_type"`; it is never silently discarded.
 
@@ -558,10 +617,10 @@ generation still accepts an already-rendered prompt.
 
 Capabilities come from a successfully published executable runtime model, never from an ID,
 configured path, or GGUF architecture name that has not been bound. Consequently a lazy
-entry is `unverified` with no capabilities; the current native model becomes `compatible`
-with `capabilities: ["completion"]` only after successful binding. Vision is intentionally
-not representable yet because the runtime request contains only rendered text. The concrete
-native implementation and removal gates are tracked in the [Qwen3.6 vision replacement
+entry is `unverified` with no capabilities. A bound text-only model reports
+`["completion"]`, a bound image pair reports `["completion", "vision"]` and a
+bound embedding model reports `["embedding"]`. Unload returns an entry to
+`unverified`. Product validation is tracked in the [Qwen3.6 vision replacement
 plan](research/native-qwen36-vision.md).
 
 For SSE, add `stream: true` and keep curl's output unbuffered:

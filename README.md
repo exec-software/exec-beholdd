@@ -10,11 +10,16 @@ CPU serving supports `qwen3`, `qwen3moe` and
 [Qwen3-VL-8B text generation](docs/serving.md#qwen3-vl-8b-text-only),
 [Nomic Embed Text v1.5 F16](docs/serving.md#text-embeddings) vectors and
 [Demiurge](docs/demiurge.md) byte completion from pinned local checkpoints.
-The [offline vision command](docs/serving.md#offline-image-questions) answers
-a question about one local still with Qwen3-VL-8B and its F16 projector on CPU.
+[Image chat](docs/serving.md#image-chat) accepts one inline PNG or JPEG on
+an explicitly paired CPU model. The [offline command](docs/serving.md#offline-image-questions)
+also reads local PPM and BMP files. The 8B Instruct profile uses an F16
+projector. The experimental Qwen3.6-35B-A3B profile requires its own Q8_0
+language model and BF16 projector.
 HAG is an explicitly selected experimental backend, including scoped dense-Qwen3
 qualification and ongoing OpenMythos development. CPU remains the default.
-Vulkan and HIP operator benchmarks are separate from serving qualification.
+See the [8B GPU operator inventory](docs/qwen3vl-hag-coverage.md) for the
+first projection to move and the kernels still needed. Vulkan and HIP
+operator benchmarks are separate from serving qualification.
 
 The public source history starts at rolling version **v1**. Cargo's `0.0.1`
 component version is independent. Earlier measurements remain historical records;

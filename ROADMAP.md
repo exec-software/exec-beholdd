@@ -104,7 +104,7 @@ eight-token decode. An independent f64 transcription agrees with beholdd's first
 top three logits/order. llama.cpp's activation-requantized Q8_0 CPU path selects a
 different first token; this is recorded as numerically different quantized execution,
 not an architecture failure, and this extension makes no llama-identical token claim.
-`qwen3next`, `qwen35`, and `qwen35moe` remain rejected. See
+The dense profile rejects `qwen3next`, `qwen35` and `qwen35moe`. See
 [`docs/research/native-qwen3-dense.md`](docs/research/native-qwen3-dense.md).
 
 ### Next native architecture — `nemotron_h_moe` — OPEN
@@ -414,28 +414,18 @@ open, and gets the same tokens as the server.
 
 ### Native multimodal follow-up — OPEN
 
-A lazy model has no verified capabilities until the runtime binds and
-publishes it. The `qwen3vl` CPU profile accepts text completions. The chat
-renderer recognizes the exact 8B Instruct template and rejects `image_url`
-and visual placeholders before streaming.
+A lazy model advertises no capabilities. The [paired CPU route](docs/serving.md#image-chat)
+loads both GGUF files and validates the memory plan before publishing completion
+and vision. An unpaired text model still rejects images. HTTP accepts one inline
+PNG or JPEG. The [offline command](docs/serving.md#offline-image-questions)
+also accepts local BMP and PPM. The [8B comparison](docs/development.md#qwen3-vl-image-conditioned-decoding)
+checks two generated tokens against independent full-prefix passes.
 
-The [offline 8B command](docs/serving.md#offline-image-questions) now reads
-one local PPM or BMP, runs all 27 vision layers, injects merged embeddings
-and three DeepStack outputs into the CPU decoder and carries interleaved
-rotary positions through cached generation. The [paired comparison](docs/development.md#qwen3-vl-image-conditioned-decoding)
-checks the first two generated tokens against independent full-prefix passes.
-The next serving steps are bounded in-memory image decoding, structured
-requests and cancellation, admission and lifecycle tests with both files.
-HTTP stays text-only. Never treat a client-supplied path as a local file.
-
-Removing Antimatter's working llama.cpp vision path requires native `qwen35moe` text
-parity, its hybrid Gated DeltaNet/full-attention execution, the separate 27-layer vision
-encoder and Qwen3-VL merger, matching preprocessing and multimodal RoPE/injection,
-structured media requests, two-file fit accounting, bounded HTTP image inputs, and
-end-to-end parity/product gates. The exact prerequisites and decision line are in the
-[native Qwen3.6 vision replacement plan](docs/research/native-qwen36-vision.md). Until
-those gates pass, beholdd must not advertise `"vision"` and the compatibility path must
-remain available.
+The experimental Qwen3.6 path combines a 40-layer hybrid decoder with its
+own BF16 projector. [Product replacement](docs/research/native-qwen36-vision.md)
+still needs independent reference and end-to-end evidence for that exact pair
+before changing Antimatter. The [GPU migration](docs/qwen3vl-hag-coverage.md)
+starts with the 8B output head. Image serving remains on CPU.
 
 ---
 
