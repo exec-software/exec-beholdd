@@ -93,3 +93,38 @@ greedy IDs against the CPU reference, check repeated input changes and
 fences, and record upload, score readback and per-token latency before
 choosing a production route. A passing small-model lifecycle gate cannot
 qualify this head.
+
+## Q5_K shader candidate
+
+The 25 Q5_K matrices are the next group after the output head. The
+[wave64 matvec source](../crates/beholdd-backend/src/hag/kernels/q5_k_matvec_gfx1151.s)
+keeps the existing eight-vector-register layout. Each 176-byte block has
+two half factors, twelve packed scale and minimum bytes, 32 high-plane
+bytes and 128 low-plane bytes. Each of eight groups reads a different
+bit from the same high plane. One lane owns a complete row and adds the
+products in increasing column order.
+
+The candidate is kept in test code. The profile continues to reject Q5_K.
+The scalar check sweeps all 32 code values at every column in two adjacent
+blocks and compares with the CPU packed dot product. The LLVM check assembles
+the source, compares all 904 bytes including instruction-fetch padding and
+inspects the disassembly for bounds, lane masking and high-bit extraction.
+The optional checkpoint test compares the first 65 rows and the last row of
+each Q5_K matrix, covering a full wave plus one lane in the CPU layout model.
+Set the LLVM directory to one containing all three tools with gfx1151 support.
+
+```sh
+python3 tools/run_dev_guarded.py -- cargo test --locked -p beholdd-backend \
+  --features hag-native --lib hag::kernels::kquant
+python3 tools/run_dev_guarded.py -- env BEHOLDD_LLVM_BIN=/usr/lib/llvm-18/bin \
+  cargo test --locked -p beholdd-backend --features hag-native --lib \
+  llvm_kquant_sources_match_embedded_words -- --ignored
+python3 tools/run_dev_guarded.py -- env BEHOLDD_QWEN3_VL_MODEL="$BEHOLDD_QWEN3_VL_MODEL" \
+  cargo test --locked -p beholdd-backend --features hag-native --lib \
+  real_qwen3vl_q5_candidate -- --ignored
+```
+
+Hardware acceptance still requires guarded native dispatch against the CPU
+reference with partial waves, distinct rows and canaries. Keep the candidate
+out of serving until that comparison, resource accounting and lifecycle
+qualification pass.

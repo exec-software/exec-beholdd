@@ -1,6 +1,8 @@
 //! Independent packed K-quant prototype contract and hardware-free arithmetic.
 //!
-//! The four adjacent ISA sources assemble to the exact embedded words below.
+//! Four dispatchable ISA sources assemble to the exact embedded words below.
+//! The Q5_K matvec is a test-only candidate for Qwen3-VL. It is intentionally
+//! absent from KQuantKind and cannot be selected by any device profile.
 //! They are selected only by the explicit Qwen35 operator-probe profile. Assembly
 //! verification establishes source/byte agreement, not GPU numerical or serving
 //! qualification; those require separate supervised hardware gates.
@@ -162,9 +164,44 @@ mod tests {
     use super::*;
 
     const Q4_MATVEC: &str = include_str!("q4_k_matvec_gfx1151.s");
+    const Q5_MATVEC: &str = include_str!("q5_k_matvec_gfx1151.s");
     const Q6_MATVEC: &str = include_str!("q6_k_matvec_gfx1151.s");
     const Q4_ROW: &str = include_str!("q4_k_row_gfx1151.s");
     const Q6_ROW: &str = include_str!("q6_k_row_gfx1151.s");
+
+    // Test-only gfx1151 wave64 candidate. 162 instruction words plus 64
+    // fetch-padding words. Padded .text SHA-256
+    // 2e5a42d3d611aa4dac7bbb6000240d7bf3dbf83350d6427e7c325bd9573132b9
+    const Q5_K_MATVEC_CODE: &[u32] = &[
+        0xb0802006, 0xbf08bf0e, 0xbfa2009d, 0xbf06800c, 0xbfa2009b, 0xbf08ff0c, 0x00004400,
+        0xbfa20098, 0x8b0fff0c, 0x000000ff, 0xbf06800f, 0xbfa10094, 0xbf06800d, 0xbfa20092,
+        0xbf08ff0d, 0x00001000, 0xbfa2008f, 0x8519880c, 0x9619ff19, 0x000000b0, 0x960f0d19,
+        0xbf060f02, 0xbfa10089, 0x8418820c, 0xbf061806, 0xbfa10086, 0x840f820d, 0xbf060f0a,
+        0xbfa10083, 0x360000ff, 0x000003ff, 0xbf800007, 0xd6460000, 0x04010c0e, 0xbf800007,
+        0x7c98000d, 0xbf800007, 0x8bfe6a7e, 0xbf800007, 0xbfa50078, 0xd72c0001, 0x00020019,
+        0xbf800007, 0x30040082, 0xbf800007, 0x7e060280, 0xbe8f0080, 0xbe910080, 0xbe920080,
+        0xbf0a8412, 0xbfa1000d, 0x8015120f, 0x80158415, 0x80168415, 0xe0400000, 0x15400501,
+        0xe0400000, 0x16400401, 0xbf8903f7, 0x360a0abf, 0xbf800007, 0x360808bf, 0xbf800007,
+        0xbfa0001a, 0x8015120f, 0x80168815, 0xe0400000, 0x15400501, 0xe0400000, 0x16400401,
+        0x80168415, 0xe0400000, 0x16400601, 0xbf8903f7, 0x360e088f, 0xbf800007, 0x320a0a82,
+        0xbf800007, 0x360a0ab0, 0xbf800007, 0x380a0b07, 0xbf800007, 0x32080884, 0xbf800007,
+        0x320c0c82, 0xbf800007, 0x360c0cb0, 0xbf800007, 0x38080906, 0xbf800007, 0xe0480000,
+        0x0f400601, 0xe0480002, 0x0f400701, 0xbf8903f7, 0x7e0a0d05, 0xbf800007, 0x7e080d04,
+        0xbf800007, 0x7e0c1706, 0xbf800007, 0x7e0e1707, 0xbf800007, 0x100c0b06, 0xbf800007,
+        0x100e0907, 0xbf800007, 0x85148112, 0x84148514, 0x80140f14, 0x8015900f, 0x8014b014,
+        0x8b178112, 0x84178217, 0xbe930080, 0xe0400000, 0x15400001, 0xe0400000, 0x14400401,
+        0xe0500000, 0x11010500, 0xbf8903f7, 0x32080817, 0xbf800007, 0x3608088f, 0xbf800007,
+        0x32000012, 0xbf800007, 0x36000081, 0xbf800007, 0x30000084, 0xbf800007, 0x38080900,
+        0xbf800007, 0x7e080d04, 0xbf800007, 0x10080906, 0xbf800007, 0x08080f04, 0xbf800007,
+        0x10080b04, 0xbf800007, 0x06060903, 0xbf800007, 0x80118411, 0x80148114, 0x80158115,
+        0x80138113, 0xbf0aa013, 0xbfa2ffdd, 0x80128112, 0xbf0a8812, 0xbfa2ff98, 0x800fff0f,
+        0x000000b0, 0xbf0a1811, 0xbfa2ff93, 0xe0680000, 0x80420302, 0xbc7c0000, 0xbfb60003,
+        0xbfb00000,
+    ];
+
+    fn q5_program() -> Vec<u8> {
+        super::super::padded_shader(Q5_K_MATVEC_CODE)
+    }
 
     // Exact half widening, deliberately independent of crate dequantizers. F32
     // can represent every half exactly, including subnormals and signed zero.
@@ -404,10 +441,142 @@ mod tests {
         }
     }
 
+    // Mirror the shader's subblock and byte cursors without calling the CPU
+    // dequantizer. Its high-plane cursor restarts once per 32 columns.
+    fn q5_row(raw: &[u8], input: &[f32]) -> f32 {
+        assert_eq!(raw.len(), input.len() / 256 * 176);
+        let mut sum = 0.0_f32;
+        for (block, x) in raw.chunks_exact(176).zip(input.chunks_exact(256)) {
+            for group in 0..8 {
+                let (scale, min) = if group < 4 {
+                    (block[4 + group] & 63, block[8 + group] & 63)
+                } else {
+                    let packed = block[8 + group];
+                    (
+                        (packed & 15) | ((block[group] >> 2) & 48),
+                        (packed >> 4) | ((block[4 + group] >> 2) & 48),
+                    )
+                };
+                let d = half(block) * f32::from(scale);
+                let bias = half(&block[2..]) * f32::from(min);
+                let low = 48 + (group >> 1) * 32;
+                let shift = (group & 1) * 4;
+                for col in 0..32 {
+                    let high = (block[16 + col] >> group) & 1;
+                    let code = ((block[low + col] >> shift) & 15) | (high << 4);
+                    sum += (d * f32::from(code) - bias) * x[32 * group + col];
+                }
+            }
+        }
+        sum
+    }
+
+    #[test]
+    fn q5_candidate_covers_all_codes_high_planes_and_block_stride() {
+        use beholdd_kernel::kquant::q5_k;
+        // Every column cycles through all 32 codes. Vary both high scale
+        // fields, minima, half factors and the second block independently.
+        let x: Vec<_> = (0..512)
+            .map(|i| ((i * 17 % 61) as f32 - 30.) / 13.)
+            .collect();
+        for phase in 0..32 {
+            let mut raw = Vec::new();
+            for block in 0..2 {
+                let codes: [u8; 256] = std::array::from_fn(|i| {
+                    ((i * 7 + (i / 32) * 11 + phase + 9 * block) % 32) as u8
+                });
+                let low = codes.map(|q| q & 15);
+                let base = q4_block(
+                    if block == 0 { 0x3011 } else { 0xb423 },
+                    0x2c19,
+                    [1, 17, 31, 63, 48, 33, 22, 59],
+                    [62, 32, 60, 1, 37, 63, 4, 21],
+                    &low,
+                );
+                raw.extend_from_slice(&base[..16]);
+                for lane in 0..32 {
+                    raw.push((0..8).fold(0u8, |byte, g| byte | ((codes[g * 32 + lane] >> 4) << g)));
+                }
+                raw.extend_from_slice(&base[16..]);
+            }
+            assert_eq!(q5_row(&raw, &x).to_bits(), q5_k::dot(&raw, &x).to_bits());
+        }
+        for step in [
+            "s_mul_i32 s25, s25, 176",
+            "s_add_u32 s15, s15, 176",
+            "s_add_u32 s21, s15, 16",
+            "s_add_u32 s20, s20, 48",
+            "buffer_load_ubyte v0, v1, s[0:3], s21 offen",
+            "v_lshrrev_b32 v0, s18, v0",
+            "v_and_b32 v0, 1, v0",
+            "v_lshlrev_b32 v0, 4, v0",
+            "v_or_b32 v4, v0, v4",
+            "s_add_u32 s21, s21, 1",
+        ] {
+            assert!(Q5_MATVEC.contains(step), "missing {step}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the pinned local 8B Qwen3-VL language GGUF, CPU only"]
+    fn real_qwen3vl_q5_candidate_matches_first_wave_tail_and_last_row() -> anyhow::Result<()> {
+        use beholdd_kernel::kquant::q5_k;
+        let gguf = beholdd_format::Gguf::open_single(std::env::var("BEHOLDD_QWEN3_VL_MODEL")?)?;
+        assert_eq!(gguf.arch(), Some("qwen3vl"));
+        let mut checked = 0;
+        for name in gguf.names() {
+            let tensor = gguf.get(name).unwrap();
+            if tensor.kind().0 != 13 {
+                continue;
+            }
+            let &[cols, rows] = tensor.dims() else {
+                anyhow::bail!("expected a matrix for {name}");
+            };
+            assert!(matches!(cols, 4096 | 12288));
+            assert!(matches!(rows, 1024 | 4096 | 12288));
+            let stride = cols / 256 * 176;
+            assert_eq!(tensor.nbytes(), rows * stride);
+            let x: Vec<_> = (0..cols)
+                .map(|i| ((i * 29 % 173) as f32 - 86.) / 37.)
+                .collect();
+            // One complete wave plus a single active lane of the next.
+            // Check the far end separately to catch a shifted row base.
+            for (base, count) in [(0, 65), (rows - 1, 1)] {
+                let mut tile = vec![0; (count * stride) as usize];
+                gguf.read_tensor_slice_into(
+                    tensor,
+                    base * stride..(base + count) * stride,
+                    &mut tile,
+                )?;
+                for (lane, row) in tile.chunks_exact(stride as usize).enumerate() {
+                    let i = base + lane as u64;
+                    let mut direct = vec![0; q5_k::BYTES * (cols as usize / q5_k::ELEMS)];
+                    let first = i * direct.len() as u64;
+                    gguf.read_tensor_slice_into(
+                        tensor,
+                        first..first + direct.len() as u64,
+                        &mut direct,
+                    )?;
+                    let actual = q5_row(row, &x);
+                    assert!(actual.is_finite());
+                    assert_eq!(
+                        actual.to_bits(),
+                        q5_k::dot(&direct, &x).to_bits(),
+                        "{name} row {i}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 25 * 66);
+        Ok(())
+    }
+
     #[test]
     fn sources_keep_eight_vgprs_exact_extents_and_mask_before_loads() {
         for (source, rows, maximum) in [
             (Q4_MATVEC, false, 17408),
+            (Q5_MATVEC, false, 17408),
             (Q6_MATVEC, false, 17408),
             (Q4_ROW, true, 5120),
             (Q6_ROW, true, 5120),
@@ -426,7 +595,7 @@ mod tests {
             }
             assert!(code.contains(if rows {
                 "s_cmp_eq_u32 s6, 4"
-            } else if source == Q4_MATVEC {
+            } else if source == Q4_MATVEC || source == Q5_MATVEC {
                 "s_cmp_eq_u32 s6, s24"
             } else {
                 "s_cmp_eq_u32 s6, s28"
@@ -457,6 +626,7 @@ mod tests {
     fn embedded_programs_have_verified_lengths_and_fetch_padding() {
         for (bytes, expected) in [
             (KQuantKind::Q4K.matvec_bytes(), 856),
+            (q5_program(), 904),
             (KQuantKind::Q6K.matvec_bytes(), 788),
             (KQuantKind::Q4K.row_decode_bytes(), 788),
             (KQuantKind::Q6K.row_decode_bytes(), 796),
@@ -517,6 +687,7 @@ mod tests {
         )));
         std::fs::create_dir(&scratch.0).unwrap();
         for (bytes, name, row, sgpr_bound) in [
+            (q5_program(), "q5_k_matvec_gfx1151", false, 26),
             (
                 KQuantKind::Q4K.matvec_bytes(),
                 "q4_k_matvec_gfx1151",
@@ -572,7 +743,12 @@ mod tests {
                 .arg(&object));
             let text = String::from_utf8(disassembly.stdout).unwrap();
             assert!(!text.contains("<unknown>"), "unknown instruction in {name}");
-            assert!(text.contains("s_version UC_VERSION_GFX11|UC_VERSION_W64_BIT"));
+            // LLVM 18 prints the exact immediate. Later disassemblers use
+            // symbolic fields for the same word (checked byte-for-byte above).
+            assert!(text.lines().any(|line| matches!(
+                line.split("//").next().unwrap().trim(),
+                "s_version UC_VERSION_GFX11|UC_VERSION_W64_BIT" | "s_version 0x2006"
+            )));
             assert!(text.contains("v_lshl_add_u32 v0, s14, 6, v0"));
             assert!(text.contains("v_cmp_gt_u32_e32 vcc,"));
             assert!(text.contains("s_and_b32 s15, s12, 0xff"));
@@ -613,7 +789,7 @@ mod tests {
                 assert!(text.contains("s_cmp_gt_u32 s14, 63"));
                 assert!(text.contains("s_cmp_gt_u32 s12, 0x4400"));
                 assert!(text.contains("s_cmp_gt_u32 s13, 0x1000"));
-                let check = if name.starts_with("q4") {
+                let check = if !name.starts_with("q6") {
                     "s_cmp_eq_u32 s6, s24"
                 } else {
                     "s_cmp_eq_u32 s6, s28"
@@ -621,10 +797,10 @@ mod tests {
                 assert!(text.find(check).unwrap() < first_load);
                 assert!(text.contains("v_add_f32_e32 v3, v3, v4"));
             }
-            if name.starts_with("q4") {
+            if !name.starts_with("q6") {
                 assert!(
                     text.contains("v_sub_f32"),
-                    "Q4_K must subtract decoded minimum"
+                    "Q4_K/Q5_K must subtract decoded minimum"
                 );
             } else {
                 assert!(
@@ -636,6 +812,20 @@ mod tests {
                     text.contains("offset:208"),
                     "Q6_K half scale must use its packed byte offset"
                 );
+            }
+            if name.starts_with("q5") {
+                for op in [
+                    "s_mul_i32 s25, s25, 0xb0",
+                    "v_lshrrev_b32_e32 v0, s18, v0",
+                    "v_and_b32_e32 v0, 1, v0",
+                    "v_lshlrev_b32_e32 v0, 4, v0",
+                    "v_or_b32_e32 v4, v0, v4",
+                ] {
+                    assert!(
+                        text.contains(op),
+                        "missing high plane or stride in {name}: {op}"
+                    );
+                }
             }
             for token in text.split(|c: char| !c.is_ascii_alphanumeric()) {
                 for (prefix, bound) in [('v', 8), ('s', sgpr_bound)] {
