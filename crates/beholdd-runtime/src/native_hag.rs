@@ -797,7 +797,7 @@ impl HagExecution {
             self.healthy.store(false, Ordering::Release);
             bail!("HAG model/device is poisoned; restart the process");
         }
-        let mut session = RequestSession::new(resident, &self.healthy, phases)?;
+        let session = RequestSession::new(&self.healthy, phases, || resident.reset())?;
         let audit_sequence = (std::env::var_os("HAG_SERVING_AUDIT").as_deref()
             == Some(std::ffi::OsStr::new("1")))
         .then(|| AUDIT_SEQUENCE.fetch_add(1, Ordering::Relaxed));
@@ -825,9 +825,9 @@ impl HagExecution {
                 let result = (|| {
                     let before = device.stats()?;
                     if select {
-                        session.resident.step(device, token)?;
+                        resident.step(device, token)?;
                     } else {
-                        session.resident.advance(device, token)?;
+                        resident.advance(device, token)?;
                     }
                     evaluated_positions += 1;
                     phases.position_fenced(evaluated_positions);
@@ -836,11 +836,11 @@ impl HagExecution {
                         capacity,
                         before,
                         after,
-                        session.resident.visible_positions(),
+                        resident.visible_positions(),
                         select,
                     )?;
                     if select {
-                        session.resident.read_logits(device, logits)?;
+                        resident.read_logits(device, logits)?;
                         Ok(Some(greedy_token(logits)?))
                     } else {
                         Ok(None)
@@ -853,30 +853,22 @@ impl HagExecution {
             },
             |phase| phases.emit(phase),
         );
-        let cleanup = session.finish();
+        let (result, reset_ok) = session.finish(result, || resident.reset(), observed_control);
         if let Some(request_sequence) = audit_sequence {
-            let poisoned =
-                session.resident.is_poisoned() || !session.healthy.load(Ordering::Acquire);
+            let poisoned = resident.is_poisoned() || !self.healthy.load(Ordering::Acquire);
             let event = RequestAudit::new(
                 request_sequence,
                 evaluated_positions,
                 result.is_ok(),
                 callback_failed.get(),
-                cleanup.is_ok(),
+                reset_ok,
                 poisoned,
             );
             // Explicit qualification telemetry contains only lifecycle counters;
             // it never changes cancellation boundaries or emits prompt/token data.
             eprintln!("HAG_SERVING_AUDIT {event}");
         }
-        match (result, cleanup) {
-            (Ok(output), Ok(())) => Ok(output),
-            (Err(error), Ok(())) => Err(error),
-            (Ok(_), Err(error)) => Err(error),
-            (Err(error), Err(cleanup)) => {
-                Err(error.context(format!("HAG request cleanup also failed: {cleanup:#}")))
-            }
-        }
+        result
     }
 }
 
@@ -945,42 +937,59 @@ impl Drop for HagExecution {
 }
 
 struct RequestSession<'a> {
-    resident: &'a mut ResidentDenseModel,
     healthy: &'a AtomicBool,
     active: bool,
     phases: &'a Recorder,
 }
 impl<'a> RequestSession<'a> {
     fn new(
-        resident: &'a mut ResidentDenseModel,
         healthy: &'a AtomicBool,
         phases: &'a Recorder,
+        reset: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
-        if let Err(error) = session_reset(true, || resident.reset(), |phase| phases.emit(phase)) {
-            healthy.store(false, Ordering::Release);
-            return Err(error);
-        }
-        Ok(Self {
-            resident,
+        // Arm before touching the initial cache state, including on unwind.
+        let session = Self {
             healthy,
             active: true,
             phases,
-        })
+        };
+        session_reset(true, reset, |phase| phases.emit(phase))?;
+        Ok(session)
     }
-    fn finish(&mut self) -> Result<()> {
-        self.active = false;
-        let phases = self.phases;
-        let result = session_reset(false, || self.resident.reset(), |phase| phases.emit(phase));
-        if result.is_err() {
+
+    fn finish<T>(
+        mut self,
+        result: Result<T>,
+        reset: impl FnOnce() -> Result<()>,
+        control: impl FnOnce() -> Result<()>,
+    ) -> (Result<T>, bool) {
+        // Run cleanup independently of request cancellation. The final sink or
+        // reset may have consumed the remaining deadline. Check before reporting
+        // success to either the caller or the audit stream.
+        let cleanup = session_reset(false, reset, |phase| self.phases.emit(phase));
+        let reset_ok = cleanup.is_ok();
+        if !reset_ok {
             self.healthy.store(false, Ordering::Release);
         }
-        result
+        let result = match (result, cleanup) {
+            (Ok(output), Ok(())) => control()
+                .context("checking HAG control after request cleanup")
+                .map(|()| output),
+            (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+            (Err(error), Err(cleanup)) => {
+                Err(error.context(format!("HAG request cleanup also failed: {cleanup:#}")))
+            }
+        };
+        self.active = false;
+        (result, reset_ok)
     }
 }
 impl Drop for RequestSession<'_> {
     fn drop(&mut self) {
         if self.active {
-            let _ = self.finish();
+            // A panic in either reset, execution or a callback leaves state
+            // uncertified. Avoid issuing a second reset during unwinding.
+            self.healthy.store(false, Ordering::Release);
         }
     }
 }
@@ -1867,6 +1876,106 @@ mod tests {
             true,
         )
         .is_err());
+    }
+
+    #[test]
+    fn cancellation_during_final_reset_prevents_success_but_allows_reuse() {
+        let healthy = AtomicBool::new(true);
+        let phases = Recorder::new(false);
+        let cancelled = std::cell::Cell::new(false);
+        let callback_failed = std::cell::Cell::new(false);
+        let session = RequestSession::new(&healthy, &phases, || Ok(())).unwrap();
+        let (result, reset_ok) = session.finish(
+            Ok(42),
+            || {
+                cancelled.set(true);
+                Ok(())
+            },
+            || {
+                callback_failed.set(cancelled.get());
+                ensure!(!cancelled.get(), "deadline expired during reset");
+                Ok(())
+            },
+        );
+        assert!(format!("{:#}", result.as_ref().unwrap_err()).contains("deadline expired"));
+        let audit = RequestAudit::new(
+            1,
+            5,
+            result.is_ok(),
+            callback_failed.get(),
+            reset_ok,
+            !healthy.load(Ordering::Acquire),
+        );
+        assert_eq!(audit.outcome, "cancelled");
+        assert!(audit.reset_ok && !audit.poisoned);
+        assert_eq!(audit.evaluated_positions, 5);
+
+        let retry = RequestSession::new(&healthy, &phases, || Ok(())).unwrap();
+        let (result, reset_ok) = retry.finish(Ok(7), || Ok(()), || Ok(()));
+        assert_eq!(result.unwrap(), 7);
+        assert!(reset_ok && healthy.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn dense_session_preserves_earlier_errors_and_quarantines_failed_resets() {
+        let phases = Recorder::new(false);
+        let healthy = AtomicBool::new(true);
+        assert!(RequestSession::new(&healthy, &phases, || bail!("initial reset")).is_err());
+        assert!(!healthy.load(Ordering::Acquire));
+
+        for reset_fails in [false, true] {
+            let healthy = AtomicBool::new(true);
+            let session = RequestSession::new(&healthy, &phases, || Ok(())).unwrap();
+            let (result, reset_ok) = session.finish(
+                Err::<(), _>(anyhow::anyhow!("cancelled by sink")),
+                || {
+                    ensure!(!reset_fails, "final reset");
+                    Ok(())
+                },
+                || panic!("failed generation must not re-enter request control"),
+            );
+            let message = format!("{:#}", result.unwrap_err());
+            assert!(message.contains("cancelled by sink"));
+            assert_eq!(message.contains("final reset"), reset_fails);
+            assert_eq!(reset_ok, !reset_fails);
+            assert_eq!(healthy.load(Ordering::Acquire), reset_ok);
+        }
+    }
+
+    #[test]
+    fn dense_session_unwind_quarantines_without_retrying_reset() {
+        for fail_at in ["initial", "sink", "final", "publication"] {
+            let healthy = AtomicBool::new(true);
+            let phases = Recorder::new(false);
+            let resets = std::cell::Cell::new(0);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let reset = |stage| {
+                    resets.set(resets.get() + 1);
+                    assert_ne!(fail_at, stage, "reset panic");
+                    Ok(())
+                };
+                let session = RequestSession::new(&healthy, &phases, || reset("initial")).unwrap();
+                assert_ne!(fail_at, "sink", "sink panic");
+                let _ = session.finish(
+                    Ok(()),
+                    || reset("final"),
+                    || {
+                        assert_ne!(fail_at, "publication", "control panic");
+                        Ok(())
+                    },
+                );
+            }));
+            assert!(outcome.is_err());
+            assert!(!healthy.load(Ordering::Acquire));
+            assert_eq!(
+                resets.get(),
+                if matches!(fail_at, "initial" | "sink") {
+                    1
+                } else {
+                    2
+                }
+            );
+        }
     }
 
     #[test]
