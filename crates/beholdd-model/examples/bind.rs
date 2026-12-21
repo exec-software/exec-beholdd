@@ -1,4 +1,4 @@
-//! Bind a real dense Qwen3 or Qwen3-MoE checkpoint and report what was located.
+//! Bind a dense Qwen3, text-only Qwen3-VL or Qwen3-MoE checkpoint and report its layout.
 //!
 //! Every tensor is checked against the shape the metadata implies. A tensor that is
 //! present but wrongly shaped is caught here rather than at the first matvec; a tensor
@@ -40,6 +40,12 @@ fn main() -> Result<()> {
     match m.architecture() {
         QwenArchitecture::Qwen3 => {
             println!("  dense SwiGLU FFN: {}", c.feed_forward_length());
+        }
+        QwenArchitecture::Qwen3VlText => {
+            println!(
+                "  Qwen3-VL text-only dense SwiGLU FFN: {}",
+                c.feed_forward_length()
+            );
         }
         QwenArchitecture::Qwen3Moe => println!(
             "  moe: {} experts, top-{}, expert ff {}",

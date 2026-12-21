@@ -1,6 +1,6 @@
-//! Strict shared execution core for dense `qwen3` and routed `qwen3moe` GGUF models.
+//! Shared text execution for dense `qwen3`, dense `qwen3vl` and routed `qwen3moe` GGUF models.
 //!
-//! [`QwenModel`] dispatches only those two exact architecture tags. Both profiles share
+//! [`QwenModel`] dispatches only those exact architecture tags. The profiles share
 //! GQA, per-head Q/K RMSNorm, split-half RoPE, residuals, final RMSNorm, and the language
 //! model head. Dense Qwen3 uses one gated SwiGLU FFN per block; Qwen3-MoE uses full
 //! softmax, stable top-k routing over expert SwiGLU FFNs, and selected-probability
@@ -26,7 +26,7 @@
 //!
 //! # Semantics GGUF does not spell out
 //!
-//! Both profiles are deliberately narrow and bias-free. Dense blocks require exactly
+//! The profiles are deliberately narrow and bias-free. Dense blocks require exactly
 //! gate/up/down FFN weights. Routed blocks require exactly router and aggregate expert
 //! gate/up/down weights and currently reject shared-expert branches. GGUF does not encode
 //! every source-config semantic switch, so each binder accepts an architecture-specific
@@ -35,7 +35,7 @@
 
 use anyhow::{bail, Context, Result};
 use beholdd_core::ggml_block_geometry;
-use beholdd_format::{CheckpointId, Gguf, GgufTensor};
+use beholdd_format::{gguf::Value, CheckpointId, Gguf, GgufTensor};
 
 mod forward;
 mod recorded_attention;
@@ -85,11 +85,10 @@ impl WeightMemory {
         self.largest_request_bytes
     }
 
-    /// Matrix elements in the largest request by element count.
+    /// Logical element count of the largest matrix-vector product.
     ///
-    /// The scalar CPU backend currently materialises one `f32` scratch value per
-    /// element during a matvec, so callers must include four times this value in its
-    /// streaming working set.
+    /// This reports operation geometry. The CPU backend decodes bounded blocks
+    /// and accounts for its scratch storage separately.
     pub const fn largest_matvec_elements(self) -> u64 {
         self.largest_matvec_elements
     }
@@ -98,6 +97,7 @@ impl WeightMemory {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FeedForwardProfile {
     Dense,
+    DenseVlText,
     Routed,
 }
 
@@ -105,6 +105,7 @@ impl FeedForwardProfile {
     const fn architecture(self) -> &'static str {
         match self {
             Self::Dense => "qwen3",
+            Self::DenseVlText => "qwen3vl",
             Self::Routed => "qwen3moe",
         }
     }
@@ -115,8 +116,35 @@ impl FeedForwardProfile {
 pub enum QwenArchitecture {
     /// Dense Qwen3 with a gated SwiGLU feed-forward network in every block.
     Qwen3,
+    /// The dense Qwen3-VL language model, with scalar text positions and no visual inputs.
+    Qwen3VlText,
     /// Qwen3-MoE with a softmax top-k routed feed-forward network in every block.
     Qwen3Moe,
+}
+
+const VISION_START: u32 = 151_652;
+const VISION_CONTROLS: [&str; 5] = [
+    "<|vision_start|>",
+    "<|vision_end|>",
+    "<|vision_pad|>",
+    "<|image_pad|>",
+    "<|video_pad|>",
+];
+
+impl QwenArchitecture {
+    /// Whether this ID is a visual delimiter or placeholder in the bound text profile.
+    pub const fn is_media_token(self, id: u32) -> bool {
+        matches!(self, Self::Qwen3VlText)
+            && id >= VISION_START
+            && id < VISION_START + VISION_CONTROLS.len() as u32
+    }
+
+    fn validate_text_tokens(self, tokens: &[u32]) -> Result<()> {
+        if self == Self::Qwen3VlText && tokens.iter().any(|&id| self.is_media_token(id)) {
+            bail!("qwen3vl text-only execution does not accept visual tokens");
+        }
+        Ok(())
+    }
 }
 
 /// Shapes and hyperparameters, read from the checkpoint rather than assumed.
@@ -202,7 +230,9 @@ impl Config {
         let n_heads = need_usize("attention.head_count")?;
         let head_dim = need_usize("attention.key_length")?;
         let (n_experts, n_experts_used, expert_ff, shared_expert_ff) = match profile {
-            FeedForwardProfile::Dense => (0, 0, need_usize("feed_forward_length")?, 0),
+            FeedForwardProfile::Dense | FeedForwardProfile::DenseVlText => {
+                (0, 0, need_usize("feed_forward_length")?, 0)
+            }
             FeedForwardProfile::Routed => (
                 need_usize("expert_count")?,
                 need_usize("expert_used_count")?,
@@ -287,6 +317,14 @@ impl Config {
                 cfg.shared_expert_ff
             );
         }
+        if profile == FeedForwardProfile::DenseVlText {
+            validate_vl_geometry(
+                &cfg,
+                g.kv("rope.dimension_sections"),
+                need_usize("n_deepstack_layers")?,
+            )?;
+            validate_vl_tokenizer(g, cfg.vocab)?;
+        }
         Ok(cfg)
     }
 
@@ -349,6 +387,66 @@ impl Config {
     }
 }
 
+// The VL rotary embedding interleaves temporal, height and width frequencies.
+// All three axes have the same position for every text token, so the existing
+// split-half rotary operation gives the same angles. DeepStack adds features
+// only at visual positions, which this text profile explicitly refuses.
+fn validate_vl_geometry(cfg: &Config, sections: Option<&Value>, deepstack: usize) -> Result<()> {
+    let sections = sections
+        .and_then(Value::as_arr)
+        .context("missing or invalid qwen3vl.rope.dimension_sections")?;
+    if cfg.head_dim != 128
+        || cfg.n_heads.checked_mul(cfg.head_dim) != Some(cfg.dim)
+        || !sections
+            .iter()
+            .map(Value::as_u64)
+            .eq([Some(24), Some(20), Some(20), Some(0)])
+    {
+        bail!("unsupported qwen3vl text attention geometry or rotary sections");
+    }
+    if deepstack != 3 || deepstack > cfg.n_layers {
+        bail!("unsupported qwen3vl.n_deepstack_layers");
+    }
+    Ok(())
+}
+
+fn validate_vl_tokenizer(g: &Gguf, vocab: usize) -> Result<()> {
+    let meta = g.metadata();
+    if meta.get("tokenizer.ggml.model").and_then(Value::as_str) != Some("gpt2")
+        || meta.get("tokenizer.ggml.pre").and_then(Value::as_str) != Some("qwen2")
+    {
+        bail!("qwen3vl text execution requires a qwen2 GPT-2 tokenizer");
+    }
+    let controls = |key: &str| {
+        let entries = meta
+            .get(key)
+            .and_then(Value::as_arr)
+            .filter(|entries| entries.len() == vocab)
+            .with_context(|| format!("missing or mismatched qwen3vl {key}"))?;
+        let start = VISION_START as usize;
+        entries
+            .get(start..start + VISION_CONTROLS.len())
+            .with_context(|| format!("qwen3vl {key} lacks visual control slots"))
+    };
+    validate_vl_controls(
+        controls("tokenizer.ggml.tokens")?,
+        controls("tokenizer.ggml.token_type")?,
+    )
+}
+
+fn validate_vl_controls(names: &[Value], kinds: &[Value]) -> Result<()> {
+    // Bind the guard to the tokenizer's actual control slots, not just to the
+    // architecture tag. A different vocabulary needs a separate profile.
+    if !names.iter().map(Value::as_str).eq(VISION_CONTROLS.map(Some))
+        || kinds.len() != VISION_CONTROLS.len()
+        // Both GGUF control and user-defined tokens are parsed as special IDs.
+        || !kinds.iter().all(|kind| matches!(kind.as_u64(), Some(3 | 4)))
+    {
+        bail!("unexpected qwen3vl visual control IDs or token types");
+    }
+    Ok(())
+}
+
 /// Refuse architecture metadata whose semantics this implementation has not bound.
 ///
 /// This is intentionally a whitelist. A future checkpoint that adds RoPE scaling,
@@ -380,6 +478,8 @@ fn supports_arch_metadata(suffix: &str, profile: FeedForwardProfile) -> bool {
             | "rope.freq_base"
     );
     common
+        || (profile == FeedForwardProfile::DenseVlText
+            && matches!(suffix, "rope.dimension_sections" | "n_deepstack_layers"))
         || (profile == FeedForwardProfile::Routed
             && matches!(
                 suffix,
@@ -442,9 +542,10 @@ struct Layer {
 /// Located Qwen execution core.
 ///
 /// [`Qwen3Moe::load`] remains a strict routed-`qwen3moe` API. [`QwenModel`] also uses
-/// this representation internally after its separate dense-`qwen3` profile bind.
+/// this representation internally after binding either of its dense profiles.
 #[derive(Debug)]
 pub struct Qwen3Moe {
+    architecture: QwenArchitecture,
     checkpoint_id: CheckpointId,
     /// Shapes and hyperparameters.
     cfg: Config,
@@ -464,7 +565,7 @@ pub struct Qwen3Moe {
 ///
 /// Dispatch is driven only by `general.architecture`. Each branch then validates its
 /// own metadata whitelist and exact tensor manifest; related names such as `qwen35`,
-/// `qwen35moe`, and `qwen3next` are not aliases for either implemented architecture.
+/// `qwen35moe`, and `qwen3next` are not aliases for any implemented architecture.
 #[derive(Debug)]
 pub struct QwenModel {
     architecture: QwenArchitecture,
@@ -474,29 +575,32 @@ pub struct QwenModel {
 impl QwenModel {
     /// Bind the exact architecture declared by a GGUF checkpoint.
     pub fn load(gguf: &Gguf) -> Result<Self> {
-        let architecture = match gguf
+        let profile = match gguf
             .arch()
             .context("checkpoint has no general.architecture")?
         {
-            "qwen3" => QwenArchitecture::Qwen3,
-            "qwen3moe" => QwenArchitecture::Qwen3Moe,
+            "qwen3" => FeedForwardProfile::Dense,
+            "qwen3vl" => FeedForwardProfile::DenseVlText,
+            "qwen3moe" => FeedForwardProfile::Routed,
             other => bail!(
-                "unsupported GGUF architecture {other:?}; implemented architectures are qwen3 and qwen3moe"
+                "unsupported GGUF architecture {other:?}; implemented architectures are qwen3, qwen3vl (text only) and qwen3moe"
             ),
         };
-        let profile = match architecture {
-            QwenArchitecture::Qwen3 => FeedForwardProfile::Dense,
-            QwenArchitecture::Qwen3Moe => FeedForwardProfile::Routed,
-        };
+        let core = Qwen3Moe::load_profile(gguf, profile)?;
         Ok(Self {
-            architecture,
-            core: Qwen3Moe::load_profile(gguf, profile)?,
+            architecture: core.architecture,
+            core,
         })
     }
 
     /// Architecture selected from the checkpoint's exact GGUF tag.
     pub const fn architecture(&self) -> QwenArchitecture {
         self.architecture
+    }
+
+    /// Refuse visual inputs to the text-only profile before preparing weights.
+    pub fn validate_text_tokens(&self, tokens: &[u32]) -> Result<()> {
+        self.core.validate_text_tokens(tokens)
     }
 
     /// Validated, immutable model configuration.
@@ -542,6 +646,10 @@ impl QwenModel {
 }
 
 impl Qwen3Moe {
+    fn validate_text_tokens(&self, tokens: &[u32]) -> Result<()> {
+        self.architecture.validate_text_tokens(tokens)
+    }
+
     /// Validated, immutable model configuration.
     pub fn config(&self) -> &Config {
         &self.cfg
@@ -812,7 +920,7 @@ impl Qwen3Moe {
         let required_tensors = cfg
             .n_layers
             .checked_mul(match profile {
-                FeedForwardProfile::Dense => 11,
+                FeedForwardProfile::Dense | FeedForwardProfile::DenseVlText => 11,
                 FeedForwardProfile::Routed => 12,
             })
             .and_then(|count| count.checked_add(2))
@@ -919,7 +1027,7 @@ impl Qwen3Moe {
         for l in 0..cfg.n_layers {
             let p = |s: &str| format!("blk.{l}.{s}");
             let ffn = match profile {
-                FeedForwardProfile::Dense => FeedForward::Dense {
+                FeedForwardProfile::Dense | FeedForwardProfile::DenseVlText => FeedForward::Dense {
                     gate: bind(&p("ffn_gate.weight"), cfg.expert_ff, d)?,
                     up: bind(&p("ffn_up.weight"), cfg.expert_ff, d)?,
                     down: bind(&p("ffn_down.weight"), d, cfg.expert_ff)?,
@@ -955,6 +1063,11 @@ impl Qwen3Moe {
         };
 
         Ok(Qwen3Moe {
+            architecture: match profile {
+                FeedForwardProfile::Dense => QwenArchitecture::Qwen3,
+                FeedForwardProfile::DenseVlText => QwenArchitecture::Qwen3VlText,
+                FeedForwardProfile::Routed => QwenArchitecture::Qwen3Moe,
+            },
             checkpoint_id: gguf.checkpoint_id(),
             embed,
             out_norm: bind("output_norm.weight", 1, d)?,
@@ -1097,7 +1210,7 @@ fn supports_tensor_name(name: &str, n_layers: usize, profile: FeedForwardProfile
     );
     common
         || match profile {
-            FeedForwardProfile::Dense => {
+            FeedForwardProfile::Dense | FeedForwardProfile::DenseVlText => {
                 matches!(
                     suffix,
                     "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight"
@@ -1188,6 +1301,152 @@ mod tests {
                 "{unsupported} must be refused until its semantics are implemented"
             );
         }
+    }
+
+    #[test]
+    fn qwen3vl_text_has_its_own_metadata_and_dense_tensor_manifest() {
+        let vl = FeedForwardProfile::DenseVlText;
+        assert_eq!(vl.architecture(), "qwen3vl");
+        for key in ["rope.dimension_sections", "n_deepstack_layers"] {
+            assert!(supports_arch_metadata(key, vl));
+            assert!(!supports_arch_metadata(key, FeedForwardProfile::Dense));
+            assert!(!supports_arch_metadata(key, FeedForwardProfile::Routed));
+        }
+        for key in [
+            "expert_count",
+            "rope.scaling.type",
+            "vision.embedding_length",
+        ] {
+            assert!(!supports_arch_metadata(key, vl));
+        }
+        for name in [
+            "blk.0.ffn_gate.weight",
+            "blk.1.attn_q_norm.weight",
+            "output.weight",
+        ] {
+            assert!(supports_tensor_name(name, 3, vl));
+        }
+        for name in [
+            "blk.0.ffn_gate_exps.weight",
+            "blk.1.attn_k.bias",
+            "v.patch_embd.weight",
+        ] {
+            assert!(!supports_tensor_name(name, 3, vl));
+        }
+    }
+
+    #[test]
+    fn qwen3vl_rejects_unsupported_rotary_and_deepstack_geometry() {
+        let mut cfg = Config {
+            n_layers: 3,
+            dim: 256,
+            n_heads: 2,
+            n_kv_heads: 1,
+            head_dim: 128,
+            value_head_dim: 128,
+            n_experts: 0,
+            n_experts_used: 0,
+            expert_ff: 512,
+            shared_expert_ff: 0,
+            vocab: 151936,
+            eps: 1e-6,
+            rope_base: 5e6,
+            context: 512,
+        };
+        let sections = Value::Arr(vec![Value::I(24), Value::U(20), Value::U(20), Value::U(0)]);
+        assert!(validate_vl_geometry(&cfg, Some(&sections), 3).is_ok());
+        for bad in [
+            Value::U(64),
+            Value::Arr(vec![Value::U(24), Value::U(20), Value::U(20)]),
+            Value::Arr(vec![Value::U(24), Value::U(19), Value::U(21), Value::U(0)]),
+            Value::Arr(vec![
+                Value::U(24),
+                Value::F(20.0),
+                Value::U(20),
+                Value::U(0),
+            ]),
+        ] {
+            assert!(validate_vl_geometry(&cfg, Some(&bad), 3).is_err());
+        }
+        assert!(validate_vl_geometry(&cfg, None, 3).is_err());
+        assert!(validate_vl_geometry(&cfg, Some(&sections), 0).is_err());
+        assert!(validate_vl_geometry(&cfg, Some(&sections), 4).is_err());
+        assert!(validate_vl_geometry(&cfg, Some(&sections), usize::MAX).is_err());
+        cfg.n_layers = 2;
+        assert!(validate_vl_geometry(&cfg, Some(&sections), 3).is_err());
+        cfg.n_layers = 3;
+        cfg.n_heads = usize::MAX;
+        assert!(validate_vl_geometry(&cfg, Some(&sections), 3).is_err());
+        cfg.n_heads = 4;
+        cfg.head_dim = 64;
+        assert!(validate_vl_geometry(&cfg, Some(&sections), 3).is_err());
+    }
+
+    #[test]
+    fn qwen3vl_refuses_media_ids_and_mismatched_tokenizer_slots() {
+        let mut names = VISION_CONTROLS.map(|name| Value::Str(name.to_owned()));
+        let mut kinds = vec![Value::I(3); names.len()];
+        assert!(validate_vl_controls(&names, &kinds).is_ok());
+        kinds[2] = Value::U(4);
+        assert!(validate_vl_controls(&names, &kinds).is_ok());
+        kinds[2] = Value::I(1);
+        assert!(validate_vl_controls(&names, &kinds).is_err());
+        kinds[2] = Value::I(3);
+        names.swap(3, 4);
+        assert!(validate_vl_controls(&names, &kinds).is_err());
+        let vl = QwenArchitecture::Qwen3VlText;
+        assert!(vl.validate_text_tokens(&[151_651, 151_657]).is_ok());
+        for id in 151_652..=151_656 {
+            let prompt = [9707, id, 0];
+            assert!(vl.validate_text_tokens(&prompt).is_err());
+            for other in [QwenArchitecture::Qwen3, QwenArchitecture::Qwen3Moe] {
+                assert!(other.validate_text_tokens(&prompt).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires BEHOLDD_QWEN3_VL_MODEL pointing to Qwen3-VL-8B-Instruct GGUF"]
+    fn real_qwen3vl_text_manifest_and_controls() -> Result<()> {
+        let path = std::env::var_os("BEHOLDD_QWEN3_VL_MODEL")
+            .context("set BEHOLDD_QWEN3_VL_MODEL to the Qwen3-VL-8B-Instruct GGUF")?;
+        let checkpoint = Gguf::open(std::path::PathBuf::from(path))?;
+        let model = QwenModel::load(&checkpoint)?;
+        model.validate_device(&beholdd_backend::cpu::Cpu::new())?;
+        assert_eq!(model.architecture(), QwenArchitecture::Qwen3VlText);
+        assert_eq!(checkpoint.len(), 399);
+        let cfg = model.config();
+        assert_eq!(
+            (cfg.n_layers(), cfg.dim(), cfg.feed_forward_length()),
+            (36, 4096, 12288)
+        );
+        assert_eq!(
+            (cfg.n_heads(), cfg.n_kv_heads(), cfg.head_dim()),
+            (32, 8, 128)
+        );
+        assert_eq!(cfg.vocab(), 151936);
+        let tokenizer = crate::Qwen2Tokenizer::from_gguf(&checkpoint)?;
+        assert_eq!(tokenizer.eos_token_id(), 151645);
+        assert!(!tokenizer.adds_bos_token());
+        let hello = tokenizer.encode("Hello", true)?;
+        assert_eq!(hello, [9707]);
+        model.validate_text_tokens(&hello)?;
+        for (index, control) in VISION_CONTROLS.iter().enumerate() {
+            let ids = tokenizer.encode(control, true)?;
+            assert_eq!(ids, [VISION_START + index as u32]);
+            assert!(model.validate_text_tokens(&ids).is_err());
+        }
+        // Shared CPU arithmetic must not admit this checkpoint to the bounded
+        // Qwen3 HAG graph, even for an otherwise valid short context.
+        let failure = model
+            .dense_model_plan_on_demand(8, 256)
+            .err()
+            .context("qwen3vl unexpectedly accepted as a dense HAG checkpoint")?;
+        assert!(failure.to_string().contains("exact qwen3 architecture"));
+        assert!(model.dense_attention_plan(0).is_err());
+        assert!(model.dense_ffn_plan(0).is_err());
+        assert!(model.vocabulary_plan(256).is_err());
+        Ok(())
     }
 
     #[test]
