@@ -1,8 +1,9 @@
 //! Bounded packed-row streaming into an explicitly supplied execution device.
 //!
-//! Plans retain only a locator and scalar geometry. One exact packed tile is read,
-//! uploaded, recorded and fenced at a time; every tile handle is dropped before
-//! the next read. Activations remain in caller-owned tensor views. This module
+//! Plans retain only a locator and scalar geometry. Streaming retires the handles
+//! for each tile before the next read. An optional prepared prefix can retain
+//! explicitly budgeted tiles across calls without retaining their source slices.
+//! Activations remain in caller-owned tensor views. This module
 //! neither selects a backend nor falls back to host arithmetic, and does not
 //! establish complete-model or serving support.
 //!
@@ -25,6 +26,9 @@ use beholdd_format::{GgmlType, GgufTensor, WeightLocator, WeightRange};
 use beholdd_memory::{WeightAccess, WeightSource};
 
 use super::weights::ReadLimits;
+
+mod pinned;
+pub(crate) use pinned::PinnedRows;
 
 /// Observable progress, retained by the caller even when an operation fails.
 ///
@@ -312,6 +316,34 @@ impl PackedRowPlan {
         chunk_stats: &mut ChunkStreamStats,
         control: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
+        self.execute_chunk(
+            device,
+            source,
+            rows,
+            &[],
+            inputs,
+            outputs,
+            mode,
+            stats,
+            chunk_stats,
+            control,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_chunk(
+        &self,
+        device: &dyn ExecutionDevice,
+        source: &dyn WeightSource,
+        rows: Range<usize>,
+        pinned: &[PreparedWeight],
+        inputs: &[F32TensorView],
+        outputs: &[F32TensorView],
+        mode: LinearMode,
+        stats: &mut StreamStats,
+        chunk_stats: &mut ChunkStreamStats,
+        control: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
         let size = PrefillChunkSize::new(inputs.len())?;
         ensure!(
             outputs.len() == size.tokens(),
@@ -361,6 +393,7 @@ impl PackedRowPlan {
             source,
             rows,
             size,
+            pinned,
             &mut executor,
             stats,
             chunk_stats,
@@ -459,41 +492,71 @@ impl PackedRowPlan {
         Ok(())
     }
 
+    // Both eager preparation and the streamed suffix read exactly one tile
+    // at a time and report actual I/O, including malformed source responses.
+    fn upload_chunk_tile<T>(
+        &self,
+        source: &dyn WeightSource,
+        rows: Range<usize>,
+        stats: &mut StreamStats,
+        control: &mut dyn FnMut() -> Result<()>,
+        upload: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        let range = self.row_range(rows)?;
+        control().context("checking chunk control before read")?;
+        stats.read_attempts = added(stats.read_attempts, 1, "read")?;
+        let resident = source.load_range(&range, WeightAccess::Cyclic)?;
+        let actual = resident.bytes().len();
+        stats.returned_read_bytes = added(stats.returned_read_bytes, actual, "returned bytes")?;
+        stats.peak_read_bytes = stats.peak_read_bytes.max(u64::try_from(actual)?);
+        ensure!(
+            u64::try_from(actual)? == range.nbytes(),
+            "source returned an incorrect streamed tile span"
+        );
+        control().context("checking chunk control before upload")?;
+        let uploaded = added(stats.uploaded_bytes, actual, "uploaded bytes")?;
+        let encoded = upload(resident.bytes())?;
+        stats.uploaded_bytes = uploaded;
+        Ok(encoded)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn run_chunk_tiles(
+    fn run_chunk_tiles<E: TileExecutor>(
         &self,
         source: &dyn WeightSource,
         rows: Range<usize>,
         size: PrefillChunkSize,
-        executor: &mut impl TileExecutor,
+        pinned: &[E::Prepared],
+        executor: &mut E,
         stats: &mut StreamStats,
         chunk_stats: &mut ChunkStreamStats,
         control: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
-        for first in (rows.start..rows.end).step_by(self.tile_rows) {
+        for (index, first) in (rows.start..rows.end).step_by(self.tile_rows).enumerate() {
             let count = self.tile_rows.min(rows.end - first);
-            let range = self.row_range(first..first + count)?;
-            control().context("checking chunk control before read")?;
-            stats.read_attempts = added(stats.read_attempts, 1, "read")?;
-            let resident = source.load_range(&range, WeightAccess::Cyclic)?;
-            let actual = resident.bytes().len();
-            stats.returned_read_bytes = added(stats.returned_read_bytes, actual, "returned bytes")?;
-            stats.peak_read_bytes = stats.peak_read_bytes.max(u64::try_from(actual)?);
-            ensure!(
-                u64::try_from(actual)? == range.nbytes(),
-                "source returned an incorrect streamed tile span"
-            );
-            control().context("checking chunk control before upload")?;
-            let uploaded = added(stats.uploaded_bytes, actual, "uploaded bytes")?;
-            let encoded = executor.upload(resident.bytes(), count)?;
-            stats.uploaded_bytes = uploaded;
-            drop(resident);
-            let prepared = executor.prepare(&encoded)?;
+            // Only an uncached tile owns transient device handles. Both cases
+            // use identical commands, row offsets, fences and cancellation.
+            let streamed = if index < pinned.len() {
+                None
+            } else {
+                let encoded = self.upload_chunk_tile(
+                    source,
+                    first..first + count,
+                    stats,
+                    control,
+                    |bytes| executor.upload(bytes, count),
+                )?;
+                Some((executor.prepare(&encoded)?, encoded))
+            };
+            let prepared = match &streamed {
+                Some((weight, _)) => weight,
+                None => &pinned[index],
+            };
             let completed = added(stats.completed_tiles, 1, "completed tile")?;
             for application in 0..size.tokens() {
                 control().context("checking chunk control before application")?;
                 let recording = executor.record_application(
-                    &prepared,
+                    prepared,
                     first - rows.start,
                     count,
                     application,
@@ -518,8 +581,7 @@ impl PackedRowPlan {
                 control()
                     .context("checking chunk control after application fence and retirement")?;
             }
-            drop(prepared);
-            drop(encoded);
+            drop(streamed);
             control().context("checking chunk control after tile retirement")?;
         }
         Ok(())
@@ -680,6 +742,7 @@ impl TileExecutor for ChunkDeviceTiles<'_> {
 
 #[cfg(test)]
 mod tests {
+    mod pinned;
     use super::*;
     use beholdd_backend::execution::CpuExecutionDevice;
     use beholdd_format::{CheckpointId, Gguf};
@@ -1335,6 +1398,7 @@ mod tests {
             &source,
             0..5,
             PrefillChunkSize::new(4)?,
+            &[],
             &mut executor,
             &mut stats,
             &mut chunks,
@@ -1374,6 +1438,7 @@ mod tests {
                 &source,
                 0..5,
                 PrefillChunkSize::new(2)?,
+                &[],
                 &mut executor,
                 &mut stats,
                 &mut chunks,
@@ -1417,6 +1482,7 @@ mod tests {
                     &source,
                     0..5,
                     PrefillChunkSize::new(4)?,
+                    &[],
                     &mut executor,
                     &mut stats,
                     &mut chunks,
