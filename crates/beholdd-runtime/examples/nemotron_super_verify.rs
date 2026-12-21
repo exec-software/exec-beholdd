@@ -1,14 +1,19 @@
-//! Offline N0 integrity check for the pinned Nemotron 3 Super Q4_K_M split.
-//! This example does not parse GGUF or register an architecture.
+//! Offline integrity, metadata binding and numeric trace capture for the pinned
+//! Nemotron 3 Super Q4_K_M split. No mode registers a serving architecture.
 
+#[path = "nemotron_super_verify/capture.rs"]
+mod capture;
+
+use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use beholdd_format::gguf::open_regular_file;
+use beholdd_format::{gguf::open_regular_file, Gguf};
 use beholdd_memory::require_safe_checkpoint_storage;
+use beholdd_model::{nemotron_super::SuperModel, Qwen2Tokenizer};
 use sha2::{Digest, Sha256};
 
 const REVISION: &str = "16410500b9bdc62081c34cc2dff52471e001f970";
@@ -37,11 +42,59 @@ struct Shard {
     sha256: &'static str,
 }
 
+const USAGE: &str =
+    "usage: nemotron_super_verify DIR | --bind DIR | --trace DIR NEW_CAPTURE STEPS ID [ID ...]";
+
+enum Mode {
+    Verify,
+    Bind,
+    Trace {
+        destination: PathBuf,
+        steps: usize,
+        prompt: Vec<u32>,
+    },
+}
+
+fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<(PathBuf, Mode)> {
+    let first = args.next().context(USAGE)?;
+    let (dir, mode) = if first == "--trace" {
+        let dir = args.next().context(USAGE)?;
+        let destination = PathBuf::from(args.next().context(USAGE)?);
+        let steps: usize = args
+            .next()
+            .context(USAGE)?
+            .to_str()
+            .context(USAGE)?
+            .parse()?;
+        ensure!((1..=4).contains(&steps), "expected 1..=4 decode steps");
+        let mut prompt = Vec::new();
+        for arg in args.by_ref() {
+            ensure!(prompt.len() < 16, "expected at most 16 input IDs");
+            let id: u32 = arg.to_str().context(USAGE)?.parse()?;
+            ensure!(id < 131_072, "invalid Super token ID {id}");
+            prompt.push(id);
+        }
+        ensure!(!prompt.is_empty(), "expected at least one input ID");
+        (
+            dir,
+            Mode::Trace {
+                destination,
+                steps,
+                prompt,
+            },
+        )
+    } else if first == "--bind" {
+        (args.next().context(USAGE)?, Mode::Bind)
+    } else {
+        ensure!(!first.as_encoded_bytes().starts_with(b"--"), "{USAGE}");
+        (first, Mode::Verify)
+    };
+    ensure!(args.next().is_none(), "{USAGE}");
+    Ok((dir.into(), mode))
+}
+
 fn main() -> Result<()> {
-    let usage = "usage: nemotron_super_verify <dedicated-local-shard-directory>";
-    let mut args = std::env::args_os().skip(1);
-    let dir = PathBuf::from(args.next().context(usage)?);
-    ensure!(args.next().is_none(), "{usage}");
+    let (dir, mode) = arguments(std::env::args_os().skip(1))?;
 
     // Refuse unsuitable storage before walking the directory. Bind the second
     // check to the actual files we will hash, including per-file bind mounts.
@@ -52,7 +105,29 @@ fn main() -> Result<()> {
         .iter()
         .map(|s| PathBuf::from(format!("/proc/self/fd/{}", s.file.as_raw_fd())));
     require_safe_checkpoint_storage(handles)?;
+    if let Mode::Trace { destination, .. } = &mode {
+        capture::check_destination(&dir, destination)?;
+    }
     staged.verify_contents()?;
+
+    if !matches!(&mode, Mode::Verify) {
+        capture::admit(0)?;
+        let checkpoint = staged.open_checkpoint()?;
+        let model = SuperModel::load(&checkpoint)?;
+        check_tokenizer(&checkpoint)?;
+        capture::admit(0)?;
+        staged.check_source(&checkpoint)?;
+        if let Mode::Trace {
+            destination,
+            steps,
+            prompt,
+        } = mode
+        {
+            capture::run(&staged, &checkpoint, &model, &destination, steps, &prompt)?;
+        } else {
+            println!("Bound 763 Super tensors and validated the Pixtral tokenizer");
+        }
+    }
 
     println!(
         "Verified Nemotron 3 Super Q4_K_M revision {REVISION} in {}",
@@ -64,6 +139,23 @@ fn main() -> Result<()> {
     println!(
         "Total: {} bytes",
         SHARDS.iter().map(|s| s.bytes).sum::<u64>()
+    );
+    Ok(())
+}
+
+fn check_tokenizer(checkpoint: &Gguf) -> Result<()> {
+    let tokenizer = Qwen2Tokenizer::from_gguf(checkpoint)?;
+    ensure!(
+        tokenizer.pretokenizer() == "pixtral"
+            && tokenizer.vocab_len() == 131_072
+            && tokenizer.bos_token_id() == Some(1)
+            && tokenizer.eos_token_id() == 11
+            && tokenizer.padding_token_id() == Some(11)
+            && !tokenizer.adds_bos_token()
+            && !tokenizer.adds_eos_token()
+            && tokenizer.encode("<|im_start|><think></think><|im_end|></s>", true)?
+                == [10, 12, 13, 11, 2],
+        "Super tokenizer policy or control IDs changed"
     );
     Ok(())
 }
@@ -185,6 +277,40 @@ impl<'a> Staged<'a> {
         Ok(())
     }
 
+    fn check_handle(&self, i: usize, path: &Path, metadata: &Metadata) -> Result<()> {
+        let expected = self.files.get(i).context("unexpected GGUF shard index")?;
+        ensure!(
+            path == self.dir.join(expected.spec.name)
+                && metadata.is_file()
+                && Stamp::from(metadata.clone()) == expected.stamp,
+            "GGUF handle differs from verified shard {}",
+            expected.spec.name
+        );
+        Ok(())
+    }
+
+    fn open_checkpoint(&self) -> Result<Gguf> {
+        self.unchanged()?;
+        let checkpoint =
+            Gguf::open_checked(self.dir.join(self.manifest[0].name), |i, path, metadata| {
+                self.check_handle(i, path, metadata)
+            })?;
+        self.check_source(&checkpoint)?;
+        Ok(checkpoint)
+    }
+
+    fn check_source(&self, checkpoint: &Gguf) -> Result<()> {
+        ensure!(
+            checkpoint.shards().len() == self.files.len(),
+            "changed GGUF split count"
+        );
+        for (i, path) in checkpoint.shards().iter().enumerate() {
+            self.check_handle(i, path, &checkpoint.shard_metadata(i)?)?;
+        }
+        check_names(self.dir, self.manifest)?;
+        self.unchanged()
+    }
+
     fn verify_contents(&self) -> Result<()> {
         self.unchanged()?;
         let mut scratch = vec![0_u8; 1024 * 1024];
@@ -269,6 +395,50 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn bounded_modes_and_numeric_ids() {
+        let parse = |s: &str| arguments(s.split_whitespace().map(OsString::from));
+        assert!(matches!(parse("stage"), Ok((_, Mode::Verify))));
+        assert!(matches!(parse("--bind stage"), Ok((_, Mode::Bind))));
+        assert!(matches!(
+            parse("--trace stage out 4 0 131071"),
+            Ok((_, Mode::Trace { .. }))
+        ));
+        for bad in [
+            "--bind",
+            "--bind stage extra",
+            "--allow-unsafe-storage",
+            "--trace stage out 1",
+            "--trace stage out 0 1",
+            "--trace stage out 5 1",
+            "--trace stage out 1 131072",
+            "--trace stage out 1 -1",
+            "--trace stage out 1 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn checked_reopen_requires_the_hashed_file_at_the_expected_index() -> Result<()> {
+        let f = Fixture::new()?;
+        let staged = Staged::open(&f.0, &SMALL)?;
+        staged.verify_contents()?;
+        let name = f.shard(0);
+        let metadata = fs::metadata(&name)?;
+        staged.check_handle(0, &name, &metadata)?;
+        assert!(staged.check_handle(1, &name, &metadata).is_err());
+        assert!(staged
+            .check_handle(0, &name, &fs::metadata(f.shard(1))?)
+            .is_err());
+        fs::remove_file(&name)?;
+        fs::write(&name, b"abc")?;
+        assert!(staged
+            .check_handle(0, &name, &fs::metadata(&name)?)
+            .is_err());
+        Ok(())
     }
 
     #[test]
