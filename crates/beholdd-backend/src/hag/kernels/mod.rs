@@ -161,8 +161,10 @@ pub(crate) fn qwen35_program_bytes() -> [Vec<u8>; QWEN35_PROGRAM_COUNT] {
 
 /// Qwen3-VL language projections. Slots 2..=9 retain dense operator semantics.
 /// Slot 10 decodes only Q4_K embeddings. Slots 11 and 12 are exclusive to
-/// this profile and replace no program used by another queue.
-pub(crate) fn qwen3vl_program_bytes() -> [Vec<u8>; 13] {
+/// this profile. Slot 13 shares only the Qwen35 finite-status scan.
+pub(crate) const QWEN3VL_PROGRAM_COUNT: usize = 14;
+
+pub(crate) fn qwen3vl_program_bytes() -> [Vec<u8>; QWEN3VL_PROGRAM_COUNT] {
     use kquant::KQuantKind;
     [
         KQuantKind::Q4K.matvec_bytes(),
@@ -178,6 +180,7 @@ pub(crate) fn qwen3vl_program_bytes() -> [Vec<u8>; 13] {
         KQuantKind::Q4K.row_decode_bytes(),
         kquant::q5_program(),
         kquant::iq4_program(),
+        qwen35_state::finite_check_bytes(),
     ]
 }
 

@@ -1,8 +1,7 @@
-//! SOURCE-ONLY future child module of `native_execution`; not integrated.
-//! Native finite refusal for an explicitly supplied immutable program17 library.
-//! Each check reads only64 raw status words after the native fence. No activation
+//! Native finite validation using the selected probe's immutable shader slot.
+//! Each check reads only 64 raw status words after the native fence. No activation
 //! readback, arithmetic emulation, fallback, or serving capability is implied.
-//! Each attempt also writes256B of pending status before submission, so a skipped
+//! Each attempt also writes 256 bytes of pending status before submission, so a skipped
 //! or early-returned dispatch cannot reuse success from an earlier check.
 //! The caller serializes its input/queue for the whole check. This owner exposes
 //! no private packet views, and cannot recover or bypass a poisoned device.
@@ -33,9 +32,9 @@ fn require(condition: bool, message: &str) -> Result<(), ExecutionError> {
 /// Checker-local successful control-transfer and acceptance counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NativeFiniteStats {
-    /// Packet zeroing276B, four guard writes16B, initial pending status256B.
+    /// Packet zeroing (276 bytes), four guards (16 bytes), initial status (256 bytes).
     pub initialization_write_bytes: u64,
-    /// Successful256B pending-status writes before dispatch, excluding initialization.
+    /// Successful 256-byte pending-status writes before dispatch, excluding initialization.
     pub pending_writes: u64,
     /// Bytes in successful per-check pending writes, including cancelled attempts.
     pub pending_write_bytes: u64,
@@ -51,32 +50,18 @@ pub struct NativeFiniteStats {
 /// Larger inputs must be split explicitly by the caller into bounded views.
 pub struct NativeFiniteCheck {
     device: NativeExecutionDevice,
+    program: usize,
     packet: F32Tensor,
     stats: NativeFiniteStats,
 }
 
 impl NativeFiniteCheck {
-    /// Reject missing future program17, incompatible profiles or arena shortage
-    /// before allocation/upload. The real library count is never caller-supplied.
+    /// Reject unsupported libraries or insufficient arena space before allocation
+    /// or upload. The program slot is bound to this checker's immutable queue.
     pub fn new(device: &NativeExecutionDevice) -> Result<Self, ExecutionError> {
-        // The constant is the return-array length of qwen35_program_bytes().
-        // create checks the profile before evaluating it; no library vectors
-        // need to be materialized for this metadata-only admission.
-        Self::create(device, || kernels::QWEN35_PROGRAM_COUNT)
-    }
-
-    fn create(
-        device: &NativeExecutionDevice,
-        program_count: impl FnOnce() -> usize,
-    ) -> Result<Self, ExecutionError> {
-        require(
-            device.profile() == NativeExecutionProfile::Qwen35Probe,
-            "native finite check requires the explicit Qwen35Probe profile",
-        )?;
-        require(
-            program_count() > 17,
-            "native finite check requires immutable program17",
-        )?;
+        let program = device.profile().finite_program().ok_or_else(|| {
+            ExecutionError::Shape("native probe library has no finite-status shader".into())
+        })?;
         require(
             NATIVE_FINITE_PACKET_BYTES <= device.inner.config.tensor_capacity_bytes,
             "native finite packet exceeds tensor arena capacity",
@@ -99,13 +84,14 @@ impl NativeFiniteCheck {
             )?;
         }
         // Deliberately not zero initially: accidental checking without a complete
-        // valid dispatch must refuse. Every valid shader run rewrites all64 words.
+        // valid dispatch must refuse. Every valid shader run rewrites all 64 words.
         device.write_f32(
             &packet.view(STATUS_OFFSET as usize / 4, STATUS_WORDS)?,
             &PENDING_STATUSES,
         )?;
         Ok(Self {
             device: device.clone(),
+            program,
             packet,
             stats: NativeFiniteStats {
                 initialization_write_bytes: u64::from(
@@ -126,7 +112,7 @@ impl NativeFiniteCheck {
     fn record(&self, input: &F32TensorView) -> Result<RecordedBatch, ExecutionError> {
         require(
             (1..=NATIVE_FINITE_MAX_ELEMENTS).contains(&input.len()),
-            "native finite input must contain1..65536 elements",
+            "native finite input must contain 1..=65536 elements",
         )?;
         let (source, source_region) = self.device.tensor_region(input, "finite-check input")?;
         let packet_view = self.packet.full_view();
@@ -152,7 +138,7 @@ impl NativeFiniteCheck {
         let mut commands = Vec::new();
         commands.try_reserve_exact(1).map_err(backend)?;
         commands.push(NativeDispatch {
-            program: 17,
+            program: self.program,
             bindings: [source_region, dummy, status],
             scalars: [input.len() as u32, 1],
             groups: 1,
@@ -181,7 +167,7 @@ impl NativeFiniteCheck {
 
     /// Cancellation runs before the pending write, before submission, after its
     /// fence, before status read, and after valid statuses before acceptance.
-    /// A normal check writes256B and reads256B of control data, never activations.
+    /// A normal check writes and reads 256 bytes of control data each way.
     pub fn check_controlled(
         &mut self,
         input: &F32TensorView,
@@ -270,6 +256,7 @@ mod tests {
         Dispatch,
     }
     struct Evidence {
+        expected_program: Option<usize>,
         bytes: Vec<u8>,
         statuses: [u32; STATUS_WORDS],
         events: Vec<Event>,
@@ -333,7 +320,7 @@ mod tests {
             if state.fail_dispatch {
                 return Err(backend("injected dispatch failure"));
             }
-            assert_eq!(program, 17);
+            assert_eq!(Some(program), state.expected_program);
             assert_eq!(groups, 1);
             assert_eq!(scalars[1], 1);
             assert_eq!(bindings.map(|region| region.slot), [TENSORS; 3]);
@@ -359,6 +346,11 @@ mod tests {
         capacity: u32,
     ) -> (NativeExecutionDevice, Arc<Mutex<Evidence>>) {
         let evidence = Arc::new(Mutex::new(Evidence {
+            expected_program: match profile {
+                NativeExecutionProfile::DenseQwen3 => None,
+                NativeExecutionProfile::Qwen35Probe => Some(17),
+                NativeExecutionProfile::Qwen3VlProbe => Some(13),
+            },
             bytes: vec![0; capacity as usize],
             statuses: [0; STATUS_WORDS],
             events: Vec::new(),
@@ -382,25 +374,24 @@ mod tests {
         (device, evidence)
     }
     fn checker(device: &NativeExecutionDevice) -> NativeFiniteCheck {
-        NativeFiniteCheck::create(device, || 18).unwrap()
+        NativeFiniteCheck::new(device).unwrap()
     }
 
     #[test]
     fn admission_and_initial_packet_are_bounded_before_io() {
         let (dense, dense_events) = mock(NativeExecutionProfile::DenseQwen3, 512);
-        assert!(NativeFiniteCheck::create(&dense, || panic!("profile must refuse first")).is_err());
+        assert!(NativeFiniteCheck::new(&dense).is_err());
+        assert!(dense.prepare_finite_check().is_err());
         assert!(dense_events.lock().unwrap().events.is_empty());
-        let (device, evidence) = mock(NativeExecutionProfile::Qwen35Probe, 512);
-        for count in [0, 17] {
-            assert!(NativeFiniteCheck::create(&device, || count).is_err());
-        }
-        assert!(evidence.lock().unwrap().events.is_empty());
-        let (small, evidence) = mock(
+        for profile in [
             NativeExecutionProfile::Qwen35Probe,
-            NATIVE_FINITE_PACKET_BYTES - 4,
-        );
-        assert!(NativeFiniteCheck::create(&small, || 18).is_err());
-        assert!(evidence.lock().unwrap().events.is_empty());
+            NativeExecutionProfile::Qwen3VlProbe,
+        ] {
+            let (small, evidence) = mock(profile, NATIVE_FINITE_PACKET_BYTES - 4);
+            assert!(small.prepare_finite_check().is_err());
+            assert!(evidence.lock().unwrap().events.is_empty());
+        }
+        let (device, _) = mock(NativeExecutionProfile::Qwen35Probe, 512);
         let owner = checker(&device);
         assert_eq!(device.stats().unwrap().tensor_live_bytes, 276);
         assert_eq!(owner.stats().initialization_write_bytes, 548);
@@ -410,6 +401,67 @@ mod tests {
             [NATIVE_FINITE_GUARD.to_bits(); 4]
         );
         drop(owner);
+        assert_eq!(device.stats().unwrap().tensor_live_bytes, 0);
+    }
+
+    #[test]
+    fn vl_public_checker_uses_exact_arena_and_never_reuses_stale_status() {
+        // One private packet plus a tensor with a leading element outside the
+        // largest valid view. The mock supplies status words, never arithmetic.
+        const CAPACITY: u32 = 276 + 4 * 65_537;
+        let (device, evidence) = mock(NativeExecutionProfile::Qwen3VlProbe, CAPACITY);
+        let mut check = device.prepare_finite_check().unwrap();
+        let initialized = device.stats().unwrap();
+        assert_eq!(initialized.host_write_bytes, 548);
+        assert_eq!(initialized.tensor_live_bytes, 276);
+        let input = device.allocate_f32(65_537).unwrap();
+        let full = device.stats().unwrap();
+        assert_eq!(full.tensor_live_bytes, u64::from(CAPACITY));
+        assert_eq!(full.tensor_peak_bytes, full.tensor_live_bytes);
+        assert!(device.prepare_finite_check().is_err());
+        assert!(device
+            .check_finite(&mut check, &input.full_view(), &mut || Ok(()))
+            .is_err());
+        let (other, _) = mock(NativeExecutionProfile::Qwen35Probe, 512);
+        let mut foreign = other.prepare_finite_check().unwrap();
+        assert!(device
+            .check_finite(&mut foreign, &input.view(1, 1).unwrap(), &mut || Ok(()))
+            .is_err());
+        assert_eq!(device.stats().unwrap(), full);
+
+        evidence.lock().unwrap().skip_dispatch_at = Some(2);
+        for (index, len) in [12_288, 4096, 65_536].into_iter().enumerate() {
+            let view = input.view(1, len).unwrap();
+            let result = device.check_finite(&mut check, &view, &mut || Ok(()));
+            if index == 1 {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("status 0xffffffff"));
+            } else {
+                result.unwrap();
+            }
+            let attempts = index as u64 + 1;
+            assert_eq!(
+                device.stats().unwrap(),
+                NativeExecutionStats {
+                    dispatch_attempts: attempts,
+                    dispatch_count: attempts,
+                    logical_submissions: attempts,
+                    host_write_bytes: full.host_write_bytes + 256 * attempts,
+                    host_read_bytes: 256 * attempts,
+                    ..full
+                }
+            );
+            let state = evidence.lock().unwrap();
+            let (program, bindings, scalars, _) = &state.calls[index];
+            assert_eq!(*program, 13);
+            assert_eq!(*scalars, [len as u32, 1]);
+            assert_eq!(bindings.map(|region| region.offset), [280, 4, 16]);
+        }
+        drop(check);
+        assert_eq!(device.stats().unwrap().tensor_live_bytes, 4 * 65_537);
+        drop(input);
         assert_eq!(device.stats().unwrap().tensor_live_bytes, 0);
     }
 
@@ -595,7 +647,7 @@ mod tests {
         }
         let (device, evidence) = mock(NativeExecutionProfile::Qwen35Probe, 1024);
         evidence.lock().unwrap().fail_write = true;
-        assert!(NativeFiniteCheck::create(&device, || 18).is_err());
+        assert!(NativeFiniteCheck::new(&device).is_err());
         assert!(device.stats().unwrap().poisoned);
         assert_eq!(device.stats().unwrap().tensor_live_bytes, 276);
     }

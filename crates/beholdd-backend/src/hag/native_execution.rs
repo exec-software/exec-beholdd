@@ -18,6 +18,7 @@
 //! pointwise weight stage is sliced to the existing 4096-element multiply limit.
 //! The separate Qwen3-VL probe uses Q4_K/Q5_K/Q6_K/IQ4_XS linear programs
 //! and Q4_K row lookup. Its vector operations retain the dense 4096-element cap.
+//! Both probes can separately scan up to 65,536 resident F32 values for finiteness.
 //! Dispatches contain descriptors only; a deduplicated batch table retains ownership.
 //! Empty SwiGLU/RoPE are retained no-ops with no physical submission. Intermediate tensors stay
 //! resident: submit performs no adapter host data transfers. This is not an optimized
@@ -93,6 +94,17 @@ pub enum NativeExecutionProfile {
 }
 
 impl NativeExecutionProfile {
+    // Library counts are the actual program array lengths. Keep admission and
+    // recording on the same immutable slot without materializing the library.
+    fn finite_program(self) -> Option<usize> {
+        let (slot, count) = match self {
+            Self::DenseQwen3 => return None,
+            Self::Qwen35Probe => (17, kernels::QWEN35_PROGRAM_COUNT),
+            Self::Qwen3VlProbe => (13, kernels::QWEN3VL_PROGRAM_COUNT),
+        };
+        (slot < count).then_some(slot)
+    }
+
     /// Inspect finite-validation support before opening a queue or allocating its
     /// arenas. This reads immutable profile/library metadata only: no program
     /// vectors, queue lock, allocation, device access or other I/O is required.
@@ -101,11 +113,7 @@ impl NativeExecutionProfile {
     /// serving qualification. Preparation still validates the actual device and
     /// checker resources; this query does not certify a queue's current health.
     pub fn finite_check_spec(self) -> Option<FiniteCheckSpec> {
-        // The typed count is the array length of qwen35_program_bytes(), never a
-        // caller-supplied toggle. Do not materialize programs() just for metadata.
-        if self != Self::Qwen35Probe || kernels::QWEN35_PROGRAM_COUNT <= 17 {
-            return None;
-        }
+        self.finite_program()?;
         Some(FiniteCheckSpec {
             max_elements: finite::NATIVE_FINITE_MAX_ELEMENTS,
             resident_tensor_bytes: u64::from(finite::NATIVE_FINITE_PACKET_BYTES),
@@ -1796,7 +1804,7 @@ impl ExecutionDevice for NativeExecutionDevice {
     fn prepare_finite_check(&self) -> Result<FiniteCheck, ExecutionError> {
         if self.finite_check_spec().is_none() {
             return Err(backend(
-                "native finite validation requires Qwen35Probe with immutable program17; no fallback",
+                "native finite validation requires a probe library with a finite-status shader",
             ));
         }
         let check = finite::NativeFiniteCheck::new(self)?;
@@ -1815,7 +1823,7 @@ impl ExecutionDevice for NativeExecutionDevice {
             .require(input.owner(), "finite-check input")?;
         if self.finite_check_spec().is_none() {
             return Err(backend(
-                "native finite validation requires Qwen35Probe with immutable program17; no fallback",
+                "native finite validation requires a probe library with a finite-status shader",
             ));
         }
         let native = check
@@ -2027,15 +2035,13 @@ mod profile_tests {
     #[test]
     fn finite_profile_metadata_uses_real_library_without_opening_a_device() {
         assert_eq!(NativeExecutionProfile::DenseQwen3.finite_check_spec(), None);
-        assert_eq!(
-            NativeExecutionProfile::Qwen3VlProbe.finite_check_spec(),
-            None
-        );
-        let actual = NativeExecutionProfile::Qwen35Probe.finite_check_spec();
-        assert_eq!(actual.is_some(), kernels::QWEN35_PROGRAM_COUNT > 17);
-        if kernels::QWEN35_PROGRAM_COUNT > 17 {
+        for (profile, slot) in [
+            (NativeExecutionProfile::Qwen35Probe, 17),
+            (NativeExecutionProfile::Qwen3VlProbe, 13),
+        ] {
+            assert_eq!(profile.finite_program(), Some(slot));
             assert_eq!(
-                actual,
+                profile.finite_check_spec(),
                 Some(FiniteCheckSpec {
                     max_elements: 65_536,
                     resident_tensor_bytes: 276,
@@ -2047,8 +2053,6 @@ mod profile_tests {
                     status_read_bytes: 256,
                 })
             );
-        } else {
-            assert_eq!(actual, None);
         }
     }
 
@@ -2202,16 +2206,22 @@ mod profile_tests {
         let programs = Qwen3VlProbe.programs();
         let probe = Qwen35Probe.programs();
         let dense = DenseQwen3.programs();
-        assert_eq!(programs.len(), 13);
+        assert_eq!(programs.len(), 14);
         assert_eq!(&programs[0..2], &probe[0..2]);
         assert_eq!(&programs[2..10], &dense[2..10]);
         assert_eq!(programs[10], probe[10]);
         assert_eq!(programs[11].len(), 904);
         assert_eq!(programs[12].len(), 864);
-        for program in &programs[11..] {
+        for program in &programs[11..=12] {
             assert!(!dense.contains(program));
             assert!(!probe.contains(program));
         }
+        assert_eq!(programs[13], probe[17]);
+        assert_eq!(programs[13].len(), 540);
+        assert!(!dense.contains(&programs[13]));
+        assert!(!probe[12..17]
+            .iter()
+            .any(|program| programs.contains(program)));
         let refs: Vec<_> = programs.iter().map(Vec::as_slice).collect();
         assert_eq!(shader_library_bytes(&refs).unwrap(), 12_288);
         let config = NativeExecutionConfig {

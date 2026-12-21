@@ -61,7 +61,7 @@ to the recorded fixtures.
 
 ### Qwen3-VL language probe
 
-The explicit `Qwen3VlProbe` profile has its own 13-program library on Linux
+The explicit `Qwen3VlProbe` profile has its own 14-program library on Linux
 with `hag-native`. It has no serving registration. Slots 2 through 9 match
 the default dense library and keep its 4,096-element vector limit. The other
 slots are listed below. The shader library takes three pages (12,288 bytes).
@@ -74,10 +74,21 @@ The queue cost also includes a command page, three rounded arenas and guards.
 | 10 | Q4_K | One selected embedding row | 144 |
 | 11 | Q5_K | Matvec | 176 |
 | 12 | IQ4_XS | Matvec | 136 |
+| 13 | F32 | Finite-value check | — |
 
 Matvecs accept 1 through 4,096 rows. Width must be a multiple of 256
 between 256 and 17,408. Embedding lookup accepts only Q4_K through width
 4,096. No other profile can dispatch slots 11 or 12 with these meanings.
+
+Slot 13 uses the same 540-byte status shader as slot 17 in `Qwen35Probe`.
+Its entry starts at byte 11,008, so the library still fits in three pages.
+One wave scans a nonempty view of up to 65,536 resident F32 values. A reusable
+checker reserves 276 contiguous tensor bytes and writes 548 bytes during
+initialization. Each check writes 256 pending bytes, submits one dispatch,
+waits for the fence and reads 256 status bytes. All 64 words must be zero.
+The checker reads no activations back to the host and uses no auxiliary arena.
+It leaves the 4,096-element SwiGLU limit unchanged.
+
 The [development procedure](../../../../../docs/qwen3vl-hag-coverage.md)
 describes the pending numerical and hardware gates. Earlier results for
 the default profile leave the VL programs unqualified.
