@@ -73,12 +73,12 @@
       "sha256": "b1819fcf9902bac4b3e3923167c5bd7d91959d7ab36446f14d980857cf337f1e"
     },
     "src/linux/compute.rs": {
-      "bytes": 39403,
-      "sha256": "8702ff7eda1d59e0a1139c27d36eff675d60aaeb4174dbf942586e337b0c32be"
+      "bytes": 39418,
+      "sha256": "985dba24581569a9d867fdf29fd5b6090eb63e37e5e449bbc5a362d30fc24a73"
     },
     "src/linux/compute/packets.rs": {
-      "bytes": 18751,
-      "sha256": "da2f837b64dc250ae8619bcffddb86b87ed39db5993fe3dd488f7e52c7ff4050"
+      "bytes": 19075,
+      "sha256": "ba000ab7324cbabe5c4036285ba5070ece65fba8407bbad9e64b877671e87dac"
     },
     "src/linux/compute/tests.rs": {
       "bytes": 67231,
@@ -118,6 +118,6 @@
   "source": {
     "dirty": false,
     "repository": "https://github.com/exec-software/exec-hag",
-    "revision": "308ec5f2f82523dd87364bf1ed799b58098a48ff"
+    "revision": "f50b708eacf6c5b2ab0746929c72201cc000dd48"
   }
 }

@@ -63,7 +63,7 @@ pub struct KernelAbi {
     pub raw_descriptor: u32,
     /// Fixed workgroup dimensions (wave64).
     pub threads: [u32; 3],
-    /// Workgroups one dispatch under this ABI may launch.
+    /// Maximum total workgroups across all dispatches in one submission.
     ///
     /// Unlike the fields above this encodes no hardware register; it bounds
     /// how much work a single submission starts. It lives here because it is

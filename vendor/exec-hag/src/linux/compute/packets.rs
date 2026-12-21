@@ -246,6 +246,14 @@ mod tests {
                     )
                     .unwrap(),
                 );
+                // Check the X dimension independently of the single-row encoder.
+                assert_eq!(
+                    batch
+                        .windows(5)
+                        .filter(|p| *p == [0xc0031502, groups, 1, 1, 1])
+                        .count(),
+                    count
+                );
                 let mut expected = Vec::new();
                 for row in &rows[..count] {
                     let serial = decode(
