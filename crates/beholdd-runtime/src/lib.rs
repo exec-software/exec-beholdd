@@ -98,12 +98,14 @@ pub enum UnloadError {
 pub enum ModelCapabilities {
     /// Text completion through an already-rendered prompt, with no media input.
     CompletionOnly,
+    /// Text completion and single-image questions on a bound model pair.
+    CompletionAndVision,
     /// Dense vectors for one or more independent text inputs.
     EmbeddingOnly,
 }
 
 impl ModelCapabilities {
-    /// The capabilities of the current native text-only runtime.
+    /// The capabilities of a text-only model.
     pub const fn completion_only() -> Self {
         Self::CompletionOnly
     }
@@ -344,6 +346,23 @@ pub trait InferenceRuntime: Send + Sync {
         _control: &mut (dyn FnMut() -> Result<()> + Send),
     ) -> Result<Embeddings> {
         Err(EmbeddingError::WrongTask.into())
+    }
+
+    /// Whether to admit image data for validation. This never advertises a capability.
+    /// Pass None to check whether any configured model accepts image uploads.
+    fn vision_configured(&self, _model: Option<&str>) -> bool {
+        false
+    }
+
+    /// Answer one structured image question. Raw user text never supplies visual IDs.
+    /// Runtimes without a paired visual model reject the entire request.
+    fn generate_image_controlled(
+        &self,
+        _model: &str,
+        _request: vision::ImageQuestion,
+        _control: &mut (dyn FnMut() -> Result<()> + Send),
+    ) -> Result<Generation> {
+        Err(RequestError::UnsupportedMedia.into())
     }
 
     /// Explicit route for this ID, independent of process-wide capabilities and

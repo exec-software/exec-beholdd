@@ -79,6 +79,11 @@ impl RuntimeConfig {
             if model.path.is_relative() {
                 model.path = base.join(&model.path);
             }
+            if let Some(path) = &mut model.vision_projector_path {
+                if path.is_relative() {
+                    *path = base.join(&*path);
+                }
+            }
             if let Some(path) = model
                 .demiurge
                 .as_mut()
@@ -159,7 +164,10 @@ impl RuntimeConfig {
                 .filter_map(|m| m.metrics_path.as_ref()),
         );
         let journals: HashSet<_> = journals.collect();
-        let checkpoints = self.models.iter().map(|m| &m.path);
+        let checkpoints = self
+            .models
+            .iter()
+            .flat_map(|m| std::iter::once(&m.path).chain(m.vision_projector_path.iter()));
         #[cfg(feature = "managed-workers")]
         let checkpoints = checkpoints.chain(self.byte_models.iter().map(|m| &m.checkpoint));
         if checkpoints.into_iter().any(|p| journals.contains(p)) {
@@ -181,6 +189,19 @@ impl RuntimeConfig {
             model.validate_execution_backend().with_context(|| {
                 format!("validating execution backend for model {:?}", model.id)
             })?;
+            if model.vision_projector_path.is_some() {
+                let reserve = model
+                    .runtime_headroom_bytes
+                    .unwrap_or(self.runtime_headroom_bytes);
+                if reserve < crate::vision::HEADROOM
+                    || model
+                        .memory_budget_bytes
+                        .or(self.memory_budget_bytes)
+                        .is_none_or(|limit| limit <= reserve)
+                {
+                    bail!("vision requires at least 512 MiB of headroom and an explicit larger memory budget");
+                }
+            }
             if model.hag_qwen35.is_some()
                 && !model
                     .memory_budget_bytes
@@ -399,6 +420,9 @@ pub struct ModelConfig {
     pub id: String,
     /// First or only GGUF shard, or the single checkpoint for a Demiurge profile.
     pub path: PathBuf,
+    /// Optional paired visual encoder. A configured path alone grants no capabilities.
+    #[serde(default)]
+    pub vision_projector_path: Option<PathBuf>,
     /// Select the model task before opening checkpoint metadata.
     #[serde(default)]
     pub task: ModelTask,
@@ -456,6 +480,7 @@ impl ModelConfig {
         Self {
             id: id.into(),
             path: path.into(),
+            vision_projector_path: None,
             task: ModelTask::default(),
             demiurge: None,
             execution_backend: ExecutionBackend::default(),
@@ -484,6 +509,21 @@ impl ModelConfig {
     }
 
     fn validate_execution_backend(&self) -> Result<()> {
+        if let Some(path) = &self.vision_projector_path {
+            if path.as_os_str().is_empty() || path == &self.path {
+                bail!("vision_projector_path must name a separate projector");
+            }
+            if self.task != ModelTask::Completion
+                || self.execution_backend != ExecutionBackend::Cpu
+                || self.demiurge.is_some()
+                || self.weight_mode != WeightMode::Streaming
+                || self.fit_policy != FitPolicy::Exact
+                || self.cache_config()?.total_bytes() != 0
+                || self.near_miss_prefetch
+            {
+                bail!("vision requires CPU completion, exact streaming and no weight caches or prefetch");
+            }
+        }
         if let Some(profile) = &self.demiurge {
             profile.validate()?;
             if self.task != ModelTask::Completion
@@ -611,6 +651,37 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_vision_paths_resolve_together_and_require_a_complete_budget() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("beholdd-pair-config-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("pair.yaml");
+        std::fs::write(&path,"memory_budget_bytes: 1610612736\nruntime_headroom_bytes: 536870912\nmodels:\n  - id: pair\n    path: lang.gguf\n    vision_projector_path: vision/proj.gguf\n")?;
+        let config = RuntimeConfig::from_path(&path)?;
+        std::fs::remove_dir_all(&dir)?;
+        assert_eq!(config.models[0].path, dir.join("lang.gguf"));
+        assert_eq!(
+            config.models[0].vision_projector_path,
+            Some(dir.join("vision/proj.gguf"))
+        );
+        for case in 0..8 {
+            let mut bad = config.clone();
+            let m = &mut bad.models[0];
+            match case {
+                0 => m.vision_projector_path = Some(PathBuf::new()),
+                1 => m.vision_projector_path = Some(m.path.clone()),
+                2 => m.demand_cache_bytes = 1,
+                3 => m.weight_mode = WeightMode::Resident,
+                4 => m.execution_backend = ExecutionBackend::Hag,
+                5 => m.task = ModelTask::Embedding,
+                6 => bad.memory_budget_bytes = None,
+                _ => m.runtime_headroom_bytes = Some(1),
+            }
+            assert!(bad.validate().is_err(), "case {case}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn strict_yaml_applies_safe_defaults() {

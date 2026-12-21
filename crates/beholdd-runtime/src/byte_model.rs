@@ -207,6 +207,23 @@ impl InferenceRuntime for ConfiguredRuntime {
             .embed_controlled(model, inputs, dimensions, control)
     }
 
+    fn vision_configured(&self, model: Option<&str>) -> bool {
+        self.native.vision_configured(model)
+    }
+
+    fn generate_image_controlled(
+        &self,
+        model: &str,
+        request: crate::vision::ImageQuestion,
+        control: &mut (dyn FnMut() -> Result<()> + Send),
+    ) -> Result<Generation> {
+        if !self.vision_configured(Some(model)) {
+            return Err(crate::RequestError::UnsupportedMedia.into());
+        }
+        self.native
+            .generate_image_controlled(model, request, control)
+    }
+
     fn configured_backend(&self, model: &str) -> Option<&'static str> {
         if self.byte_model(model).is_some() {
             return Some("pytorch-cpu");

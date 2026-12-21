@@ -122,6 +122,27 @@ fn arguments(call: &super::AssistantToolCall) -> Result<Vec<(String, OrderedJson
     }
 }
 
+/// The Qwen3.6 template requires this query. OpenMythos has a fallback.
+pub(super) fn last_user_query(messages: &[ChatMessage]) -> Option<usize> {
+    messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, message)| {
+            let content = trim(
+                message
+                    .content
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
+            (message.role == Role::User
+                && !(content.starts_with("<tool_response>")
+                    && content.ends_with("</tool_response>")))
+            .then_some(index)
+        })
+}
+
 pub(crate) fn render(
     messages: &[ChatMessage],
     tools: &[ToolDefinition],
@@ -197,24 +218,7 @@ pub(crate) fn render(
         system.push(trim(message_text(message, true)?));
     }
     let system = system.join("\n");
-    let last_query = messages
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(index, message)| {
-            let content = trim(
-                message
-                    .content
-                    .as_ref()
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-            );
-            (message.role == Role::User
-                && !(content.starts_with("<tool_response>")
-                    && content.ends_with("</tool_response>")))
-            .then_some(index)
-        })
-        .unwrap_or(messages.len() - 1);
+    let last_query = last_user_query(messages).unwrap_or(messages.len() - 1);
     let mut prompt = String::new();
     if !tools.is_empty() {
         prompt.push_str(

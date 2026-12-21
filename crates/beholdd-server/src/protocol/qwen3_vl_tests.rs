@@ -176,3 +176,38 @@ fn real_qwen3_vl_template_selects_literal_history_and_json_only() -> anyhow::Res
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires BEHOLDD_QWEN36_MODEL metadata"]
+fn real_qwen36_text_chat_uses_checkpoint_turns_and_rejects_unsupported_options(
+) -> anyhow::Result<()> {
+    let file = beholdd_format::Gguf::open_single(std::env::var("BEHOLDD_QWEN36_MODEL")?)?;
+    let text = file.metadata()["tokenizer.chat_template"].as_str().unwrap();
+    let template = ChatTemplate::Checkpoint(Some(text.to_owned()));
+    let messages = turns(json!([
+        {"role": "system", "content": "  Be brief. "},
+        {"role": "user", "content": " Hello! "},
+    ]));
+    let (actual, dialect) = prepare_chat(&messages, &[], &template, None, None).unwrap();
+    assert_eq!(
+        actual,
+        concat!(
+            "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHello!<|im_end|>\n",
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        )
+    );
+    assert!(matches!(
+        dialect,
+        OutputDialect::OpenMythos { thinking: false }
+    ));
+    let (enabled, _) = prepare_chat(&messages, &[], &template, Some(true), None).unwrap();
+    assert!(enabled.ends_with("<|im_start|>assistant\n<think>\n"));
+    assert!(prepare_chat(&messages, &[definition()], &template, None, None).is_err());
+    assert!(prepare_chat(&messages, &[], &template, None, Some(true)).is_err());
+    let responses =
+        turns(json!([{"role": "user", "content":" <tool_response>result</tool_response> "}]));
+    assert!(prepare_chat(&responses, &[], &template, None, None).is_err());
+    let changed = ChatTemplate::Checkpoint(Some(format!("{text} ")));
+    assert!(prepare_chat(&messages, &[], &changed, None, None).is_err());
+    Ok(())
+}

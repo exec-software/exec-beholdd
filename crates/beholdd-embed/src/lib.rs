@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
+pub use beholdd_runtime::vision::{ImageError, ImageQuestion};
 pub use beholdd_runtime::{
     EmbeddingError, Embeddings, ExecutionLimits, FinishReason, GenerateRequest, Generation,
     InferenceRuntime, ModelCapabilities, ModelCompatibility, ModelInfo, ModelTask, NativeRuntime,
@@ -79,6 +80,25 @@ impl<R: InferenceRuntime + ?Sized> EmbeddedRuntime<R> {
     ) -> Result<Embeddings> {
         self.runtime
             .embed_controlled(model, inputs, dimensions, &mut || Ok(()))
+    }
+
+    /// Ask one question about an in-memory PNG or JPEG using a registered pair.
+    pub fn describe_image(&self, model: &str, request: ImageQuestion) -> Result<Generation> {
+        self.describe_image_controlled(model, request, || Ok(()))
+    }
+
+    /// Return an error from `control` to interrupt image decoding or inference.
+    pub fn describe_image_controlled<F>(
+        &self,
+        model: &str,
+        request: ImageQuestion,
+        mut control: F,
+    ) -> Result<Generation>
+    where
+        F: FnMut() -> Result<()> + Send,
+    {
+        self.runtime
+            .generate_image_controlled(model, request, &mut control)
     }
 
     /// Generate a complete response while discarding incremental text callbacks.
@@ -162,6 +182,39 @@ mod tests {
             prompt: "<|im_start|>user\nhello<|im_end|>".into(),
             max_new_tokens: 8,
         }
+    }
+
+    #[test]
+    fn embedded_image_errors_and_cancellation_leave_the_pair_cold() -> Result<()> {
+        let runtime = Embed::from_config(RuntimeConfig::from_yaml_str(include_str!(
+            "../../../config.vision.example.yaml"
+        ))?)?;
+        let question = || ImageQuestion {
+            system: None,
+            before: "What is this?".into(),
+            after: String::new(),
+            mime: "image/png".into(),
+            data: vec![0],
+            max_new_tokens: 3,
+        };
+        let cancelled = runtime
+            .describe_image_controlled("qwen3-vl-8b", question(), || {
+                anyhow::bail!("cancel embedded image")
+            })
+            .unwrap_err();
+        assert!(cancelled
+            .root_cause()
+            .to_string()
+            .contains("cancel embedded image"));
+        let invalid = runtime
+            .describe_image("qwen3-vl-8b", question())
+            .unwrap_err();
+        assert!(matches!(
+            invalid.downcast_ref::<ImageError>(),
+            Some(ImageError::InvalidImage)
+        ));
+        assert!(runtime.models()?.iter().all(|model| !model.loaded));
+        Ok(())
     }
 
     #[test]

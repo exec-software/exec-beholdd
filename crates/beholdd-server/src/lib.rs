@@ -20,6 +20,7 @@ mod inference_metrics;
 mod protocol;
 #[cfg(feature = "managed-workers")]
 mod video;
+mod vision;
 
 #[cfg(test)]
 mod tests;
@@ -72,6 +73,7 @@ const TOOL_MARKERS: &[&str] = &[
 struct AppState {
     runtime: Arc<dyn InferenceRuntime>,
     admission: Arc<Semaphore>,
+    uploads: Arc<Semaphore>,
     #[cfg(feature = "managed-workers")]
     video: Option<Arc<VideoJobs>>,
     #[cfg(feature = "managed-workers")]
@@ -85,6 +87,7 @@ impl AppState {
         Self {
             runtime,
             admission: Arc::new(Semaphore::new(1)),
+            uploads: Arc::new(Semaphore::new(2)),
             #[cfg(feature = "managed-workers")]
             video: None,
             #[cfg(feature = "managed-workers")]
@@ -148,6 +151,11 @@ pub fn router_with_audio(
 }
 
 fn router_with_state(state: AppState) -> Router {
+    let chat = if state.runtime.vision_configured(None) {
+        post(vision::chat).layer(axum::extract::DefaultBodyLimit::max(vision::BODY_LIMIT))
+    } else {
+        post(chat_completions)
+    };
     let app = Router::new()
         .route("/health", get(health))
         .route("/v1/beholdd/info", get(runtime_info))
@@ -155,7 +163,7 @@ fn router_with_state(state: AppState) -> Router {
         .route("/v1/models/:id/unload", post(unload_model))
         .route("/v1/completions", post(completions::complete))
         .route("/v1/embeddings", post(embeddings::embed))
-        .route("/v1/chat/completions", post(chat_completions));
+        .route("/v1/chat/completions", chat);
     #[cfg(feature = "managed-workers")]
     let app = app
         .merge(video::routes())
@@ -335,6 +343,9 @@ async fn models(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
                 ModelCompatibility::Compatible(ModelCapabilities::CompletionOnly) => {
                     ("compatible", vec!["completion"])
                 }
+                ModelCompatibility::Compatible(ModelCapabilities::CompletionAndVision) => {
+                    ("compatible", vec!["completion", "vision"])
+                }
                 ModelCompatibility::Compatible(ModelCapabilities::EmbeddingOnly) => {
                     ("compatible", vec!["embedding"])
                 }
@@ -382,6 +393,21 @@ async fn chat_completions(
     )?;
     normalize_message_content(&mut request.messages, &request.model)
         .map_err(ApiError::request_protocol)?;
+    if state.runtime.vision_configured(Some(&request.model))
+        && request.messages.iter().any(|message| {
+            message
+                .content
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(beholdd_runtime::vision::contains_media_control)
+        })
+    {
+        return Err(ApiError::invalid(
+            "text turns cannot contain reserved media delimiters",
+            Some("messages"),
+            "unsupported_content_type",
+        ));
+    }
     let tools = request.tools.unwrap_or_default();
     let profile = state.runtime.model_profile(&request.model);
     let tool_results = request
@@ -597,7 +623,7 @@ async fn nonstream_response(
     tools: Vec<ToolDefinition>,
     response_id: String,
     created: u64,
-    mut metrics: Option<InferenceMetrics>,
+    metrics: Option<InferenceMetrics>,
 ) -> Result<Response, ApiError> {
     let PreparedRequest {
         generation: request,
@@ -606,6 +632,17 @@ async fn nonstream_response(
     let generation = generate_admitted(runtime, permit, request).await?;
     let translated = translate_output_for_dialect(&generation.text, &tools, output_dialect)
         .map_err(ApiError::generated_protocol)?;
+    completed_chat(generation, model, translated, response_id, created, metrics)
+}
+
+fn completed_chat(
+    generation: Generation,
+    model: String,
+    translated: TranslatedOutput,
+    response_id: String,
+    created: u64,
+    mut metrics: Option<InferenceMetrics>,
+) -> Result<Response, ApiError> {
     let finish_reason = finish_reason(&generation, &translated);
     if let Some(metrics) = &mut metrics {
         metrics.finish(&generation, finish_reason, translated.tool_calls.len());
@@ -1337,6 +1374,9 @@ impl ApiError {
     }
 
     fn runtime(error: anyhow::Error) -> Self {
+        if let Some(image) = error.downcast_ref::<beholdd_runtime::vision::ImageError>() {
+            return vision::image_error(image);
+        }
         if let Some(embedding) = error.downcast_ref::<EmbeddingError>() {
             let (param, code) = match embedding {
                 EmbeddingError::InvalidInput => ("input", "invalid_value"),

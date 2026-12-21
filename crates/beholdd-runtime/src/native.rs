@@ -53,6 +53,7 @@ pub struct NativeRuntime {
 struct RegistryEntry {
     config: ModelConfig,
     loaded: Mutex<Option<Arc<LoadedModel>>>,
+    paired: Mutex<Option<Arc<crate::vision::BoundPair>>>,
     encoder: Mutex<Option<Arc<LoadedEncoder>>>,
     demiurge: Mutex<Option<Arc<LoadedDemiurge>>>,
 }
@@ -152,6 +153,7 @@ impl NativeRuntime {
                 RegistryEntry {
                     config: model.clone(),
                     loaded: Mutex::new(None),
+                    paired: Mutex::new(None),
                     encoder: Mutex::new(None),
                     demiurge: Mutex::new(None),
                 },
@@ -191,6 +193,12 @@ impl NativeRuntime {
         drop(take_other_loaded(
             self.registry
                 .iter()
+                .map(|(id, entry)| (id.as_str(), &entry.paired)),
+            requested,
+        )?);
+        drop(take_other_loaded(
+            self.registry
+                .iter()
                 .map(|(id, entry)| (id.as_str(), &entry.encoder)),
             requested,
         )?);
@@ -201,6 +209,57 @@ impl NativeRuntime {
             requested,
         )?);
         Ok(())
+    }
+
+    // Both callers hold the runtime-wide admission lock. Bind and plan off
+    // the registry lock so status remains readable during cold validation.
+    fn generate_paired(
+        &self,
+        entry: &RegistryEntry,
+        input: crate::vision::PairInput,
+        control: &mut (dyn FnMut() -> Result<()> + Send),
+        on_text: &mut (dyn FnMut(&str) -> Result<()> + Send),
+    ) -> Result<Generation> {
+        control()?;
+        let config = &entry.config;
+        let existing = entry
+            .paired
+            .lock()
+            .map_err(|_| anyhow!("vision registry poisoned"))?
+            .clone();
+        let cold = existing.is_none();
+        let pair = if let Some(existing) = existing {
+            existing
+        } else {
+            let pair = Arc::new(crate::vision::BoundPair::bind(
+                &config.path,
+                config
+                    .vision_projector_path
+                    .as_deref()
+                    .context("missing projector")?,
+                config
+                    .memory_budget_bytes
+                    .or(self.config.memory_budget_bytes)
+                    .context("missing vision budget")?,
+                config
+                    .runtime_headroom_bytes
+                    .unwrap_or(self.config.runtime_headroom_bytes),
+                check_model_storage(config)?,
+                control,
+            )?);
+            control()?;
+            pair
+        };
+        let plan = pair.prepare(input, control)?;
+        control()?;
+        self.evict_other_models(&config.id)?;
+        pair.check_available(&plan, cold)?;
+        control()?;
+        *entry
+            .paired
+            .lock()
+            .map_err(|_| anyhow!("vision registry poisoned"))? = Some(Arc::clone(&pair));
+        pair.generate(plan, control, on_text)
     }
 
     fn load_model(
@@ -378,6 +437,9 @@ impl InferenceRuntime for NativeRuntime {
             execution_backends.push("hag");
         }
         let mut architectures = vec!["qwen3", "qwen3moe", "qwen3vl"];
+        if self.vision_configured(None) {
+            architectures.push("qwen35moe");
+        }
         if self
             .config
             .models
@@ -413,6 +475,9 @@ impl InferenceRuntime for NativeRuntime {
             .registry
             .get(model)
             .ok_or_else(|| UnloadError::NotFound(model.to_owned()))?;
+        if entry.config.vision_projector_path.is_some() {
+            return unload_registered_model(&self.execution, &entry.paired);
+        }
         if entry.config.demiurge.is_some() {
             return unload_registered_model(&self.execution, &entry.demiurge);
         }
@@ -453,6 +518,18 @@ impl InferenceRuntime for NativeRuntime {
                         loaded,
                         compatibility: if loaded {
                             ModelCompatibility::Compatible(ModelCapabilities::CompletionOnly)
+                        } else {
+                            ModelCompatibility::Unverified
+                        },
+                    });
+                }
+                if entry.config.vision_projector_path.is_some() {
+                    let loaded = inspect_published_model(&entry.paired, |_| true).unwrap_or(false);
+                    return Ok(ModelInfo {
+                        id: id.clone(),
+                        loaded,
+                        compatibility: if loaded {
+                            ModelCompatibility::Compatible(ModelCapabilities::CompletionAndVision)
                         } else {
                             ModelCompatibility::Unverified
                         },
@@ -505,6 +582,34 @@ impl InferenceRuntime for NativeRuntime {
         self.encode_text(model, inputs, dimensions, control)
     }
 
+    fn vision_configured(&self, model: Option<&str>) -> bool {
+        match model {
+            Some(id) => self
+                .registry
+                .get(id)
+                .is_some_and(|e| e.config.vision_projector_path.is_some()),
+            None => self
+                .registry
+                .values()
+                .any(|e| e.config.vision_projector_path.is_some()),
+        }
+    }
+
+    fn generate_image_controlled(
+        &self,
+        id: &str,
+        request: crate::vision::ImageQuestion,
+        control: &mut (dyn FnMut() -> Result<()> + Send),
+    ) -> Result<Generation> {
+        if !self.vision_configured(Some(id)) {
+            return Err(RequestError::UnsupportedMedia.into());
+        }
+        let entry = self.entry(id)?;
+        let _admission = lock_runtime_execution(&self.execution, control)?;
+        let input = crate::vision::PairInput::decode(request, control)?;
+        self.generate_paired(entry, input, control, &mut |_| Ok(()))
+    }
+
     fn configured_backend(&self, model: &str) -> Option<&'static str> {
         Some(match self.registry.get(model)?.config.execution_backend {
             ExecutionBackend::Cpu => "cpu",
@@ -550,6 +655,10 @@ impl InferenceRuntime for NativeRuntime {
             return Ok(ChatTemplate::Legacy);
         }
         let _admission = lock_runtime_execution(&self.execution, control)?;
+        if let Some(template) = inspect_published_model(&entry.paired, |p| p.chat_template()) {
+            control()?;
+            return Ok(ChatTemplate::Checkpoint(Some(template)));
+        }
         let loaded = entry
             .loaded
             .lock()
@@ -616,6 +725,13 @@ impl InferenceRuntime for NativeRuntime {
             limits.resolve(1, Some(explicit), default_max_new_tokens)?;
         } else if default_max_new_tokens == 0 {
             return Err(RequestError::InvalidOutputLimit.into());
+        }
+        // A paired entry owns its media span. Reject literal delimiters even
+        // before a cold bind or when the backing files have moved.
+        if entry.config.vision_projector_path.is_some()
+            && crate::vision::contains_media_control(prompt)
+        {
+            return Err(RequestError::UnsupportedMedia.into());
         }
         // Preserve lazy planning for normal prompts. For a literal visual
         // marker check the actual architecture before opening an SSE stream.
@@ -699,6 +815,21 @@ impl InferenceRuntime for NativeRuntime {
         }
         if request.max_new_tokens == 0 {
             return Err(RequestError::InvalidOutputLimit.into());
+        }
+        if entry.config.vision_projector_path.is_some() {
+            if request.prompt.is_empty() {
+                return Err(RequestError::EmptyPrompt.into());
+            }
+            if crate::vision::contains_media_control(&request.prompt) {
+                return Err(RequestError::UnsupportedMedia.into());
+            }
+            let _admission = lock_runtime_execution(&self.execution, control)?;
+            return self.generate_paired(
+                entry,
+                crate::vision::PairInput::Text(request),
+                control,
+                on_text,
+            );
         }
         if let Some(profile) = &entry.config.demiurge {
             return self.generate_demiurge(entry, profile, &request, control, on_text);
@@ -892,8 +1023,12 @@ fn checkpoint_metadata(
     let storage_override = check_model_storage(config)?;
     control().context("checking generation control before GGUF metadata")?;
     let checkpoint = Arc::new(
-        Gguf::open(&config.path)
-            .with_context(|| format!("opening GGUF metadata for model {:?}", config.id))?,
+        if config.vision_projector_path.is_some() {
+            Gguf::open_single(&config.path)
+        } else {
+            Gguf::open(&config.path)
+        }
+        .with_context(|| format!("opening GGUF metadata for model {:?}", config.id))?,
     );
     check_checkpoint_storage(checkpoint.shards(), storage_override).with_context(|| {
         format!("checking every checkpoint shard for model {:?}; set allow_unsafe_storage: true only to explicitly accept unsafe storage", config.id)
@@ -1061,7 +1196,7 @@ struct Utf8Emitter<'a> {
     openmythos: bool,
 }
 
-struct Utf8Sink<'a> {
+pub(crate) struct Utf8Sink<'a> {
     callback: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
     pending: Vec<u8>,
     text: String,
@@ -1099,7 +1234,7 @@ impl<'a> Utf8Emitter<'a> {
 }
 
 impl<'a> Utf8Sink<'a> {
-    fn new(callback: &'a mut (dyn FnMut(&str) -> Result<()> + Send)) -> Self {
+    pub(crate) fn new(callback: &'a mut (dyn FnMut(&str) -> Result<()> + Send)) -> Self {
         Self {
             callback,
             pending: Vec::new(),
@@ -1108,7 +1243,7 @@ impl<'a> Utf8Sink<'a> {
         }
     }
 
-    fn push_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn push_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         self.pending.extend(bytes);
         loop {
             match str::from_utf8(&self.pending) {
@@ -1145,6 +1280,14 @@ impl<'a> Utf8Sink<'a> {
                 }
             }
         }
+    }
+
+    pub(crate) fn finish_at_limit(self, truncated: bool) -> Result<String> {
+        if truncated && !self.pending.is_empty() {
+            // push_bytes retains only a valid UTF-8 prefix missing its final bytes.
+            return Ok(self.text);
+        }
+        self.finish()
     }
 
     fn finish(mut self) -> Result<String> {
@@ -1827,6 +1970,43 @@ models:
                 }
             ]
         );
+    }
+
+    #[test]
+    fn paired_direct_text_and_stream_planning_refuse_markers_without_io() -> Result<()> {
+        let mut config = ModelConfig::new("pair", "unavailable.gguf");
+        config.vision_projector_path = Some("missing.gguf".into());
+        let runtime = NativeRuntime::new(RuntimeConfig {
+            models: vec![config],
+            memory_budget_bytes: Some(1536 << 20),
+            runtime_headroom_bytes: 512 << 20,
+            ..RuntimeConfig::default()
+        })?;
+        for prompt in ["", "<|image_pad|>", "<|audio_start|>", "x<tts_pad>"] {
+            let request = GenerateRequest {
+                model: "pair".into(),
+                prompt: prompt.into(),
+                max_new_tokens: 1,
+            };
+            let planned = runtime
+                .plan_request_controlled("pair", prompt, Some(1), 1, &mut || Ok(()))
+                .unwrap_err();
+            let direct = runtime
+                .generate(request, &mut |_| unreachable!())
+                .unwrap_err();
+            for error in [planned, direct] {
+                assert!(matches!(
+                    (prompt, error.downcast_ref::<RequestError>()),
+                    ("", Some(RequestError::EmptyPrompt))
+                        | (_, Some(RequestError::UnsupportedMedia))
+                ));
+            }
+        }
+        assert_eq!(
+            runtime.models()?[0].compatibility,
+            ModelCompatibility::Unverified
+        );
+        Ok(())
     }
 
     #[test]

@@ -267,6 +267,38 @@ pub(crate) fn prepare_chat(
             },
         ));
     }
+    if matches!(template, ChatTemplate::Checkpoint(Some(value)) if beholdd_runtime::vision::is_qwen36_template(value))
+    {
+        // This subset has the same turn boundaries and reasoning grammar as
+        // OpenMythos. The 35B checkpoint has different tool and system handling.
+        if !tools.is_empty()
+            || preserve_thinking.is_some()
+            || messages.iter().enumerate().any(|(i, m)| {
+                m.role == Role::Developer
+                    || m.role == Role::Tool
+                    || m.tool_calls.is_some()
+                    || (m.role == Role::System
+                        && (i != 0
+                            || m.content
+                                .as_ref()
+                                .and_then(Value::as_str)
+                                .is_none_or(|s| s.trim().is_empty())))
+            })
+            || openmythos::last_user_query(messages).is_none()
+        {
+            return Err(ProtocolError::messages("Qwen3.6 requires a user turn, optional leading system text and no tools or developer messages"));
+        }
+        let options = openmythos::Options {
+            thinking: enable_thinking.unwrap_or(false),
+            preserve_thinking: false,
+        };
+        return Ok((
+            openmythos::render(messages, tools, options)?,
+            OutputDialect::OpenMythos {
+                thinking: options.thinking,
+            },
+        ));
+    }
     let qwen3 =
         matches!(template, ChatTemplate::Checkpoint(Some(value)) if value == QWEN3_CHAT_TEMPLATE);
     if preserve_thinking.is_some() || (enable_thinking.is_some() && !qwen3) {
