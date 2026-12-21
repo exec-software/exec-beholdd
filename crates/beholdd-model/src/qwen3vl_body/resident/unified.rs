@@ -156,6 +156,7 @@ fn combine_counters(
         host_write_bytes: v.host_write_bytes + features + writes + 4 * copies,
         host_read_bytes: reads + t.host_read_bytes,
         logical_submissions: v.logical_submissions + t.logical_submissions + copies,
+        shared_fence_savings: v.shared_fence_savings + t.shared_fence_savings,
         dispatch_count: v.dispatch_count + t.dispatch_count + copies,
         dispatch_attempts: v.dispatch_attempts + t.dispatch_attempts + copies,
         ..Default::default()

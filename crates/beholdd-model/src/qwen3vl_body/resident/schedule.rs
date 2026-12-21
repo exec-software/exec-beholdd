@@ -36,7 +36,7 @@ impl ResidentPlan {
             tensor_allocations: 4,
             auxiliary_allocations: 2,
             retained_allocation_references: 6,
-            max_batch_commands: 1,
+            max_batch_commands: if self.batch_rows { width as u64 } else { 1 },
             max_batch_dispatches: dispatches,
             ..Default::default()
         };
@@ -181,7 +181,15 @@ impl ResidentPlan {
         // final normalization per sampled row.
         let checks = chunks * (1 + 13 * layers) + samples + additions;
         let single = packed_commands + rms + rotate + swiglu + additions;
-        receipt.logical_submissions = single + chunks * layers + checks * spec.logical_submissions;
+        // The embedding is one lookup per text position. Output and down
+        // projections reuse scaled-add scratch, so only Q/K/V and gate/up
+        // can share a fence. A scalar append adds one to both n and chunks.
+        if self.batch_rows {
+            let independent = body.tiles - 1 - residual_tiles;
+            receipt.shared_fence_savings = (n - chunks) * independent;
+        }
+        receipt.logical_submissions = single + chunks * layers + checks * spec.logical_submissions
+            - receipt.shared_fence_savings;
         receipt.dispatch_count = single
             + rms
             + n * residual_tiles

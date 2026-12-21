@@ -1,5 +1,5 @@
 use super::*;
-use beholdd_backend::execution::ExecutionError;
+use beholdd_backend::execution::{ExecutionError, PreparedWeight};
 
 impl<'a> Run<'a, '_> {
     pub(super) fn tensor(&self, name: &str) -> Result<&'a GgufTensor> {
@@ -185,16 +185,16 @@ impl<'a> Run<'a, '_> {
                 })?;
                 self.device.prepare_weight(&encoded)?
             };
-            for i in 0..input.len() / cols {
-                let mut list = CommandList::new();
-                list.linear(
-                    &output.view(i * rows + start, count)?,
-                    &input.view(i * cols, cols)?,
-                    &prepared,
-                    mode,
-                )?;
-                self.submit(list)?;
-            }
+            submit_tile(
+                &prepared,
+                input,
+                output,
+                rows,
+                start,
+                mode,
+                self.batch_rows,
+                |list| self.submit(list),
+            )?;
         }
         Ok(())
     }
@@ -225,5 +225,90 @@ impl<'a> Run<'a, '_> {
         )?;
         self.add_rows(output, &bias)?;
         self.check(output)
+    }
+}
+
+// The output stride is the full matrix height, including rows outside
+// this tile. Keep the temporary row views on the stack.
+#[allow(clippy::too_many_arguments)]
+fn submit_tile(
+    weight: &PreparedWeight,
+    input: &F32TensorView,
+    output: &F32TensorView,
+    stride: usize,
+    start: usize,
+    mode: LinearMode,
+    batch_rows: bool,
+    mut submit: impl FnMut(CommandList) -> Result<()>,
+) -> Result<()> {
+    let positions = input.len() / weight.cols();
+    let grouped = batch_rows && matches!(mode, LinearMode::Overwrite);
+    let x = |r: usize| input.view(r * weight.cols(), weight.cols());
+    let y = |r: usize| output.view(r * stride + start, weight.rows());
+    let mut i = 0;
+    while i < positions {
+        let list = if grouped && positions - i >= 4 {
+            CommandList::independent_linear_rows(
+                weight,
+                &[x(i)?, x(i + 1)?, x(i + 2)?, x(i + 3)?],
+                &[y(i)?, y(i + 1)?, y(i + 2)?, y(i + 3)?],
+            )?
+        } else if grouped && positions - i >= 2 {
+            CommandList::independent_linear_rows(weight, &[x(i)?, x(i + 1)?], &[y(i)?, y(i + 1)?])?
+        } else {
+            let mut list = CommandList::new();
+            list.linear(&y(i)?, &x(i)?, weight, mode)?;
+            list
+        };
+        i += list.len();
+        submit(list)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use beholdd_backend::execution::CpuExecutionDevice;
+
+    #[test]
+    fn f16_rows_respect_the_tile_stride_tail_and_temporal_accumulation() -> Result<()> {
+        let device = CpuExecutionDevice::new();
+        // Two rows of a larger matrix, [1, -1] and [2, 1].
+        let bytes: Vec<_> = [0x3c00u16, 0xbc00, 0x4000, 0x3c00]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let encoded = device.upload_weight(&Weight {
+            kind: GgmlType(F16),
+            rows: 2,
+            cols: 2,
+            bytes: &bytes,
+        })?;
+        let weight = device.prepare_weight(&encoded)?;
+        let values: Vec<_> = (1..=7).flat_map(|i| [i as f32, -2.]).collect();
+        let input = device.upload_f32(&values)?.full_view();
+        let output = device.upload_f32(&[-99.; 28])?.full_view();
+        for (mode, widths, factor) in [
+            (LinearMode::Overwrite, vec![4, 2, 1], 1.),
+            (LinearMode::ScaledAdd { scale: 1. }, vec![1; 7], 2.),
+        ] {
+            let mut seen = Vec::new();
+            submit_tile(&weight, &input, &output, 4, 1, mode, true, |list| {
+                seen.push(list.len());
+                let batch = device.record(&list)?;
+                let submission = device.submit(&batch)?;
+                device.wait(&submission)?;
+                Ok(())
+            })?;
+            assert_eq!(seen, widths);
+            let mut result = [-1.; 28];
+            device.read_f32(&output, &mut result)?;
+            for (i, row) in result.chunks_exact(4).enumerate() {
+                let x = (i + 1) as f32;
+                assert_eq!(row, [-99., factor * (x + 2.), factor * (2. * x - 2.), -99.]);
+            }
+        }
+        Ok(())
     }
 }

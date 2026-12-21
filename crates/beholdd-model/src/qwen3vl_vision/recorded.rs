@@ -104,6 +104,7 @@ impl Grid {
 pub struct DeviceVisionPlan<'a> {
     model: &'a Qwen3VlProjector,
     grid: Grid,
+    batch_rows: bool,
 }
 
 impl Qwen3VlProjector {
@@ -116,11 +117,26 @@ impl Qwen3VlProjector {
         Ok(DeviceVisionPlan {
             model: self,
             grid: Grid::new(width, height)?,
+            batch_rows: false,
         })
     }
 }
 
 impl DeviceVisionPlan<'_> {
+    /// Group independent F16 overwrite projections into up to four rows
+    /// per submission. The second temporal filter accumulates into the
+    /// first filter's output and retains the serial scaled-add path.
+    #[must_use]
+    pub fn with_row_batching(mut self) -> Self {
+        self.batch_rows = true;
+        self
+    }
+
+    /// Whether eligible patch and merger rows share a submission.
+    pub fn row_batching(&self) -> bool {
+        self.batch_rows
+    }
+
     /// Identity of the language model paired with this projector.
     pub fn text_checkpoint_id(&self) -> CheckpointId {
         self.model.text_checkpoint_id()
@@ -285,6 +301,7 @@ impl DeviceVisionPlan<'_> {
             control,
             checker,
             staging,
+            batch_rows: self.batch_rows,
             grid,
             arena: &arena,
         };
@@ -349,6 +366,7 @@ struct Run<'a, 'c> {
     control: &'c mut dyn FnMut() -> Result<()>,
     checker: FiniteCheck,
     staging: Vec<f32>,
+    batch_rows: bool,
     grid: Grid,
     arena: &'a Arena,
 }

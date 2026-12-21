@@ -14,7 +14,7 @@ impl DeviceVisionPlan<'_> {
 
     /// Cumulative counters for a fresh queue after encoding and retirement.
     pub fn hag_expected(&self, charge: u64) -> Result<NativeExecutionStats> {
-        self.grid.expected(charge)
+        self.grid.expected(charge, self.batch_rows)
     }
 }
 
@@ -46,7 +46,7 @@ impl Grid {
         ))
     }
 
-    fn expected(self, charge: u64) -> Result<NativeExecutionStats> {
+    fn expected(self, charge: u64, batch_rows: bool) -> Result<NativeExecutionStats> {
         let (config, _) = self.requirements()?;
         ensure!(
             charge == config.allocation_bytes_for_profile(PROFILE)?,
@@ -58,7 +58,10 @@ impl Grid {
             .context("missing HAG vision checker")?;
         let n = self.count();
         let groups = n / (MERGE * MERGE);
-        let mut work = Work::default();
+        let mut work = Work {
+            batch_rows,
+            ..Default::default()
+        };
         work.write(n * (INPUT + HEAD));
         work.matrix(n, INPUT, WIDTH, false);
         work.matrix(n, INPUT, WIDTH, true);
@@ -114,6 +117,7 @@ impl Grid {
                 + scans * check.pending_write_bytes,
             host_read_bytes: memory.feature_bytes + scans * check.status_read_bytes,
             logical_submissions: work.submissions as u64 + scans * check.logical_submissions,
+            shared_fence_savings: work.shared_fence_savings as u64,
             dispatch_attempts: dispatch_count,
             dispatch_count,
             ..Default::default()
@@ -125,6 +129,8 @@ impl Grid {
 // Use u64 for byte totals, which exceed 32 bits at the largest grid.
 #[derive(Default)]
 struct Work {
+    batch_rows: bool,
+    shared_fence_savings: usize,
     submissions: usize,
     dispatches: usize,
     scans: usize,
@@ -173,7 +179,16 @@ impl Work {
         if accumulate {
             self.write(count);
         }
-        self.batches(count, if accumulate { 2 } else { 1 });
+        if self.batch_rows && !accumulate {
+            // Full groups of four, then a pair and/or one scalar tail.
+            let batches = n / 4 + (n % 4).count_ones() as usize;
+            let submissions = batches * rows.div_ceil(TILE);
+            self.dispatches += count;
+            self.submissions += submissions;
+            self.shared_fence_savings += count - submissions;
+        } else {
+            self.batches(count, if accumulate { 2 } else { 1 });
+        }
     }
     fn linear(&mut self, n: usize, cols: usize, rows: usize) {
         self.matrix(n, cols, rows, false);
@@ -185,6 +200,37 @@ impl Work {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_patch_and_merger_groups_leave_accumulation_and_tails_serial() -> Result<()> {
+        // Count eligible tiles independently of the scheduling loops. Four
+        // mergers each have two matrices. Their widths include real B1/B2 tails.
+        for (w, h, patch_saved, merger_saved) in [
+            (32, 32, 3, 0),
+            (64, 64, 12, 3),
+            (64, 96, 18, 4),
+            (96, 96, 27, 6),
+        ] {
+            let grid = Grid::new(w, h)?;
+            let charge = grid
+                .requirements()?
+                .0
+                .allocation_bytes_for_profile(PROFILE)?;
+            let plain = grid.expected(charge, false)?;
+            let saved = patch_saved * 651 + 4 * merger_saved * 17;
+            let actual = grid.expected(charge, true)?;
+            assert_eq!(
+                actual,
+                NativeExecutionStats {
+                    shared_fence_savings: saved,
+                    logical_submissions: plain.logical_submissions - saved,
+                    ..plain
+                }
+            );
+            assert_eq!(actual.completed_fences(), plain.dispatch_count - saved);
+        }
+        Ok(())
+    }
 
     #[test]
     fn fixed_queues_include_chunked_scans_and_retire_all_allocations() -> Result<()> {
@@ -227,9 +273,9 @@ mod tests {
             assert_eq!(u64::from(cfg.auxiliary_capacity_bytes), auxiliary);
             assert_eq!(footprint.max_batch_commands, 32);
             assert_eq!(footprint.max_batch_dispatches, 48);
-            assert!(grid.expected(charge - 1).is_err());
+            assert!(grid.expected(charge - 1, false).is_err());
             assert_eq!(
-                grid.expected(charge)?,
+                grid.expected(charge, false)?,
                 NativeExecutionStats {
                     allocation_bytes: charge,
                     weight_peak_bytes: 4_718_592,

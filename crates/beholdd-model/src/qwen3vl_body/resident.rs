@@ -68,6 +68,7 @@ pub struct ResidentPlan {
     capacity: usize,
     norms: Vec<GgufTensor>,
     cache: CacheLayout,
+    batch_rows: bool,
 }
 
 /// Cumulative work on a prepared graph, including successful prefixes of
@@ -189,6 +190,7 @@ impl TextPlan {
         text.prefill = PrefillChunkSize::new(chunk_width(capacity, text.prefill.tokens()))?;
         Ok(ResidentPlan {
             cache: CacheLayout::streamed(text.memory().packed_bytes),
+            batch_rows: false,
             text,
             shape,
             capacity,
@@ -198,6 +200,20 @@ impl TextPlan {
 }
 
 impl ResidentPlan {
+    /// Submit two or four independent overwrite projections of the same
+    /// packed tile together. Scaled residuals and scalar steps stay serial.
+    /// Cancellation is observed between groups, never inside a shared fence.
+    #[must_use]
+    pub fn with_row_batching(mut self) -> Self {
+        self.batch_rows = true;
+        self
+    }
+
+    /// Whether eligible prompt rows share a submission.
+    pub fn row_batching(&self) -> bool {
+        self.batch_rows
+    }
+
     /// Number of positions in the private, fixed-size cache.
     pub fn capacity(&self) -> usize {
         self.capacity
@@ -435,6 +451,7 @@ struct Run<'a> {
     poll: &'a mut dyn FnMut() -> Result<()>,
     stats: &'a mut ResidentStats,
     cache: &'a PreparedCache,
+    batch_rows: bool,
     next_body_matrix: usize,
     host: Vec<f32>,
     frequencies: Vec<f64>,
@@ -515,7 +532,19 @@ impl Run<'_> {
         let mut chunk = ChunkStreamStats::default();
         let inputs = views(input, matrix.cols())?;
         let outputs = views(output, matrix.rows())?;
-        if let Some(prefix) = self.cache.body.get(self.next_body_matrix) {
+        let prefix = self.cache.body.get(self.next_body_matrix);
+        if self.batch_rows && rows > 1 && matches!(mode, LinearMode::Overwrite) {
+            matrix.plan.execute_independent_rows(
+                self.device,
+                self.source,
+                prefix,
+                &inputs,
+                &outputs,
+                &mut self.stats.body,
+                &mut chunk,
+                self.poll,
+            )?;
+        } else if let Some(prefix) = prefix {
             // The order matches LayerPlan::matrices. The packed plan also
             // checks the exact tensor identity before accepting a cache hit.
             matrix.plan.execute_with_prefix(
@@ -529,7 +558,6 @@ impl Run<'_> {
                 &mut chunk,
                 self.poll,
             )?;
-            self.next_body_matrix += 1;
         } else {
             matrix.plan.execute_rows_chunk(
                 self.device,
@@ -543,6 +571,7 @@ impl Run<'_> {
                 self.poll,
             )?;
         }
+        self.next_body_matrix += usize::from(prefix.is_some());
         ensure!(
             chunk.completed_applications
                 == (rows * matrix.rows().div_ceil(matrix.tile_rows())) as u64,
@@ -895,6 +924,7 @@ impl PreparedResident<'_> {
                 poll: &mut control,
                 stats: &mut self.stats,
                 cache: &self.cache,
+                batch_rows: plan.batch_rows,
                 next_body_matrix: 0,
                 host,
                 frequencies: rope_frequencies(shape.base, shape.head_dim)?,

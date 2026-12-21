@@ -115,3 +115,55 @@ fn cached_body_saves_per_chunk_and_cached_head_saves_per_score() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn sharing_overwrite_rows_preserves_dispatches_reads_and_scalar_decode() -> Result<()> {
+    let gguf = checkpoint()?;
+    // Five independent projections per block. Seven positions use B4+B2+B1,
+    // B2+B2+B2+B1, or seven individual appends.
+    for (width, savings) in [(1, 0), (2, 15), (4, 20)] {
+        for (body, head) in [(0, 0), (256 * 144, HEAD), (BODY, HEAD)] {
+            let plain = graph(&gguf, width)?.with_weight_cache(body, head)?;
+            let (config, recording) = plain.hag_requirements()?;
+            let charge = config.allocation_bytes_for_profile(PROFILE)?;
+            let grouped = graph(&gguf, width)?
+                .with_row_batching()
+                .with_weight_cache(body, head)?;
+            assert!(!plain.row_batching() && grouped.row_batching());
+            assert_eq!(
+                grouped.hag_requirements()?,
+                (
+                    config,
+                    NativeRecordingFootprint {
+                        max_batch_commands: width as u64,
+                        ..recording
+                    }
+                )
+            );
+            for samples in [0, 1, 2, 5] {
+                let saved = if samples == 0 { 0 } else { savings };
+                for cells in [0, 5] {
+                    let forecast = |plan: &ResidentPlan| {
+                        if cells == 0 {
+                            plan.hag_expected(charge, 7, samples)
+                        } else {
+                            plan.hag_expected_image(charge, 7, cells, samples)
+                        }
+                    };
+                    let serial = forecast(&plain)?;
+                    let actual = forecast(&grouped)?;
+                    assert_eq!(
+                        actual,
+                        NativeExecutionStats {
+                            logical_submissions: serial.logical_submissions - saved,
+                            shared_fence_savings: saved,
+                            ..serial
+                        }
+                    );
+                    assert_eq!(actual.completed_fences(), serial.dispatch_count - saved);
+                }
+            }
+        }
+    }
+    Ok(())
+}

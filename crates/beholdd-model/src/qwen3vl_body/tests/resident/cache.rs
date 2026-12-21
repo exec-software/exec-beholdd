@@ -54,14 +54,25 @@ fn cache_selection_is_strict_independent_and_replaceable() -> Result<()> {
 fn replay_skips_only_pinned_reads_across_prompts_and_chunk_widths() -> Result<()> {
     let gguf = checkpoint()?;
     let device = CpuExecutionDevice::new();
-    for (width, pinned, body, head) in
-        [(1, 0, 0, HEAD), (2, 2, Q + K, 0), (4, 7, PROJECTIONS, HEAD)]
-    {
+    for (width, pinned, body, head, grouped) in [
+        (1, 0, 0, HEAD, false),
+        (2, 2, Q + K, 0, false),
+        (4, 7, PROJECTIONS, HEAD, false),
+        (1, 0, 0, 0, true),
+        (2, 2, Q + K, 0, true),
+        (4, 7, PROJECTIONS, HEAD, true),
+        (4, 0, 0, 0, true),
+    ] {
         let (model, text) = fixture(&gguf)?;
         let plan = text
             .with_prefill_size(width)?
             .into_resident(&model, &gguf, 9)?
             .with_weight_cache(body, head)?;
+        let plan = if grouped {
+            plan.with_row_batching()
+        } else {
+            plan
+        };
         let source = CheckedSource::new(&gguf);
         let mut prepared = plan.prepare(&device, &source, plan.memory(), &mut || Ok(()))?;
         let initial = prepared.stats();
@@ -111,7 +122,8 @@ fn replay_skips_only_pinned_reads_across_prompts_and_chunk_widths() -> Result<()
             assert_eq!(stats.evaluated_positions, positions);
             assert_eq!(stats.body.completed_tiles, positions + 7 * chunks);
             assert_eq!(stats.head.completed_tiles, samples);
-            assert_eq!(stats.body.submission_attempts, 8 * positions);
+            let saved = if grouped { 5 * (positions - chunks) } else { 0 };
+            assert_eq!(stats.body.submission_attempts, 8 * positions - saved);
             assert_eq!(stats.head.submission_attempts, samples);
             let reads = pinned + positions + (7 - pinned) * chunks;
             let head_reads = pinned_head + (1 - pinned_head) * samples;
