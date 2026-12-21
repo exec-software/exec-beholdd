@@ -123,10 +123,15 @@ file is a diagnostic fixture and must never be used for serving.
 | Fixture | Input positions | Identical ordered expert IDs | Scores checked | Maximum absolute score error | Worst row RMS error |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `Hello!` | 2 | 640 | 496,640 | 0.000089849 | 0.000017158 |
+| `Hello` and one generated token | 2 | 640 | 496,640 | 0.000089849 | 0.000017158 |
 | 64×64 RGB pattern | 7 | 2,240 | 1,738,240 | 0.000105824 | 0.000010498 |
 
-Both probes matched the reference greedy choice and decoded bytes at
-every position. The worst relative L2 error across the 280 post-FFN
+All three probes matched the reference greedy choice and decoded bytes at
+every position. The cached continuation emitted token 11 (a comma), fed
+it back through all 40 layers and suppressed stop token 271. Across the
+27 encoder blocks, the worst relative L2 error for a patch row was
+0.000003226. The encoder comparison covers all 497,664 components
+of the 16-patch grids. The worst relative L2 error across the 280 post-FFN
 residual rows of the image prefix was 0.000023651. The largest absolute
 difference across the 8,192 merged visual components was 0.000000327.
 Each row of scores describes a fixed prefix. Seven such rows do not
