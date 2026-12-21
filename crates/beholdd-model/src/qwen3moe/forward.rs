@@ -2008,16 +2008,19 @@ impl PreparedText<'_> {
 }
 
 impl QwenModel {
+    pub(crate) fn validate_image_checkpoint(&self, id: beholdd_format::CheckpointId) -> Result<()> {
+        if self.architecture() != QwenArchitecture::Qwen3VlText || id != self.checkpoint_id() {
+            bail!("visual features require the paired Qwen3-VL language checkpoint");
+        }
+        Ok(())
+    }
+
     pub(crate) fn image_prompt<'a>(
         &self,
         prompt: &[u32],
         features: &'a VisionFeatures,
     ) -> Result<VisualPrompt<'a>> {
-        if self.architecture() != QwenArchitecture::Qwen3VlText
-            || features.text_checkpoint_id() != self.checkpoint_id()
-        {
-            bail!("visual features require the paired Qwen3-VL language checkpoint");
-        }
+        self.validate_image_checkpoint(features.text_checkpoint_id())?;
         VisualPrompt::new(prompt, features, self.config().dim())
     }
 

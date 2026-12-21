@@ -4,8 +4,8 @@
 use super::*;
 use crate::{
     qwen35::weights::f32_tensor,
-    qwen3moe::{greedy_token, rope_at, rope_frequencies, VisualPrompt},
-    qwen3vl_vision::encoder::VisionFeatures,
+    qwen3moe::{greedy_token, rope_at, rope_frequencies, VisualLayout, VisualPrompt},
+    qwen3vl_vision::{encoder::VisionFeatures, ResidentVisionFeatures},
     GenerateOutput, GenerationFinishReason, Qwen3Moe,
 };
 use beholdd_backend::{
@@ -17,7 +17,10 @@ use beholdd_format::GgufTensor;
 mod attention;
 #[cfg(all(target_os = "linux", feature = "hag-native"))]
 mod schedule;
+#[cfg(all(target_os = "linux", feature = "hag-native"))]
+mod unified;
 mod visual;
+use visual::{DecoderImage, ImageInput};
 
 const MAX_POSITIONS: usize = 2048;
 #[cfg(all(target_os = "linux", feature = "hag-native"))]
@@ -418,7 +421,7 @@ struct Run<'a> {
     stats: &'a mut ResidentStats,
     host: Vec<f32>,
     frequencies: Vec<f64>,
-    visual: Option<&'a VisualPrompt<'a>>,
+    visual: Option<&'a DecoderImage<'a>>,
 }
 
 impl Run<'_> {
@@ -565,7 +568,9 @@ impl Run<'_> {
         let coeff = &mut self.host[..dim];
         let (cos, sin) = coeff.split_at_mut(dim / 2);
         if let Some(visual) = self.visual {
-            visual.rope_at(&self.frequencies, position, cos, sin)?;
+            visual
+                .layout()
+                .rope_at(&self.frequencies, position, cos, sin)?;
         } else {
             rope_at(&self.frequencies, position, cos, sin)?;
         }
@@ -735,7 +740,36 @@ impl PreparedResident<'_> {
         self.generate(
             model,
             prompt,
-            Some(features),
+            Some(ImageInput::Host(features)),
+            steps,
+            stops,
+            working_limit_bytes,
+            control,
+            emit,
+            observe,
+        )
+    }
+
+    /// Decode directly from four validated matrices on this execution device.
+    /// The caller retains the matrices through generation and can reuse them
+    /// for a new request, including after cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_resident_image_with_scores(
+        &mut self,
+        model: &QwenModel,
+        prompt: &[u32],
+        features: &ResidentVisionFeatures,
+        steps: usize,
+        stops: &[u32],
+        working_limit_bytes: u64,
+        control: impl FnMut() -> Result<()>,
+        emit: impl FnMut(u32) -> Result<()>,
+        observe: impl FnMut(&[f32]) -> Result<()>,
+    ) -> Result<GenerateOutput> {
+        self.generate(
+            model,
+            prompt,
+            Some(ImageInput::Device(features)),
             steps,
             stops,
             working_limit_bytes,
@@ -750,7 +784,7 @@ impl PreparedResident<'_> {
         &mut self,
         model: &QwenModel,
         prompt: &[u32],
-        features: Option<&VisionFeatures>,
+        features: Option<ImageInput<'_>>,
         steps: usize,
         stops: &[u32],
         working_limit_bytes: u64,
@@ -778,7 +812,7 @@ impl PreparedResident<'_> {
             let visual = if let Some(features) = features {
                 // Check cancellation before scanning the borrowed feature matrices.
                 control()?;
-                Some(model.image_prompt(prompt, features)?)
+                Some(features.bind(model, prompt, self.device)?)
             } else {
                 model.validate_text_tokens(prompt)?;
                 None

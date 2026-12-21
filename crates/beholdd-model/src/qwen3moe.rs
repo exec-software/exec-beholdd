@@ -44,7 +44,7 @@ mod recorded_ffn;
 mod recorded_model;
 mod recorded_vocabulary;
 mod vision;
-pub(crate) use vision::VisualPrompt;
+pub(crate) use vision::{VisualLayout, VisualPrompt};
 
 pub use forward::{
     BlockOutput, DecodeOutput, ForwardOutput, GenerateOutput, GenerationFinishReason, StepRoute,

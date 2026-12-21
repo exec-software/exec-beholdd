@@ -14,7 +14,7 @@ use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-fn checkpoint() -> Result<Gguf> {
+pub(super) fn checkpoint() -> Result<Gguf> {
     checkpoint_with_context(16)
 }
 

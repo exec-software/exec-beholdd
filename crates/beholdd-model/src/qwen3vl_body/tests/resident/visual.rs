@@ -70,3 +70,18 @@ fn reject_impossible_grids_even_before_prompt_evaluation() -> Result<()> {
     assert!(plan.hag_expected_image(charge, 3, 1, usize::MAX).is_err());
     Ok(())
 }
+
+#[test]
+fn reduced_text_graph_cannot_admit_the_8b_projector() -> Result<()> {
+    let gguf = checkpoint()?;
+    let (model, text) = fixture(&gguf)?;
+    let plan = text.into_resident(&model, &gguf, 9)?;
+    let projector = crate::qwen3vl_vision::Qwen3VlProjector::for_test(
+        gguf.checkpoint_id(),
+        gguf.get("output_norm.weight").unwrap(),
+    );
+    let vision = projector.device_plan(64, 64)?;
+    assert!(plan.hag_unified_requirements(&vision).is_err());
+    assert!(plan.hag_unified_expected(&vision, 0, 8, None).is_err());
+    Ok(())
+}

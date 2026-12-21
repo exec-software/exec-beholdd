@@ -11,10 +11,10 @@ use crate::qwen3vl_vision::encoder::VisionFeatures;
 const VISION_END: u32 = VISION_START + 1;
 const IMAGE_PAD: u32 = VISION_START + 3;
 
-/// A validated image span and the corresponding features borrowed from one
-/// encoder pass. Construct once for the prompt and retain through cached decode.
+/// Geometry is independent of whether the four feature matrices live on
+/// the host or the execution device. Validate exactly once per request.
 #[derive(Debug)]
-pub(crate) struct VisualPrompt<'a> {
+pub(crate) struct VisualLayout {
     first: usize,
     end: usize,
     width: usize,
@@ -22,30 +22,10 @@ pub(crate) struct VisualPrompt<'a> {
     dim: usize,
     hidden_len: usize,
     feature_span: Range<usize>,
-    merged: &'a [f32],
-    deepstack: &'a [Vec<f32>; 3],
 }
 
-impl<'a> VisualPrompt<'a> {
-    pub(super) fn new(tokens: &[u32], features: &'a VisionFeatures, dim: usize) -> Result<Self> {
-        Self::from_rows(
-            tokens,
-            features.grid_width(),
-            features.grid_height(),
-            dim,
-            features.merged(),
-            features.deepstack(),
-        )
-    }
-
-    pub(crate) fn from_rows(
-        tokens: &[u32],
-        width: usize,
-        height: usize,
-        dim: usize,
-        merged: &'a [f32],
-        deepstack: &'a [Vec<f32>; 3],
-    ) -> Result<Self> {
+impl VisualLayout {
+    pub(crate) fn new(tokens: &[u32], width: usize, height: usize, dim: usize) -> Result<Self> {
         ensure!(
             width > 0 && height > 0 && dim > 0,
             "empty image feature geometry"
@@ -75,16 +55,6 @@ impl<'a> VisualPrompt<'a> {
         // Both endpoints fit because the checked full hidden size includes
         // both delimiters. Only the placeholders receive visual features.
         let feature_span = first * dim..end * dim;
-        for rows in std::iter::once(merged).chain(deepstack.iter().map(Vec::as_slice)) {
-            ensure!(
-                rows.len() == feature_span.len(),
-                "image feature shape mismatch"
-            );
-            ensure!(
-                rows.iter().all(|x| x.is_finite()),
-                "nonfinite image features"
-            );
-        }
         Ok(Self {
             first,
             end,
@@ -93,17 +63,11 @@ impl<'a> VisualPrompt<'a> {
             dim,
             hidden_len,
             feature_span,
-            merged,
-            deepstack,
         })
     }
 
-    fn image_rows<'h>(&self, hidden: &'h mut [f32]) -> Result<&'h mut [f32]> {
-        ensure!(
-            hidden.len() == self.hidden_len,
-            "expected the full image prefill buffer"
-        );
-        Ok(&mut hidden[self.feature_span.clone()])
+    pub(crate) fn feature_len(&self) -> usize {
+        self.feature_span.len()
     }
 
     pub(super) fn contains(&self, position: usize) -> bool {
@@ -112,40 +76,11 @@ impl<'a> VisualPrompt<'a> {
 
     // The whole prompt was checked before any device work. Chunk boundaries
     // never reset these offsets and cached decode positions have no image row.
-    fn row_range(&self, absolute: usize) -> Option<Range<usize>> {
+    pub(crate) fn row_range(&self, absolute: usize) -> Option<Range<usize>> {
         self.contains(absolute).then(|| {
             let start = (absolute - self.first) * self.dim;
             start..start + self.dim
         })
-    }
-
-    pub(crate) fn merged_row(&self, absolute: usize) -> Option<&[f32]> {
-        Some(&self.merged[self.row_range(absolute)?])
-    }
-
-    pub(crate) fn residual_row(&self, layer: usize, absolute: usize) -> Option<&[f32]> {
-        Some(&self.deepstack.get(layer)?[self.row_range(absolute)?])
-    }
-
-    pub(super) fn embed(&self, hidden: &mut [f32]) -> Result<()> {
-        self.image_rows(hidden)?.copy_from_slice(self.merged);
-        Ok(())
-    }
-
-    pub(super) fn after_layer(&self, layer: usize, hidden: &mut [f32]) -> Result<()> {
-        if let Some(residual) = self.deepstack.get(layer) {
-            let rows = self.image_rows(hidden)?;
-            ensure!(
-                rows.iter()
-                    .zip(residual)
-                    .all(|(x, delta)| (x + delta).is_finite()),
-                "nonfinite image residual after language layer {layer}"
-            );
-            for (x, delta) in rows.iter_mut().zip(residual) {
-                *x += delta;
-            }
-        }
-        Ok(())
     }
 
     fn coordinates(&self, absolute: usize) -> [usize; 3] {
@@ -189,6 +124,105 @@ impl<'a> VisualPrompt<'a> {
     }
 }
 
+/// A validated image span and the corresponding features borrowed from one
+/// encoder pass. Construct once for the prompt and retain through cached decode.
+#[derive(Debug)]
+pub(crate) struct VisualPrompt<'a> {
+    pub(crate) layout: VisualLayout,
+    merged: &'a [f32],
+    deepstack: &'a [Vec<f32>; 3],
+}
+
+impl<'a> VisualPrompt<'a> {
+    pub(super) fn new(tokens: &[u32], features: &'a VisionFeatures, dim: usize) -> Result<Self> {
+        Self::from_rows(
+            tokens,
+            features.grid_width(),
+            features.grid_height(),
+            dim,
+            features.merged(),
+            features.deepstack(),
+        )
+    }
+
+    pub(crate) fn from_rows(
+        tokens: &[u32],
+        width: usize,
+        height: usize,
+        dim: usize,
+        merged: &'a [f32],
+        deepstack: &'a [Vec<f32>; 3],
+    ) -> Result<Self> {
+        let layout = VisualLayout::new(tokens, width, height, dim)?;
+        for rows in std::iter::once(merged).chain(deepstack.iter().map(Vec::as_slice)) {
+            ensure!(
+                rows.len() == layout.feature_len(),
+                "image feature shape mismatch"
+            );
+            ensure!(
+                rows.iter().all(|x| x.is_finite()),
+                "nonfinite image features"
+            );
+        }
+        Ok(Self {
+            layout,
+            merged,
+            deepstack,
+        })
+    }
+
+    pub(super) fn contains(&self, position: usize) -> bool {
+        self.layout.contains(position)
+    }
+
+    pub(crate) fn rope_at(
+        &self,
+        frequencies: &[f64],
+        absolute: usize,
+        cos: &mut [f32],
+        sin: &mut [f32],
+    ) -> Result<()> {
+        self.layout.rope_at(frequencies, absolute, cos, sin)
+    }
+
+    fn image_rows<'h>(&self, hidden: &'h mut [f32]) -> Result<&'h mut [f32]> {
+        ensure!(
+            hidden.len() == self.layout.hidden_len,
+            "expected the full image prefill buffer"
+        );
+        Ok(&mut hidden[self.layout.feature_span.clone()])
+    }
+
+    pub(crate) fn merged_row(&self, absolute: usize) -> Option<&[f32]> {
+        Some(&self.merged[self.layout.row_range(absolute)?])
+    }
+
+    pub(crate) fn residual_row(&self, layer: usize, absolute: usize) -> Option<&[f32]> {
+        Some(&self.deepstack.get(layer)?[self.layout.row_range(absolute)?])
+    }
+
+    pub(super) fn embed(&self, hidden: &mut [f32]) -> Result<()> {
+        self.image_rows(hidden)?.copy_from_slice(self.merged);
+        Ok(())
+    }
+
+    pub(super) fn after_layer(&self, layer: usize, hidden: &mut [f32]) -> Result<()> {
+        if let Some(residual) = self.deepstack.get(layer) {
+            let rows = self.image_rows(hidden)?;
+            ensure!(
+                rows.iter()
+                    .zip(residual)
+                    .all(|(x, delta)| (x + delta).is_finite()),
+                "nonfinite image residual after language layer {layer}"
+            );
+            for (x, delta) in rows.iter_mut().zip(residual) {
+                *x += delta;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,10 +244,10 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            assert_eq!(wide.coordinates(index + 2), [2, 2 + y, 2 + x]);
+            assert_eq!(wide.layout.coordinates(index + 2), [2, 2 + y, 2 + x]);
         }
-        assert_eq!(tall.coordinates(4), [2, 3, 2]);
-        assert_eq!(tall.coordinates(7), [2, 4, 3]);
+        assert_eq!(tall.layout.coordinates(4), [2, 3, 2]);
+        assert_eq!(tall.layout.coordinates(7), [2, 4, 3]);
         for view in [&wide, &tall] {
             assert_eq!(
                 (0..12)
@@ -221,11 +255,11 @@ mod tests {
                     .collect::<Vec<_>>(),
                 [2, 3, 4, 5, 6, 7]
             );
-            assert_eq!(view.coordinates(1), [1; 3]);
-            assert_eq!(view.coordinates(8), [5; 3]);
-            assert_eq!(view.coordinates(9), [6; 3]);
-            assert_eq!(view.coordinates(10), [7; 3]);
-            assert_eq!(view.coordinates(100), [97; 3]);
+            assert_eq!(view.layout.coordinates(1), [1; 3]);
+            assert_eq!(view.layout.coordinates(8), [5; 3]);
+            assert_eq!(view.layout.coordinates(9), [6; 3]);
+            assert_eq!(view.layout.coordinates(10), [7; 3]);
+            assert_eq!(view.layout.coordinates(100), [97; 3]);
         }
         Ok(())
     }
@@ -269,7 +303,7 @@ mod tests {
             assert_eq!(&hidden[..4], &[-8.0; 4]);
             assert_eq!(&hidden[8..], &[-8.0; 4]);
         }
-        assert_eq!(visual.coordinates(6), [6; 3]);
+        assert_eq!(visual.layout.coordinates(6), [6; 3]);
         Ok(())
     }
 
