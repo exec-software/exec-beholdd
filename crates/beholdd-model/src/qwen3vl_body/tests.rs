@@ -387,8 +387,22 @@ fn resource_and_checkpoint_refusals_precede_reads() -> Result<()> {
 
 #[test]
 fn interrupted_layers_and_callbacks_discard_kv_and_allow_reuse() -> Result<()> {
+    check_interrupted_requests(false)
+}
+
+#[test]
+fn device_ffn_interruption_releases_views_and_allows_retry() -> Result<()> {
+    check_interrupted_requests(true)
+}
+
+fn check_interrupted_requests(device_ffn: bool) -> Result<()> {
     let gguf = checkpoint()?;
     let (model, plan) = fixture(&gguf)?;
+    let plan = if device_ffn {
+        plan.with_device_ffn()
+    } else {
+        plan
+    };
     let source = Source::new(&gguf);
     let device = CpuExecutionDevice::new();
     let mut prepared = plan.prepare_streamed(&device, &source, plan.memory(), &mut || Ok(()))?;
@@ -410,6 +424,15 @@ fn interrupted_layers_and_callbacks_discard_kv_and_allow_reuse() -> Result<()> {
     assert_eq!(prepared.body_stats().read_attempts, 8);
     assert_eq!(prepared.body_stats().completed_tiles, 7);
     assert_eq!(prepared.head_stats(), StreamStats::default());
+    // All activation checks completed before the injected down read error.
+    assert_eq!(
+        prepared.feed_forward_stats(),
+        FeedForwardStats {
+            finite_checks: if device_ffn { 3 } else { 0 },
+            swiglu_dispatches: u64::from(device_ffn),
+            completed_rows: 0,
+        }
+    );
 
     let cancelled = prepared
         .generate_with_scores(
@@ -475,14 +498,28 @@ fn interrupted_layers_and_callbacks_discard_kv_and_allow_reuse() -> Result<()> {
 
 #[test]
 fn prompt_chunks_share_uploads_without_changing_cached_scores() -> Result<()> {
+    check_prompt_chunks(false)
+}
+
+#[test]
+fn resident_prompt_chunks_preserve_scores_across_uneven_tails() -> Result<()> {
+    check_prompt_chunks(true)
+}
+
+fn check_prompt_chunks(device_ffn: bool) -> Result<()> {
     let gguf = checkpoint()?;
     let device = CpuExecutionDevice::new();
     for (width, prompt_passes) in [(1, 7), (2, 4), (4, 3)] {
         let (model, scalar) = fixture(&gguf)?;
         let max = scalar.memory();
         let plan = scalar.with_prefill_size(width)?;
+        let plan = if device_ffn {
+            plan.with_device_ffn()
+        } else {
+            plan
+        };
         let source = Source::new(&gguf);
-        if width > 1 {
+        if width > 1 || device_ffn {
             assert!(plan
                 .prepare_streamed(&device, &source, max, &mut || Ok(()))
                 .is_err());
@@ -507,7 +544,19 @@ fn prompt_chunks_share_uploads_without_changing_cached_scores() -> Result<()> {
             },
         )?;
         assert_eq!(output.generated, reference.generated);
-        assert_eq!(rows, reference.step_logits);
+        assert!(rows
+            .iter()
+            .map(|v| v.to_bits())
+            .eq(reference.step_logits.iter().map(|v| v.to_bits())));
+        let evaluated = if device_ffn { 8 } else { 0 };
+        assert_eq!(
+            prepared.feed_forward_stats(),
+            FeedForwardStats {
+                finite_checks: 3 * evaluated,
+                swiglu_dispatches: evaluated,
+                completed_rows: evaluated,
+            }
+        );
         let stats = prepared.body_stats();
         // Seven prompt lookups, one decode lookup, and one set of seven
         // projection uploads per chunk and for the single cached position.
@@ -522,5 +571,106 @@ fn prompt_chunks_share_uploads_without_changing_cached_scores() -> Result<()> {
     for invalid in [0, 3, 5, usize::MAX] {
         assert!(fixture(&gguf)?.1.with_prefill_size(invalid).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn device_ffn_preflights_combined_scratch_checker_and_all_live_views() -> Result<()> {
+    let gguf = checkpoint()?;
+    let (model, plan) = fixture(&gguf)?;
+    assert!(plan.device_ffn_cost().is_none());
+    let ordinary = plan.body_cost();
+    let plan = plan
+        .with_device_ffn()
+        .with_prefill_size(4)?
+        .with_device_ffn();
+    let memory = plan.memory();
+    assert_eq!(memory.tensor_bytes, 4 * (256 + 2 + 4 * 3 * 256) + 276);
+    assert_eq!(memory.host_row_bytes, 4 * 4 * 256 + 262_144);
+    assert_eq!(
+        plan.body_cost(),
+        BodyCost {
+            allocated_bytes: ordinary.allocated_bytes - 3 * 256 * 4,
+            readback_bytes: ordinary.readback_bytes - 2 * 256 * 4,
+            ..ordinary
+        }
+    );
+    assert_eq!(
+        plan.device_ffn_cost(),
+        Some(FeedForwardCost {
+            reuse_write_bytes: 256 * 4,
+            operations: FeedForwardStats {
+                finite_checks: 3,
+                swiglu_dispatches: 1,
+                completed_rows: 1,
+            }
+        })
+    );
+    let device = CpuExecutionDevice::new();
+    let spec = device.finite_check_spec().unwrap();
+    for invalid in [
+        beholdd_backend::execution::FiniteCheckSpec {
+            max_elements: 255,
+            ..spec
+        },
+        beholdd_backend::execution::FiniteCheckSpec {
+            host_scratch_bytes: 262_145,
+            ..spec
+        },
+        beholdd_backend::execution::FiniteCheckSpec {
+            resident_tensor_bytes: 277,
+            ..spec
+        },
+    ] {
+        assert!(plan.validate_checker(invalid).is_err());
+    }
+    let source = Source::new(&gguf);
+    for limits in [
+        TextMemory {
+            tensor_bytes: memory.tensor_bytes - 1,
+            ..memory
+        },
+        TextMemory {
+            host_row_bytes: memory.host_row_bytes - 1,
+            ..memory
+        },
+    ] {
+        assert!(plan
+            .prepare_streamed(&device, &source, limits, &mut || Ok(()))
+            .is_err());
+    }
+    #[cfg(all(target_os = "linux", feature = "hag-native"))]
+    {
+        let (config, recording) = plan.hag_requirements()?;
+        assert_eq!(u64::from(config.tensor_capacity_bytes), memory.tensor_bytes);
+        assert_eq!(recording.tensor_allocations, 15);
+        assert_eq!(recording.auxiliary_allocations, 1);
+        assert_eq!(recording.retained_allocation_references, 3);
+        assert_eq!(recording.max_batch_dispatches, 1);
+    }
+    let mut polls = 0;
+    let cancelled = plan.prepare_streamed(&device, &source, memory, &mut || {
+        polls += 1;
+        ensure!(polls < 3, "cancel after checker preparation");
+        Ok(())
+    });
+    assert!(cancelled.is_err());
+    assert_eq!(polls, 3);
+    let mut prepared = plan.prepare_streamed(&device, &source, memory, &mut || Ok(()))?;
+    let short = plan.working_bytes(&model, 3, 1)? - 1;
+    assert!(prepared
+        .generate_with_scores(
+            &model,
+            &[0, 0, 1],
+            1,
+            &[],
+            short,
+            || Ok(()),
+            |_| panic!("unexpected token"),
+            |_| panic!("unexpected scores"),
+        )
+        .is_err());
+    assert_eq!(source.packed_reads.load(Ordering::Relaxed), 0);
+    assert_eq!(prepared.feed_forward_stats(), FeedForwardStats::default());
     Ok(())
 }

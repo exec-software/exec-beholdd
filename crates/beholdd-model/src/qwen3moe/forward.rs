@@ -1415,6 +1415,17 @@ impl Qwen3Moe {
         drop(ffn_norm);
 
         let (ffn_output, experts, expert_weights, near_miss_experts) = match &layer.ffn {
+            FeedForward::Dense { .. } if streamed.as_ref().is_some_and(LayerRun::device_ffn) => {
+                // Keep both wide activations on the selected device. Only the
+                // down result crosses back for the host residual connection.
+                let mut output = zeroed_f32(hidden_len, "device FFN output")?;
+                streamed
+                    .as_mut()
+                    .context("missing streamed FFN layer")?
+                    .feed_forward(&ffn_input, &mut output)
+                    .context("executing device FFN")?;
+                (output, Vec::new(), Vec::new(), Vec::new())
+            }
             FeedForward::Dense { gate, up, down } => {
                 let mut output = zeroed_f32(hidden_len, "dense FFN output")?;
                 let ff = self.cfg.expert_ff;
