@@ -2,6 +2,9 @@
 //! body binder checks the exact role and shape of each matrix. This primitive
 //! bounds all allocations and publishes only complete, finite output rows.
 
+mod ffn;
+pub(super) use ffn::feed_forward;
+
 use anyhow::{ensure, Context, Result};
 use beholdd_backend::execution::{ExecutionDevice, F32TensorView, LinearMode};
 use beholdd_format::{CheckpointId, GgmlType, GgufTensor};
