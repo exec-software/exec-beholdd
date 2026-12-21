@@ -261,15 +261,20 @@ pub(crate) fn prepare_chat(
             },
         ));
     }
-    if enable_thinking.is_some() || preserve_thinking.is_some() {
+    let qwen3 =
+        matches!(template, ChatTemplate::Checkpoint(Some(value)) if value == QWEN3_CHAT_TEMPLATE);
+    if preserve_thinking.is_some() || (enable_thinking.is_some() && !qwen3) {
         return Err(ProtocolError::messages(
             "thinking options are unsupported for this checkpoint template",
         ));
     }
-    Ok((
-        render_prompt_for_template(messages, tools, template)?,
-        output_dialect_for_template(template)?,
-    ))
+    let mut prompt = render_prompt_for_template(messages, tools, template)?;
+    if enable_thinking == Some(false) {
+        // The exact Qwen3 template closes an empty reasoning block in the
+        // generation prompt. This prefix counts toward the admitted context.
+        prompt.push_str("<think>\n\n</think>\n\n");
+    }
+    Ok((prompt, output_dialect_for_template(template)?))
 }
 
 pub(crate) fn render_prompt_for_template(
@@ -486,8 +491,8 @@ fn render_qwen3(
         }
         prompt.push_str("<|im_end|>\n");
     }
-    // The request API has no enable_thinking option. /no_think remains ordinary
-    // user text, so do not inject the template's explicitly-disabled prefix.
+    // /no_think remains ordinary user text. Only prepare_chat applies the
+    // explicit enable_thinking option to this generation prompt.
     prompt.push_str("<|im_start|>assistant\n");
     Ok(prompt)
 }
@@ -1761,6 +1766,40 @@ mod tests {
     }
 
     #[test]
+    fn qwen3_thinking_only_changes_the_generation_prefix_for_explicit_false() {
+        let turns = messages(json!([
+            {"role":"user","content":"q /no_think"},
+            {"role":"assistant","content":"<think>prior</think>answer"},
+            {"role":"user","content":"continue"}
+        ]));
+        let template = ChatTemplate::Checkpoint(Some(QWEN3_CHAT_TEMPLATE.into()));
+        for tools in [vec![], vec![tool()]] {
+            let default = render_prompt_for_template(&turns, &tools, &template).unwrap();
+            assert!(default.ends_with("<|im_start|>assistant\n"));
+            for enabled in [None, Some(true), Some(false)] {
+                let (prompt, dialect) =
+                    prepare_chat(&turns, &tools, &template, enabled, None).unwrap();
+                assert!(matches!(dialect, OutputDialect::Qwen3Json));
+                let suffix = if enabled == Some(false) {
+                    "<think>\n\n</think>\n\n"
+                } else {
+                    ""
+                };
+                assert_eq!(prompt, format!("{default}{suffix}"));
+            }
+        }
+        for other in [
+            ChatTemplate::Legacy,
+            ChatTemplate::Checkpoint(Some(QWEN3_CODER_CHAT_TEMPLATE.into())),
+            ChatTemplate::Checkpoint(Some(format!("{QWEN3_CHAT_TEMPLATE}\n"))),
+        ] {
+            for enabled in [true, false] {
+                assert!(prepare_chat(&turns, &[], &other, Some(enabled), None).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn qwen3_refuses_invalid_metadata_and_extra_request_fields() {
         let template = ChatTemplate::Checkpoint(Some(QWEN3_CHAT_TEMPLATE.into()));
         let plain = messages(json!([{"role":"user","content":"q"}]));
@@ -1774,7 +1813,7 @@ mod tests {
         ] {
             assert!(render_prompt_for_template(&messages(value), &[], &template).is_err());
         }
-        assert!(prepare_chat(&plain, &[], &template, Some(false), None).is_err());
+        assert!(prepare_chat(&plain, &[], &template, Some(false), Some(true)).is_err());
         assert!(render_prompt_for_template(
             &messages(json!([
                 {"role":"assistant", "content":"a", "reasoning_content":"r"}

@@ -1186,12 +1186,48 @@ async fn qwen3_invalid_tools_and_history_release_admission_for_a_valid_tool_requ
 }
 
 #[tokio::test]
-async fn thinking_options_remain_unsupported_for_qwen3_before_planning() {
+async fn qwen3_thinking_flag_reaches_planning_and_generation_in_both_modes() {
+    for stream in [false, true] {
+        for enabled in [false, true] {
+            let runtime = Arc::new(TemplateRuntime::new(ChatTemplate::Checkpoint(Some(
+                super::protocol::QWEN3_CHAT_TEMPLATE.into(),
+            ))));
+            let response = router(runtime.clone())
+                .oneshot(request(
+                    Method::POST,
+                    "/v1/chat/completions",
+                    completion_request(json!({"enable_thinking": enabled, "stream": stream})),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body_text(response).await;
+            assert!(body.contains("rendered"));
+            assert!(!body.contains("<think>"));
+            assert_eq!(
+                *runtime.events.lock().unwrap(),
+                ["template", "plan", "generate"]
+            );
+            let requests = runtime.inner.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let prefix = "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n";
+            let suffix = if enabled {
+                ""
+            } else {
+                "<think>\n\n</think>\n\n"
+            };
+            assert_eq!(requests[0].prompt, format!("{prefix}{suffix}"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn qwen3_rejects_openmythos_only_thinking_fields_before_planning() {
     let runtime = Arc::new(TemplateRuntime::new(ChatTemplate::Checkpoint(Some(
         super::protocol::QWEN3_CHAT_TEMPLATE.into(),
     ))));
     for extra in [
-        json!({"enable_thinking":false}),
+        json!({"enable_thinking":false,"preserve_thinking":false}),
         json!({"messages":[{"role":"assistant","content":"a","reasoning_content":"r"}]}),
     ] {
         let response = router(runtime.clone())
