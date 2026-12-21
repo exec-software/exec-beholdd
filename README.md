@@ -21,7 +21,9 @@ All six await qualification.
 HAG is an explicitly selected experimental backend, including scoped dense-Qwen3
 qualification and ongoing OpenMythos development. CPU remains the default.
 The [8B HAG development probe](docs/qwen3vl-hag-coverage.md#stream-the-language-matrices)
-streams all 254 packed language matrices. Qwen3-VL serving stays on CPU. Vulkan and HIP
+streams all 254 packed language matrices. An [optional device FFN](docs/qwen3vl-hag-coverage.md#keep-feed-forward-activations-on-the-device)
+keeps gate and up activations on the device through the down projection.
+Qwen3-VL serving stays on CPU. Vulkan and HIP
 operator benchmarks are separate from serving qualification.
 
 The public source history starts at rolling version **v1**. Cargo's `0.0.1`

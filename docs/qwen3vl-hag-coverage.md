@@ -1,7 +1,9 @@
 # Qwen3-VL-8B GPU migration
 
 The [streamed text path](#stream-the-language-matrices) covers all 254 packed
-language matrices in development. The isolated head path below can still
+language matrices in development. The [device FFN option](#keep-feed-forward-activations-on-the-device)
+retains intermediate gate and up values through the down projection.
+The isolated head path below can still
 exercise just the untied output projection after the final language
 RMSNorm. It takes one 4,096-element vector and produces 151,936 scores. It
 has no KV state, image coordinates or dependencies on earlier GPU operators.
@@ -114,7 +116,8 @@ format checks and program slots.
 
 The schedule covers all 254 packed language matrices in the pinned 8B
 UD-Q4_K_XL export. CPU code still performs normalization, rotary positions,
-attention, KV updates, SwiGLU, residuals and greedy selection. There is no
+attention, KV updates, residuals and greedy selection. SwiGLU runs on the
+host by default and can run on the selected execution device. There is no
 image input to this diagnostic. Neither the HTTP nor embedded serving path
 opens this profile. No live GPU performance or accuracy result is available.
 
@@ -125,7 +128,8 @@ opens this profile. No live GPU performance or accuracy result is available.
    across consecutive prompt tokens. The default is one. A three-token
    tail uses two positions followed by one. Embeddings and cached decode
    always process a single row at a time.
-3. Check `memory()`, `working_bytes()` and, for HAG, `hag_requirements()`.
+3. Optionally select `with_device_ffn()`. Check `memory()`, `working_bytes()`
+   and, for HAG, `hag_requirements()` for that schedule.
    Budget the source cache, native staging, caller-owned data, allocator
    and driver overhead separately. Set up an explicit, serialized queue.
 4. Call `prepare_streamed` with the source, queue, ceilings and cancellation
@@ -160,7 +164,7 @@ both head passes and the one-time initialization of the persistent views.
 A 4,096-column matrix uses 512-row tiles. A 12,288-column down projection
 uses 170-row tiles to keep the decoded equivalent within 8 MiB. The largest
 packed tile is 1,720,320 bytes. Two persistent head views use 624,128 bytes.
-Each concurrent body position needs at most another 65,536 bytes of device
+With host SwiGLU each concurrent position needs another 65,536 bytes of device
 tensor capacity. The selected-row dispatch also binds a four-byte dummy
 parameter. The HAG arena plan reserves one auxiliary page.
 
@@ -218,6 +222,95 @@ released memory budget. Their queue ceilings are 2 and 4 MiB respectively.
 The respective 60- and 240-second cooperative limits cannot interrupt an
 in-flight device wait. Keep external hard time, thermal and memory limits.
 
+## Keep feed-forward activations on the device
+
+Select `TextPlan::with_device_ffn()` before querying memory or preparing
+the queue. The option is independent of prefill width. The default schedule
+still runs SwiGLU on the host. Both modes keep normalization, rotary positions,
+attention, KV, residuals and sampling on the host.
+
+The [device FFN](../crates/beholdd-model/src/qwen3vl_body/projection/ffn.rs)
+uploads the 4,096-element normalized input once. The gate and up projections
+write two separate 12,288-element views. A device check validates each
+projection before use. Three consecutive 4,096-element SwiGLU commands
+update the gate in place, with a fence after each command. A third check
+validates that result before the down projection. The original input view
+is now free for reuse. The scheduler fills it with NaNs, projects down into
+it and reads back just the 4,096-element result. It publishes the chunk
+only after checking every result and polling cancellation.
+
+Each layer needs 114,688 temporary tensor bytes per concurrent token.
+The permanent views are the two head tensors plus one 276-byte checker.
+Preparation requires an explicit finite-check capability. HAG program 13
+scans the view in place and returns only the 256-byte lane status. A missing
+write, nonfinite value, failed fence or cancellation terminates the request.
+The CPU rehearsal uses the same execution interface and a bounded host
+snapshot. Both modes reserve space for the larger checker scratch allowance.
+The memory planner accounts separately for packed weights and activations.
+
+### Device FFN transfer estimates
+
+The following totals cover two prompt tokens sharing uploads, one cached
+position and both vocabulary projections. They include the initial head and
+checker writes. The header-only report lists the alternative under
+`streamed_text.device_ffn`. The original `streamed_text.block_probe` stays
+the host SwiGLU baseline.
+
+| Logical work | Host SwiGLU | Device SwiGLU |
+| --- | ---: | ---: |
+| Packed weight bytes | 9,582,902,016 | 9,582,902,016 |
+| Host writes in bytes | 9,650,343,180 | 9,634,502,720 |
+| Host reads in bytes | 18,074,624 | 7,540,736 |
+| Peak tensor bytes | 755,200 | 853,780 |
+| Fenced dispatches | 10,641 | 11,289 |
+
+The device path removes 10,533,888 bytes of host reads. It adds 324
+status checks and 324 activation dispatches for 108 layer-token pairs.
+The packed weights still dominate transfers. These are calculated costs.
+Timing, numerical drift and the effect of the extra fences require hardware
+measurements.
+
+### Deferred device FFN checks
+
+First follow the [packed projection procedure](#deferred-packed-language-checks)
+for build paths, host limits, model prerequisites and baseline comparisons.
+Keep the same external supervision and run each step separately. Stop
+on any failure. These CPU rehearsals do not open a render node.
+
+```sh
+python3 tools/run_dev_guarded.py -- "$examples/hag_qwen3vl_quant_probe" --cpu-activation
+python3 tools/run_dev_guarded.py -- "$examples/hag_qwen3vl_head_probe" --cpu-ffn \
+  "${BEHOLDD_QWEN3_VL_MODEL:?}" "${BEHOLDD_QWEN3_VL_PROJECTOR:?}"
+```
+
+The activation probe needs no checkpoint. It uses two input pairs and
+guards both ends of each view. It checks all 24,576 gate outputs and
+verifies unchanged up inputs. The full FFN comparison covers all 36
+layers and both vocabulary rows. CPU rehearsals require bitwise agreement.
+
+Native SwiGLU uses approximate exponential and reciprocal instructions.
+Set separate absolute and relative tolerances for the activation and
+end-to-end comparisons **before** inspecting the results. Both values
+must be finite and between zero and one inclusive. No default is supplied.
+For every value require `abs(actual - reference) <= atol + rtol * abs(reference)`.
+The original packed projection and host SwiGLU comparisons remain bitwise.
+
+```sh
+python3 tools/run_dev_guarded.py -- env HAG_TRACE_SUBMISSION=0 \
+  "$examples/hag_qwen3vl_quant_probe" --native-activation "${BEHOLDD_HAG_RENDER_NODE:?}" \
+  --atol "${ACTIVATION_ATOL:?}" --rtol "${ACTIVATION_RTOL:?}"
+python3 tools/run_dev_guarded.py -- env HAG_TRACE_SUBMISSION=0 \
+  "$examples/hag_qwen3vl_head_probe" --native-ffn "${BEHOLDD_HAG_RENDER_NODE:?}" \
+  "${BEHOLDD_QWEN3_VL_MODEL:?}" "${BEHOLDD_QWEN3_VL_PROJECTOR:?}" \
+  --atol "${LOGIT_ATOL:?}" --rtol "${LOGIT_RTOL:?}"
+```
+
+The native activation check expects six finite checks and six activation
+dispatches. The full comparison also requires identical greedy IDs,
+callback order, withheld stop handling and termination across all 303,872
+finite scores. Both checks verify queue counters and resource retirement.
+An accepted diagnostic does not enable GPU serving or image input.
+
 ## Operator inventory
 
 The language checkpoint contains 399 tensors totaling 5,142,740,992 encoded
@@ -245,7 +338,7 @@ execution time.
 
 The resident dense model planner requires `qwen3` with a tied Q8_0 vocabulary.
 It rejects this graph. DenseQwen3's BF16 shader cannot decode F16. A device-resident language graph still needs
-normalization, attention and KV, the 12,288-wide SwiGLU activation,
+normalization, attention and KV,
 multimodal rotary coordinates, residuals and DeepStack additions. A GPU encoder needs F16 patch and linear operations,
 position interpolation, affine LayerNorm, GELU and noncausal attention.
 

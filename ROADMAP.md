@@ -434,8 +434,10 @@ own BF16 projector. [Product replacement](docs/research/native-qwen36-vision.md)
 still needs independent reference and end-to-end evidence for that exact pair
 before changing Antimatter. The [GPU migration](docs/qwen3vl-hag-coverage.md)
 covers the isolated head and a streamed schedule for all 254 packed
-language matrices, with one-, two- and four-token prefill chunks. Hardware
-qualification and device-resident activations, KV and attention remain open.
+language matrices, with one-, two- and four-token prefill chunks.
+The optional device FFN keeps intermediate activations on the queue
+and uses status-only finite checks. Hardware qualification, device-resident
+attention and KV, residuals, normalization and the vision encoder remain open.
 Qwen3-VL serving stays on CPU.
 
 ---
