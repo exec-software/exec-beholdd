@@ -436,8 +436,10 @@ before changing Antimatter. The [GPU migration](docs/qwen3vl-hag-coverage.md)
 covers the isolated head and a streamed schedule for all 254 packed
 language matrices, with one-, two- and four-token prefill chunks.
 The optional device FFN keeps intermediate activations on the queue
-and uses status-only finite checks. Hardware qualification, device-resident
-attention and KV, residuals, normalization and the vision encoder remain open.
+and uses status-only finite checks. The resident text schedule adds
+device attention, KV, residuals, normalization and rotary transforms.
+[Qualification](docs/qwen3vl-hag-coverage.md#deferred-resident-text-checks),
+multimodal positions, DeepStack injection and the vision encoder remain open.
 Qwen3-VL serving stays on CPU.
 
 ---

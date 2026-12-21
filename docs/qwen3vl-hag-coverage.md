@@ -3,6 +3,8 @@
 The [streamed text path](#stream-the-language-matrices) covers all 254 packed
 language matrices in development. The [device FFN option](#keep-feed-forward-activations-on-the-device)
 retains intermediate gate and up values through the down projection.
+The [resident text graph](#resident-text-graph) runs all decoder blocks
+and keeps the KV cache on the selected device.
 The isolated head path below can still
 exercise just the untied output projection after the final language
 RMSNorm. It takes one 4,096-element vector and produces 151,936 scores. It
@@ -115,7 +117,7 @@ profile. The older `Qwen35Probe` and dense serving profile keep their own
 format checks and program slots.
 
 The schedule covers all 254 packed language matrices in the pinned 8B
-UD-Q4_K_XL export. CPU code still performs normalization, rotary positions,
+UD-Q4_K_XL export. In the hybrid schedules the CPU handles normalization, rotary positions,
 attention, KV updates, residuals and greedy selection. SwiGLU runs on the
 host by default and can run on the selected execution device. There is no
 image input to this diagnostic. Neither the HTTP nor embedded serving path
@@ -311,6 +313,109 @@ callback order, withheld stop handling and termination across all 303,872
 finite scores. Both checks verify queue counters and resource retirement.
 An accepted diagnostic does not enable GPU serving or image input.
 
+## Resident text graph
+
+The [resident schedule](../crates/beholdd-model/src/qwen3vl_body/resident.rs)
+keeps the hidden state, attention, KV cache, RMSNorm weights, residuals and
+SwiGLU on one execution device for all 36 transformer blocks. The host
+supplies text rotary coefficients, streams each packed matrix tile, checks
+status and selects greedy tokens from complete vocabulary rows. Only the
+status packets and vocabulary scores need host readback on HAG.
+This is a development path for text. The server continues to use CPU.
+
+Bind the same model and open language file with
+`TextPlan::bind(&model, &language)?.with_prefill_size(2)?.into_resident(&model, &language, capacity)?`.
+The capacity must cover the prompt plus at most `steps - 1` cached positions.
+The supported range is 1 through the smaller of 2,048 and the checkpoint
+context. Check `memory()`, `working_bytes()` and, on HAG, `hag_requirements()`
+before `prepare`. Preparation uploads the 145 F32 normalization tensors
+once. The caller owns the device and source for the lifetime of the binding.
+
+`generate_with_scores` processes each prompt chunk through every layer.
+It takes the largest permitted width of four, two or one that fits the
+remaining prompt. Only the last prompt row needs the output head. Decode
+then appends one position at a time. Keys and values go directly into
+the current layer's suffix. Attention can see only the populated prefix
+and applies a causal mask within the new chunk. A chunk commits after its
+last layer. Every request starts at position zero, including after an
+interrupted append. The next request overwrites each suffix before use.
+There is no cross-request prefix reuse or fallback to a second device.
+
+### Cache and transfer estimates
+
+The header-only report lists separate queue plans under
+`streamed_text.resident_text.alternatives`. Each position reserves
+294,912 bytes for 36 pairs of 1,024-element F32 key and value rows.
+A 2,048-position cache consumes 576 MiB. The two-row probe reserves only
+three positions, or 884,736 bytes. The same 870,912-byte scratch tensor
+serves the attention and feed-forward phases at different times.
+The graph also retains 1,232,896 bytes of normalization weights and a
+276-byte finite checker. The largest packed tile is 1,720,320 bytes.
+
+For a CPU execution device, the logical device arenas also consume host
+RAM. The host row allowance covers the larger of finite-check scratch and
+the CPU attention snapshots, including the cached prefix. At width four
+and capacity 2,048 those snapshots can take 16,916,480 bytes. Separately
+allow for transfer staging, recording metadata, file caches, allocator and
+driver overhead, and data retained by callbacks.
+
+These projections include initialization, the two-token prompt, one cached
+position and two vocabulary projections. They exclude driver traffic.
+
+| Logical work | Device FFN | Resident text |
+| --- | ---: | ---: |
+| Packed weight bytes | 9,582,902,016 | 9,582,902,016 |
+| Host writes in bytes | 9,634,502,720 | 9,618,813,832 |
+| Host reads in bytes | 7,540,736 | 1,456,128 |
+| Peak tensor bytes | 853,780 | 2,988,820 |
+| Fenced dispatches | 11,289 | 39,233 |
+
+The resident schedule reads 940 status packets of 256 bytes and 303,872
+F32 scores. Host reads drop by about 81%, while the dispatch count more
+than triples. The 20,835 logical submissions include separate per-head
+normalizations and rotations. Packed uploads still dominate traffic.
+Hardware timing and numerical comparisons remain open.
+
+### Deferred resident text checks
+
+Follow the [packed language procedure](#deferred-packed-language-checks)
+for the build, supervision and file requirements. Run each step separately
+and stop on any failure. Review the CPU comparisons before any native run.
+
+```sh
+python3 tools/run_dev_guarded.py -- "$examples/hag_qwen3vl_quant_probe" --cpu-attention
+python3 tools/run_dev_guarded.py -- "$examples/hag_qwen3vl_head_probe" --cpu-resident \
+  "${BEHOLDD_QWEN3_VL_MODEL:?}" "${BEHOLDD_QWEN3_VL_PROJECTOR:?}"
+```
+
+The [attention probe](../crates/beholdd-model/examples/hag_qwen3vl_quant_probe/attention.rs)
+needs no weights. It appends two rows and then one cached row, leaving a
+fourth row guarded. It compares all 12,288 outputs with a full-sequence
+CPU reference. The [text probe](../crates/beholdd-model/examples/hag_qwen3vl_head_probe/resident.rs)
+uses the pinned pair, binds the projector for identity only and compares both
+full vocabulary rows with ordinary CPU decode. It also checks greedy IDs,
+callback order, stop handling and resource retirement. CPU comparisons
+require bitwise equality.
+
+Choose separate absolute and relative tolerances for each native comparison
+in advance. The [device FFN acceptance rule](#deferred-device-ffn-checks)
+applies to each value. Token and stop decisions must match exactly.
+
+```sh
+python3 tools/run_dev_guarded.py -- env HAG_TRACE_SUBMISSION=0 \
+  "$examples/hag_qwen3vl_quant_probe" --native-attention "${BEHOLDD_HAG_RENDER_NODE:?}" \
+  --atol "${ATTENTION_ATOL:?}" --rtol "${ATTENTION_RTOL:?}"
+python3 tools/run_dev_guarded.py -- env HAG_TRACE_SUBMISSION=0 \
+  "$examples/hag_qwen3vl_head_probe" --native-resident "${BEHOLDD_HAG_RENDER_NODE:?}" \
+  "${BEHOLDD_QWEN3_VL_MODEL:?}" "${BEHOLDD_QWEN3_VL_PROJECTOR:?}" \
+  --atol "${RESIDENT_ATOL:?}" --rtol "${RESIDENT_RTOL:?}"
+```
+
+The attention check expects 10 submissions and 296 dispatches. The text
+check uses an 8 MiB queue ceiling and checks cumulative counts after
+preparation and each sampled row. This ceiling applies only to the fixed
+three-position diagnostic. Neither check enables GPU serving.
+
 ## Operator inventory
 
 The language checkpoint contains 399 tensors totaling 5,142,740,992 encoded
@@ -337,9 +442,9 @@ Covering a large fraction of bytes does not imply the same fraction of
 execution time.
 
 The resident dense model planner requires `qwen3` with a tied Q8_0 vocabulary.
-It rejects this graph. DenseQwen3's BF16 shader cannot decode F16. A device-resident language graph still needs
-normalization, attention and KV,
-multimodal rotary coordinates, residuals and DeepStack additions. A GPU encoder needs F16 patch and linear operations,
+It rejects this graph. DenseQwen3's BF16 shader cannot decode F16. The resident text path
+still needs multimodal rotary coordinates and DeepStack additions for image
+input. A GPU encoder needs F16 patch and linear operations,
 position interpolation, affine LayerNorm, GELU and noncausal attention.
 
 ## Isolated head costs
