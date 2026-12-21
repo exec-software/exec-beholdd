@@ -13,7 +13,7 @@ use crate::{Config, QwenArchitecture, QwenModel};
 
 pub mod encoder;
 mod recorded;
-pub use recorded::{DeviceVisionMemory, DeviceVisionPlan};
+pub use recorded::{DeviceVisionMemory, DeviceVisionPlan, ResidentVisionFeatures};
 mod memory;
 pub mod patch;
 

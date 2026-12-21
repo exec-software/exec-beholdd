@@ -12,9 +12,12 @@ use beholdd_memory::{WeightAccess, WeightSource};
 use encoder::VisionFeatures;
 use patch::{patch_coordinates, position::taps, Image};
 
+mod feature;
 mod ops;
 #[cfg(all(target_os = "linux", feature = "hag-native"))]
 mod schedule;
+
+pub use feature::ResidentVisionFeatures;
 
 const HEAD: usize = WIDTH / HEADS;
 const AXIS: usize = HEAD / 4;
@@ -31,13 +34,14 @@ const PARAMS: usize = 2 * MERGED_WIDTH;
 pub struct DeviceVisionMemory {
     /// Encoded F16 tile reused across all patches.
     pub packed_bytes: u64,
-    /// One activation arena and one finite status packet.
+    /// Activation arena, finite status packet and any device-resident features.
     pub tensor_bytes: u64,
     /// Largest individual projector read.
     pub source_tile_bytes: u64,
-    /// Host work buffers, CPU execution snapshots and all four output matrices.
+    /// Host work buffers, CPU execution snapshots and any host-returned features.
     pub host_bytes: u64,
-    /// Portion of host_bytes retained as decoder features.
+    /// Four feature matrices, included in `host_bytes` for [`DeviceVisionPlan::memory`]
+    /// or `tensor_bytes` for [`DeviceVisionPlan::resident_memory`].
     pub feature_bytes: u64,
 }
 
@@ -62,10 +66,13 @@ impl Grid {
     fn elements(self) -> usize {
         self.count() * (3 * WIDTH + FFN + HEAD) + PARAMS
     }
+    fn feature_len(self) -> usize {
+        self.count() / (MERGE * MERGE) * PROJECTION
+    }
     fn memory(self) -> DeviceVisionMemory {
         let n = self.count();
         let packed_bytes = (TILE * MERGED_WIDTH * 2) as u64;
-        let feature_bytes = (4 * (1 + DEEPSTACK.len()) * n / (MERGE * MERGE) * PROJECTION) as u64;
+        let feature_bytes = (4 * (1 + DEEPSTACK.len()) * self.feature_len()) as u64;
         // CPU attention snapshots the entire K/V pair, one query, one result
         // and one score row. Finite checking is a separate phase.
         let snapshots = (2 * n * WIDTH + 2 * WIDTH + n).max(SCAN);
@@ -114,9 +121,33 @@ impl Qwen3VlProjector {
 }
 
 impl DeviceVisionPlan<'_> {
-    /// The admission ceilings for this grid.
+    /// Identity of the language model paired with this projector.
+    pub fn text_checkpoint_id(&self) -> CheckpointId {
+        self.model.text_checkpoint_id()
+    }
+
+    /// Number of merged features across the image.
+    pub fn grid_width(&self) -> usize {
+        self.grid.width / MERGE
+    }
+
+    /// Number of merged features down the image.
+    pub fn grid_height(&self) -> usize {
+        self.grid.height / MERGE
+    }
+
+    /// Admission ceilings for [`Self::encode`], including host output buffers.
     pub fn memory(&self) -> DeviceVisionMemory {
         self.grid.memory()
+    }
+
+    /// Admission ceilings for [`Self::encode_resident`]. The four matrices
+    /// share one allocation that outlives the encoder's temporary storage.
+    pub fn resident_memory(&self) -> DeviceVisionMemory {
+        let mut need = self.memory();
+        need.tensor_bytes += need.feature_bytes;
+        need.host_bytes -= need.feature_bytes;
+        need
     }
 
     /// Execute both patch filters, learned positions, 27 visual blocks and
@@ -130,13 +161,87 @@ impl DeviceVisionPlan<'_> {
         control: &mut dyn FnMut() -> Result<()>,
     ) -> Result<VisionFeatures> {
         control()?;
+        let image = self.admit(device, source, rgb, limits, self.memory())?;
+        let len = self.grid.feature_len();
+        let mut merged = Vec::new();
+        let mut deepstack = std::array::from_fn(|_| Vec::new());
+        self.execute(device, source, &image, control, |run, slot| {
+            let out = run.arena.out.view(0, len)?;
+            run.merge(slot, &out)?;
+            let dst = match slot {
+                Some(i) => &mut deepstack[i],
+                None => &mut merged,
+            };
+            *dst = run.read_features(&out)?;
+            Ok(())
+        })?;
+        ensure!(
+            merged.len() == len && deepstack.iter().all(|x| x.len() == len),
+            "incomplete recorded features"
+        );
+        Ok(VisionFeatures::from_device(
+            self.text_checkpoint_id(),
+            self.grid_width(),
+            self.grid_height(),
+            merged,
+            deepstack,
+        ))
+    }
+
+    /// Encode on a single vision and text queue. The four projections write
+    /// directly into their final views and remain private until all checks pass.
+    /// Native HAG callers need the combined multimodal profile and its budgets.
+    /// The standalone vision queue and schedule cover [`Self::encode`] only.
+    pub fn encode_resident(
+        &self,
+        device: &dyn ExecutionDevice,
+        source: &dyn WeightSource,
+        rgb: &[u8],
+        limits: DeviceVisionMemory,
+        control: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<ResidentVisionFeatures> {
+        control()?;
+        let image = self.admit(device, source, rgb, limits, self.resident_memory())?;
+        ensure!(
+            [12, 13, 14, 23]
+                .into_iter()
+                .all(|kind| device.supports(GgmlType(kind))),
+            "recorded resident vision requires a combined vision and text device"
+        );
+        // The long-lived output must precede checker and arena so their
+        // release leaves one contiguous region for decoder scratch.
+        let features = ResidentVisionFeatures::allocate(
+            device,
+            self.text_checkpoint_id(),
+            self.grid_width(),
+            self.grid_height(),
+            PROJECTION,
+        )?;
+        control()?;
+        self.execute(device, source, &image, control, |run, slot| {
+            let out = match slot {
+                Some(i) => &features.deepstack()[i],
+                None => features.merged(),
+            };
+            run.merge(slot, out)
+        })?;
+        Ok(features)
+    }
+
+    fn admit<'a>(
+        &self,
+        device: &dyn ExecutionDevice,
+        source: &dyn WeightSource,
+        rgb: &'a [u8],
+        limits: DeviceVisionMemory,
+        need: DeviceVisionMemory,
+    ) -> Result<Image<'a>> {
         let grid = self.grid;
         let image = Image::new(grid.width * PATCH, grid.height * PATCH, rgb)?;
         ensure!(
             source.checkpoint_id() == self.model.checkpoint_id(),
             "vision source checkpoint mismatch"
         );
-        let need = self.memory();
         ensure!(
             need.packed_bytes <= limits.packed_bytes
                 && need.tensor_bytes <= limits.tensor_bytes
@@ -155,6 +260,18 @@ impl DeviceVisionPlan<'_> {
                 && spec.host_scratch_bytes <= 4 * SCAN as u64,
             "device cannot execute the recorded F16 vision graph"
         );
+        Ok(image)
+    }
+
+    fn execute(
+        &self,
+        device: &dyn ExecutionDevice,
+        source: &dyn WeightSource,
+        image: &Image<'_>,
+        control: &mut dyn FnMut() -> Result<()>,
+        mut project: impl FnMut(&mut Run<'_, '_>, Option<usize>) -> Result<()>,
+    ) -> Result<()> {
+        let grid = self.grid;
         let checker = device.prepare_finite_check()?;
         control()?;
         let arena = Arena::new(grid, device)?;
@@ -171,29 +288,22 @@ impl DeviceVisionPlan<'_> {
             grid,
             arena: &arena,
         };
-        run.patches(&image)?;
-        let mut deepstack = std::array::from_fn(|_| Vec::new());
+        run.patches(image)?;
+        let mut completed = 0;
         for i in 0..LAYERS {
             run.block(i)
                 .with_context(|| format!("recorded image block {i}"))?;
-            if let Some(slot) = DEEPSTACK.iter().position(|layer| *layer == i) {
-                deepstack[slot] = run.merge(Some(i))?;
+            if DEEPSTACK.get(completed) == Some(&i) {
+                project(&mut run, Some(completed))?;
+                completed += 1;
             }
         }
-        let merged = run.merge(None)?;
-        let len = grid.count() / (MERGE * MERGE) * PROJECTION;
         ensure!(
-            merged.len() == len && deepstack.iter().all(|x| x.len() == len),
-            "incomplete recorded features"
+            completed == DEEPSTACK.len(),
+            "incomplete recorded DeepStack features"
         );
-        (run.control)()?;
-        Ok(VisionFeatures::from_device(
-            self.model.text_checkpoint_id(),
-            grid.width / MERGE,
-            grid.height / MERGE,
-            merged,
-            deepstack,
-        ))
+        project(&mut run, None)?;
+        (run.control)()
     }
 }
 
@@ -379,8 +489,9 @@ impl Run<'_, '_> {
         self.check(&a.hidden)
     }
 
-    fn merge(&mut self, layer: Option<usize>) -> Result<Vec<f32>> {
+    fn merge(&mut self, slot: Option<usize>, out: &F32TensorView) -> Result<()> {
         let a = self.arena;
+        let layer = slot.map(|i| DEEPSTACK[i]);
         let (norm, width, first, second) = match layer {
             Some(i) => (
                 format!("v.deepstack.{i}.norm"),
@@ -394,8 +505,10 @@ impl Run<'_, '_> {
         let up = a.wide.view(0, a.norm.len())?;
         self.linear(&first, &a.norm, &up, MERGED_WIDTH, MERGED_WIDTH)?;
         self.gelu(&up, MERGED_WIDTH, Gelu::Gaussian)?;
-        let out = a.out.view(0, self.grid.count() / 4 * PROJECTION)?;
-        self.linear(&second, &up, &out, MERGED_WIDTH, PROJECTION)?;
+        self.linear(&second, &up, out, MERGED_WIDTH, PROJECTION)
+    }
+
+    fn read_features(&mut self, out: &F32TensorView) -> Result<Vec<f32>> {
         let mut result = Vec::new();
         result.try_reserve_exact(out.len())?;
         result.resize(out.len(), f32::NAN);
