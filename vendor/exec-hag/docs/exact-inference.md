@@ -1,3 +1,8 @@
+<!--
+Copyright (C) 2008 - 2026 Execute Software.  All rights reserved.
+SPDX-License-Identifier: MIT
+-->
+
 # Exact inference: design and evaluation contract
 
 This is a research contract, not a throughput forecast or a claim of model support.
@@ -35,21 +40,23 @@ Report these separately:
 
 ## Keep specialized engines above HAG
 
-An architecture-specialized engine, including a possible Kimi engine written in
-C, owns model operators and token-generation semantics above the hardware layer.
-Its language alone supplies neither acceleration nor model support. Reuse
-Beholdd's checked checkpoint ranges, fit budgets, streaming policy and telemetry;
-do not introduce a model-specific duplicate cache or an implicit backend fallback.
-Any future C boundary needs explicit ownership, buffer bounds, errors,
-cancellation and completion rules; Rust object layouts are not a C ABI.
+An architecture-specialized engine owns model operators and token-generation
+semantics above the hardware layer. Its implementation language alone supplies
+neither acceleration nor model support. Reuse checked checkpoint ranges, fit
+budgets, streaming policy and telemetry; avoid duplicate model caches and
+implicit backend fallback.
 
-Beholdd's `beholdd-backend/src/execution.rs` provides the relevant staging seam:
-owned packed weights, owner-checked tensors, reusable recorded commands and
-explicit submission/wait. It currently has a sealed backend interface, not a
-public plugin ABI. In-flight work must retain resources even after an unwaited
-submission is dropped; conflicting host access must wait or refuse. HAG supplies
-hardware mechanisms, not tokenizer, routing policy or architecture semantics.
-Kernel support in Anomalous does not move those semantics into its kernel.
+An execution adapter should expose owned packed weights, owner-checked tensors,
+reusable commands and explicit submission/completion. In-flight work must retain
+resources even after an unwaited submission is dropped; conflicting host access
+must wait or refuse. HAG supplies hardware mechanisms, not tokenization, routing
+policy or architecture semantics. A future operating-system transport does not
+move inference semantics into the kernel.
+
+The existing [C ABI](../include/exec_hag.h) has explicit ownership, buffer bounds,
+status and synchronous completion rules. Rust object layouts are not a C ABI.
+Any future asynchronous interface also needs explicit cancellation and retirement
+rules; the current queue does not provide asynchronous resource sharing.
 
 ## Prioritize preservation of the reference
 
@@ -131,7 +138,7 @@ and failures alongside improvements. Speculation includes draft/verification
 cost and acceptance rate per committed token.
 
 A resident kernel benchmark is not model tokens/second. A native HAG dispatch
-proof is not a complete `ExecutionDevice`, supported architecture or serving
+proof is not a complete execution adapter, supported model architecture or serving
 release. Keep these gates separate from the
 [native backend qualification gates](native-backend.md) and do not change shipped
 defaults until the complete workload clears them.

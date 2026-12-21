@@ -1,6 +1,9 @@
+// Copyright (C) 2008 - 2026 Execute Software.  All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! HAG's standalone hardware foundation.
 //!
-//! Model formats, tokenizers, inference, and scheduling belong to Beholdd, not here.
+//! Model formats, tokenizers, inference, and scheduling belong to callers.
 //! Native Linux memory management is opt-in; general native compute is not implemented.
 //! The `native-probe` feature exposes one closed experimental shader test;
 //! `native-compute` adds an unsafe trusted-shader serial queue prototype. Neither
@@ -17,10 +20,17 @@ pub mod linux;
 
 use std::fmt;
 
+/// C ABI over the bounded compute queue, for non-Rust callers.
+///
+/// Gated on `capi` so a Rust-only build exports no C symbols. See
+/// [`capi`] for the ownership and panic rules the boundary enforces.
+#[cfg(all(feature = "capi", target_os = "linux"))]
+pub mod capi;
+
 /// What this build implements, independently of any installed hardware.
 ///
 /// These are library implementation flags, not device capabilities. Discovery must
-/// still succeed before allocating memory. They are not an Anomalous kernel ABI.
+/// still succeed before allocating memory. They do not define a kernel ABI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImplementationStatus {
     /// The Linux AMDGPU discovery/allocation transport was compiled in.

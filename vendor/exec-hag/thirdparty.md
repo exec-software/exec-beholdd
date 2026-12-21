@@ -1,3 +1,6 @@
+<!-- Copyright (C) 2008 - 2026 Execute Software.  All rights reserved.
+SPDX-License-Identifier: MIT -->
+
 # Third-party dependencies
 
 The standalone Rust library has one optional dependency. Exact versions and
@@ -28,3 +31,14 @@ https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/
 
 Historical dependencies of the archived C implementation remain under
 `legacy/`; they are not part of the root Cargo build.
+
+The files named `legacy/libs/unity/unity.c` and `unity.h` are small
+Execute Software-authored compatibility placeholders, not a vendored release
+of the upstream Unity test framework. The archived CMake files do not download
+Unity. If those placeholders are ever replaced with upstream source, preserve
+that release's copyright and license notices and record its exact version.
+
+Execute Software's header in an adapted file covers the project's contributions;
+it does not replace the upstream authors' notices. The complete upstream
+permission and warranty notices in the four Linux packet/UAPI source files must
+remain with redistributed copies.

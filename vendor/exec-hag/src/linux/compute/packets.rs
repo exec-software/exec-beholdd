@@ -1,3 +1,6 @@
+// Copyright (C) 2008 - 2026 Execute Software.  All rights reserved.
+// SPDX-License-Identifier: MIT
+
 // SPDX-License-Identifier: MIT
 // Copyright 2014, 2022, 2023, 2024 Advanced Micro Devices, Inc.
 //
@@ -32,6 +35,8 @@
 
 const PAGE: u64 = 4096;
 const LIMIT: u64 = 1 << 48;
+use super::KernelAbi;
+#[cfg(test)]
 use super::GFX1151_SERIAL_ABI;
 
 fn packet(op: u32, count: u32) -> u32 {
@@ -60,10 +65,15 @@ pub(super) fn commands(
     scalars: [u32; 2],
     groups: u32,
     alignment: u32,
+    // The encoder ABI belongs to the library rather than to the build: two
+    // libraries in one process may differ in VGPR allocation and must not
+    // share a descriptor.
+    abi: &KernelAbi,
 ) -> Result<Vec<u8>, &'static str> {
     if !alignment.is_power_of_two()
         || !(4..=4096).contains(&alignment)
-        || !(1..=64).contains(&groups)
+        || groups == 0
+        || groups > abi.max_groups()
         || scalars.iter().any(|value| !(1..=65536).contains(value))
     {
         return Err("invalid bounded compute dispatch geometry");
@@ -100,34 +110,20 @@ pub(super) fn commands(
         0x20c,
         &[(shader >> 8) as u32, (shader >> 40) as u32],
     );
-    // Eight VGPRs; wave64. GFX11 SGPR count is reserved/zero. Preserve f32/f16
-    // denormals, nearest-even arithmetic, IEEE mode, ordered memory operations.
-    register(
-        &mut words,
-        0x76,
-        0x212,
-        &[GFX1151_SERIAL_ABI.program_resources[0]],
-    );
-    register(
-        &mut words,
-        0x76,
-        0x213,
-        &[GFX1151_SERIAL_ABI.program_resources[1]],
-    );
-    register(&mut words, 0x76, 0x207, &GFX1151_SERIAL_ABI.threads);
-    register(
-        &mut words,
-        0x76,
-        0x228,
-        &[GFX1151_SERIAL_ABI.program_resources[2]],
-    );
+    // Wave64, with the library's VGPR allocation. GFX11 SGPR count is
+    // reserved/zero. Preserve f32/f16 denormals, nearest-even arithmetic,
+    // IEEE mode and ordered memory operations: only the VGPR granule varies.
+    register(&mut words, 0x76, 0x212, &[abi.program_resources[0]]);
+    register(&mut words, 0x76, 0x213, &[abi.program_resources[1]]);
+    register(&mut words, 0x76, 0x207, &abi.threads);
+    register(&mut words, 0x76, 0x228, &[abi.program_resources[2]]);
     let mut parameters = Vec::with_capacity(14);
     for (address, length) in data.into_iter().zip(lengths) {
         parameters.extend([
             address as u32,
             (address >> 32) as u32,
             length,
-            GFX1151_SERIAL_ABI.raw_descriptor,
+            abi.raw_descriptor,
         ]);
     }
     parameters.extend(scalars);
@@ -147,6 +143,8 @@ pub(super) fn commands(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::linux::compute::MAX_DISPATCH_GROUPS;
 
     #[test]
     fn fixed_abi_uses_byte_bounds_and_preserving_float_mode() {
@@ -157,6 +155,7 @@ mod tests {
             [32, 1],
             1,
             32,
+            &GFX1151_SERIAL_ABI,
         )
         .unwrap();
         let words: Vec<_> = bytes
@@ -193,6 +192,7 @@ mod tests {
             [16, 16],
             1,
             32,
+            &GFX1151_SERIAL_ABI,
         )
         .unwrap();
         let words: Vec<_> = bytes
@@ -212,24 +212,168 @@ mod tests {
             .windows(4)
             .any(|words| words == [0x1d044, 0, 64, 0x30016fac]));
         // Protect the entire immutable code page, including other entry points.
-        assert!(commands(0x10200, [0x10004, 0x1d004, 0x1d044], [4; 3], [1; 2], 1, 32).is_err());
+        assert!(commands(
+            0x10200,
+            [0x10004, 0x1d004, 0x1d044],
+            [4; 3],
+            [1; 2],
+            1,
+            32,
+            &GFX1151_SERIAL_ABI
+        )
+        .is_err());
         assert!(commands(
             0x10200,
             [0x13002, 0x1d004, 0x1d043],
             [34, 64, 64],
             [1; 2],
             1,
-            32
+            32,
+            &GFX1151_SERIAL_ABI,
         )
         .is_err());
-        assert!(commands(0x10201, [0x13002, 0x1d004, 0x1d044], [4; 3], [1; 2], 1, 32).is_err());
+        assert!(commands(
+            0x10201,
+            [0x13002, 0x1d004, 0x1d044],
+            [4; 3],
+            [1; 2],
+            1,
+            32,
+            &GFX1151_SERIAL_ABI
+        )
+        .is_err());
+    }
+
+    /// A derived ABI must change the VGPR allocation and nothing else.
+    ///
+    /// This is the property the whole per-library change rests on: a library
+    /// that needs more registers must not disturb the privileged bits of
+    /// COMPUTE_PGM_RSRC1/2/3, and must not disturb another library at all.
+    #[test]
+    fn derived_vgpr_abi_changes_only_the_register_allocation() {
+        let base = GFX1151_SERIAL_ABI;
+        let wide = base.with_vgprs(16).expect("16 VGPRs is a valid granule");
+
+        assert_eq!(base.vgprs(), 8);
+        assert_eq!(wide.vgprs(), 16);
+        assert_eq!(wide.program_resources[0], 0x408f_0003);
+        // Everything outside the six-bit granule field is preserved.
+        assert_eq!(
+            wide.program_resources[0] & !0x3f,
+            base.program_resources[0] & !0x3f
+        );
+        assert_eq!(wide.program_resources[1], base.program_resources[1]);
+        assert_eq!(wide.program_resources[2], base.program_resources[2]);
+        assert_eq!(wide.raw_descriptor, base.raw_descriptor);
+        assert_eq!(wide.threads, base.threads);
+
+        // Granules must be multiples of four inside the admitted range.
+        assert!(base.with_vgprs(0).is_none());
+        assert!(base.with_vgprs(4).is_none());
+        assert!(base.with_vgprs(10).is_none());
+        assert!(base.with_vgprs(128).is_none());
+        for vgprs in [8, 16, 32, 64] {
+            let derived = base.with_vgprs(vgprs).expect("valid granule");
+            assert_eq!(derived.vgprs(), vgprs);
+        }
+
+        // The encoded command stream differs in exactly the RSRC1 word.
+        let encode = |abi: &KernelAbi| {
+            commands(
+                0x10000,
+                [0x30000, 0x50000, 0x70000],
+                [34, 128, 4],
+                [32, 1],
+                1,
+                32,
+                abi,
+            )
+            .unwrap()
+        };
+        let narrow_words: Vec<u32> = encode(&base)
+            .chunks_exact(4)
+            .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect();
+        let wide_words: Vec<u32> = encode(&wide)
+            .chunks_exact(4)
+            .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect();
+        assert_eq!(narrow_words.len(), wide_words.len());
+        let differences: Vec<_> = narrow_words
+            .iter()
+            .zip(&wide_words)
+            .filter(|(a, b)| a != b)
+            .collect();
+        assert_eq!(
+            differences,
+            vec![(&0x408f_0001u32, &0x408f_0003u32)],
+            "only the RSRC1 register write may differ"
+        );
+    }
+
+    #[test]
+    fn a_derived_abi_raises_the_workgroup_limit_and_nothing_else() {
+        let wide = GFX1151_SERIAL_ABI
+            .with_max_groups(32_400)
+            .expect("1920x1080 worth of workgroups is inside the ceiling");
+
+        // The qualified ABI still refuses what it always refused, so an
+        // existing library's dispatches are unaffected by this one existing.
+        let args = |abi, groups| {
+            commands(
+                0x10000,
+                [0x30000, 0x50000, 0x70000],
+                [4; 3],
+                [1; 2],
+                groups,
+                32,
+                abi,
+            )
+        };
+        assert!(args(&GFX1151_SERIAL_ABI, 65).is_err());
+        assert!(args(&wide, 65).is_ok());
+        assert!(args(&wide, 32_400).is_ok());
+
+        // The ceiling is still a ceiling.
+        assert!(args(&wide, 65_537).is_err());
+        assert!(GFX1151_SERIAL_ABI.with_max_groups(0).is_none());
+        assert!(GFX1151_SERIAL_ABI
+            .with_max_groups(MAX_DISPATCH_GROUPS + 1)
+            .is_none());
+
+        // Raising the limit must not move a single bit of the command stream
+        // for a dispatch both ABIs admit: the workgroup count is an argument,
+        // not a register, and nothing else may ride along with it.
+        assert_eq!(
+            args(&GFX1151_SERIAL_ABI, 64).unwrap(),
+            args(&wide, 64).unwrap(),
+            "a raised workgroup limit must not change an existing dispatch"
+        );
     }
 
     #[test]
     fn rejects_invalid_ranges_geometry_and_alignment() {
-        assert!(commands(0x10000, [0x10000, 0x50000, 0x70000], [4; 3], [1; 2], 1, 32).is_err());
+        assert!(commands(
+            0x10000,
+            [0x10000, 0x50000, 0x70000],
+            [4; 3],
+            [1; 2],
+            1,
+            32,
+            &GFX1151_SERIAL_ABI
+        )
+        .is_err());
         for address in [0, 1, 0x10001, 1 << 48, u64::MAX] {
-            assert!(commands(address, [0x30000, 0x50000, 0x70000], [4; 3], [1; 2], 1, 32).is_err());
+            assert!(commands(
+                address,
+                [0x30000, 0x50000, 0x70000],
+                [4; 3],
+                [1; 2],
+                1,
+                32,
+                &GFX1151_SERIAL_ABI
+            )
+            .is_err());
         }
         for groups in [0, 65, u32::MAX] {
             assert!(commands(
@@ -238,7 +382,8 @@ mod tests {
                 [4; 3],
                 [1; 2],
                 groups,
-                32
+                32,
+                &GFX1151_SERIAL_ABI,
             )
             .is_err());
         }
@@ -249,7 +394,8 @@ mod tests {
                 [4; 3],
                 [1; 2],
                 1,
-                alignment
+                alignment,
+                &GFX1151_SERIAL_ABI,
             )
             .is_err());
         }

@@ -18,7 +18,7 @@
     },
     "VERSION": {
       "bytes": 3,
-      "sha256": "81db67b6a5702b9b68f0016f061c409bf3fb16d062fc854d1b424bb4e9c28c56"
+      "sha256": "1875add404b2a01dbb52d1e58dee41d1f480be457a34bd7e1bd2a69d53f35db3"
     },
     "docs/development.md": {
       "bytes": 5823,
@@ -53,8 +53,8 @@
       "sha256": "c234305d5d571cb58a0881b6ab29acda912a2fffa5c49c4da17d3324c7a9cb45"
     },
     "scripts/check_public_tree.py": {
-      "bytes": 3297,
-      "sha256": "70977bf7d36d1c9183bbcd2dda67c11451ccaee415909b740290815dd68b823c"
+      "bytes": 3447,
+      "sha256": "57374893ab03a61d3107fe8089e4aee4e48a41a69193b178ffb4da9cbbffeecc"
     },
     "src/budget.rs": {
       "bytes": 13095,
@@ -118,6 +118,6 @@
   "source": {
     "dirty": false,
     "repository": "https://github.com/exec-software/exec-hag",
-    "revision": "cf9dc6a3c536d98251907d0cd72901bf384614de"
+    "revision": "e5f0fc79c486b8d246d16cd51de95616d1e566d1"
   }
 }

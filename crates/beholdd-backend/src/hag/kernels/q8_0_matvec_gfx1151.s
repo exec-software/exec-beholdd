@@ -2,7 +2,7 @@
 // Original bounded GFX1151 proof kernel; no model weights embedded.
 // ABI and required register state are documented in README.md.
 // Q8_0 block: little-endian f16 scale, then 32 signed i8 weights (34 bytes).
-// One wave64: lane is one row; decoded = f32(scale)*f32(quant), then
+// Up to 64 wave64 workgroups: global lane is one row; decoded = scale*quant, then
 // product = decoded*input and accumulator = accumulator+product, without FMA.
 .text
 .p2align 8
@@ -10,20 +10,22 @@
 .type q8_0_matvec_gfx1151,@function
 q8_0_matvec_gfx1151:
     s_version 0x2006
-    s_cmp_eq_u32 s14, 0
-    s_cbranch_scc0 .Lend
+    s_cmp_gt_u32 s14, 63
+    s_cbranch_scc1 .Lend
     s_cmp_eq_u32 s12, 0
     s_cbranch_scc1 .Lend
-    s_cmp_gt_u32 s12, 256
+    s_cmp_gt_u32 s12, 4096
     s_cbranch_scc1 .Lend
     s_and_b32 s15, s12, 31
     s_cmp_eq_u32 s15, 0
     s_cbranch_scc0 .Lend
     s_cmp_eq_u32 s13, 0
     s_cbranch_scc1 .Lend
-    s_cmp_gt_u32 s13, 64
+    s_cmp_gt_u32 s13, 4096
     s_cbranch_scc1 .Lend
     v_and_b32 v0, 0x3ff, v0
+    s_nop 7
+    v_lshl_add_u32 v0, s14, 6, v0
     s_nop 7
     v_cmp_gt_u32_e32 vcc, s13, v0
     s_nop 7

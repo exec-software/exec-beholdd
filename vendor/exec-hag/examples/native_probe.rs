@@ -1,3 +1,6 @@
+// Copyright (C) 2008 - 2026 Execute Software.  All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Opt-in native proof. Ordinary invocation only inspects; no GPU allocation.
 
 #[cfg(target_os = "linux")]

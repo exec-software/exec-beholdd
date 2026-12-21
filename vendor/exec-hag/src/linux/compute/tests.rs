@@ -1,3 +1,6 @@
+// Copyright (C) 2008 - 2026 Execute Software.  All rights reserved.
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use crate::linux::{
     probe_packets, submission_uapi as abi, uapi, AmdGpuDevice, DeviceInner, Kernel,
@@ -55,6 +58,7 @@ struct State {
     fault: Fault,
     allocations: BTreeMap<u32, Allocation>,
     next_handle: u32,
+    virtual_address_max: Option<u64>,
     events: Vec<&'static str>,
     once: Vec<libc::c_ulong>,
     ordinary: Vec<libc::c_ulong>,
@@ -111,7 +115,8 @@ impl MockKernel {
                         details.device_id = 0x1586;
                         details.family = 150;
                         details.virtual_address_offset = 0x10000;
-                        details.virtual_address_max = 0x1000000;
+                        details.virtual_address_max =
+                            state.virtual_address_max.unwrap_or(0x1000000);
                         details.virtual_address_alignment = TEST_PAGE as u32;
                     }
                     abi::INFO_HW_IP_INFO => {
@@ -301,7 +306,8 @@ impl MockKernel {
                 let shader_entry = (u64::from(program[2]) << 8) | (u64::from(program[3]) << 40);
                 let shader_base = state.allocations[&1].address;
                 assert_eq!(shader_entry % 256, 0);
-                assert!((shader_base..shader_base + TEST_PAGE).contains(&shader_entry));
+                let shader_bytes = state.allocations[&1].size as u64;
+                assert!((shader_base..shader_base + shader_bytes).contains(&shader_entry));
                 if !state.flexible_bindings {
                     assert_eq!(shader_entry, shader_base);
                 }
@@ -361,7 +367,14 @@ impl MockKernel {
                 } else {
                     assert_eq!(shader_bytes, state.shader_snapshot);
                 }
-                assert_eq!(self.budget.current_bytes(), TEST_CHARGE);
+                assert_eq!(
+                    self.budget.current_bytes(),
+                    state
+                        .allocations
+                        .values()
+                        .map(|allocation| allocation.size as u64)
+                        .sum::<u64>()
+                );
                 if fault == Fault::SubmitPanic {
                     drop(state);
                     panic!("injected submission panic");
@@ -507,7 +520,11 @@ struct Fixture {
 }
 
 fn fixture(fault: Fault) -> Fixture {
-    let budget = MemoryBudget::new(64 * 1024);
+    fixture_with_budget(fault, 64 * 1024)
+}
+
+fn fixture_with_budget(fault: Fault, limit_bytes: u64) -> Fixture {
+    let budget = MemoryBudget::new(limit_bytes);
     let kernel = Arc::new(MockKernel {
         state: Mutex::new(State {
             fault,
@@ -698,11 +715,12 @@ fn eight_programs_may_exactly_fill_the_existing_shader_allocation() {
 fn invalid_program_sets_refuse_before_queries_context_or_allocation() {
     for programs in [
         Vec::new(),
-        vec![vec![0; 4]; 9],
+        vec![vec![0; 4]; 33],
         vec![Vec::new()],
         vec![vec![0; 3]],
         vec![vec![0; 4100]],
-        vec![vec![0; 4], vec![0; 3844]],
+        vec![vec![0; 4096]; 9],
+        [vec![vec![0; 4096]; 8], vec![vec![0; 4]]].concat(),
         vec![vec![0; 256], Vec::new()],
     ] {
         let Fixture {
@@ -712,6 +730,7 @@ fn invalid_program_sets_refuse_before_queries_context_or_allocation() {
             budget,
         } = fixture(Fault::None);
         let borrowed: Vec<_> = programs.iter().map(Vec::as_slice).collect();
+        assert!(shader_library_bytes(&borrowed).is_err());
         let before = {
             let state = kernel.state.lock().unwrap();
             (state.once.clone(), state.ordinary.clone())
@@ -726,6 +745,139 @@ fn invalid_program_sets_refuse_before_queries_context_or_allocation() {
         assert_eq!(budget.current_bytes(), 0);
         assert!(owner.upgrade().is_none());
     }
+}
+
+#[test]
+fn shader_library_crosses_pages_without_reupload_or_changing_region_ownership() {
+    let Fixture {
+        device,
+        owner,
+        kernel,
+        budget,
+    } = fixture(Fault::None);
+    let programs = [vec![0x11; 3840], vec![0x22; 512], vec![0x33; 260]];
+    let borrowed: Vec<_> = programs.iter().map(Vec::as_slice).collect();
+    assert_eq!(shader_library_bytes(&borrowed).unwrap(), 2 * TEST_PAGE);
+    let mut queue =
+        unsafe { ComputeQueue::from_programs(device, &budget, &borrowed, TEST_SIZES) }.unwrap();
+    assert_eq!(queue.program_offsets, [0, 3840, 4352]);
+    assert_eq!(queue.allocation_bytes(), TEST_CHARGE + TEST_PAGE);
+    let mut expected = vec![0; 2 * TEST_PAGE as usize];
+    for (program, &offset) in programs.iter().zip(&queue.program_offsets) {
+        expected[offset as usize..offset as usize + program.len()].copy_from_slice(program);
+    }
+    assert_eq!(storage_snapshot(&kernel)[0], (1, expected.clone()));
+    kernel.state.lock().unwrap().flexible_bindings = true;
+    let initialized = kernel.events().len();
+    for index in [1, 2, 0, 2] {
+        unsafe { queue.dispatch_regions(index, standard_regions(), [1, 1], 1) }.unwrap();
+        assert_eq!(storage_snapshot(&kernel)[0], (1, expected.clone()));
+        assert_eq!(budget.current_bytes(), TEST_CHARGE + TEST_PAGE);
+    }
+    {
+        let state = kernel.state.lock().unwrap();
+        assert_eq!(state.shader_entries, [0x10f00, 0x11100, 0x10000, 0x11100]);
+        assert_eq!(state.allocations.len(), 5);
+        assert_eq!(
+            state.allocations[&1].permissions,
+            abi::VM_PAGE_READABLE | abi::VM_PAGE_EXECUTABLE
+        );
+        assert_eq!(
+            &state.events[initialized..],
+            ["submit", "wait", "context-query"].repeat(4)
+        );
+    }
+    queue.close().unwrap();
+    assert_eq!(budget.current_bytes(), 0);
+    assert!(owner.upgrade().is_none());
+}
+
+#[test]
+fn sixteen_programs_can_fill_four_shader_pages_and_charge_the_actual_storage() {
+    let Fixture {
+        device,
+        owner,
+        kernel,
+        budget,
+    } = fixture(Fault::None);
+    let programs: Vec<_> = (1..=16).map(|value| vec![value; 1024]).collect();
+    let borrowed: Vec<_> = programs.iter().map(Vec::as_slice).collect();
+    assert_eq!(shader_library_bytes(&borrowed).unwrap(), 4 * TEST_PAGE);
+    let queue =
+        unsafe { ComputeQueue::from_programs(device, &budget, &borrowed, TEST_SIZES) }.unwrap();
+    assert_eq!(
+        queue.program_offsets,
+        (0..16).map(|n| n * 1024).collect::<Vec<_>>()
+    );
+    assert_eq!(storage_snapshot(&kernel)[0].1, programs.concat());
+    assert_eq!(queue.allocation_bytes(), TEST_CHARGE + 3 * TEST_PAGE);
+    assert_eq!(budget.current_bytes(), queue.allocation_bytes());
+    queue.close().unwrap();
+    assert_eq!(budget.current_bytes(), 0);
+    assert!(owner.upgrade().is_none());
+}
+
+#[test]
+fn thirty_two_programs_fill_eight_pages_and_dispatch_the_last_entry_without_reupload() {
+    let Fixture {
+        device,
+        owner,
+        kernel,
+        budget,
+    } = fixture_with_budget(Fault::None, TEST_CHARGE + 7 * TEST_PAGE);
+    let programs: Vec<_> = (1..=32).map(|value| vec![value; 1024]).collect();
+    let borrowed: Vec<_> = programs.iter().map(Vec::as_slice).collect();
+    assert_eq!(shader_library_bytes(&borrowed).unwrap(), MAX_SHADER_BYTES);
+    let mut queue =
+        unsafe { ComputeQueue::from_programs(device, &budget, &borrowed, TEST_SIZES) }.unwrap();
+    assert_eq!(
+        queue.program_offsets,
+        (0..32).map(|n| n * 1024).collect::<Vec<_>>()
+    );
+    assert_eq!(queue.allocation_bytes(), TEST_CHARGE + 7 * TEST_PAGE);
+    assert_eq!(budget.current_bytes(), queue.allocation_bytes());
+    let shader = storage_snapshot(&kernel)[0].clone();
+    assert_eq!(shader.1, programs.concat());
+    kernel.state.lock().unwrap().flexible_bindings = true;
+    let initialized = kernel.events().len();
+    for index in [16, 31, 0, 31] {
+        unsafe { queue.dispatch_regions(index, standard_regions(), [1, 1], 1) }.unwrap();
+        assert_eq!(storage_snapshot(&kernel)[0], shader);
+    }
+    {
+        let state = kernel.state.lock().unwrap();
+        assert_eq!(state.shader_entries, [0x14000, 0x17c00, 0x10000, 0x17c00]);
+        assert_eq!(
+            &state.events[initialized..],
+            ["submit", "wait", "context-query"].repeat(4)
+        );
+    }
+    let events = kernel.events();
+    assert!(unsafe { queue.dispatch_regions(32, standard_regions(), [1, 1], 1) }.is_err());
+    assert_eq!(kernel.events(), events);
+    queue.close().unwrap();
+    assert_eq!(budget.current_bytes(), 0);
+    assert!(owner.upgrade().is_none());
+}
+
+#[test]
+fn larger_shader_charge_is_admitted_before_its_gem_allocation() {
+    let Fixture {
+        device,
+        owner,
+        kernel,
+        budget,
+    } = fixture_with_budget(Fault::None, 2 * TEST_PAGE - 1);
+    let programs = [vec![0; 3840], vec![0; 512]];
+    let borrowed: Vec<_> = programs.iter().map(Vec::as_slice).collect();
+    assert_eq!(shader_library_bytes(&borrowed).unwrap(), 2 * TEST_PAGE);
+    assert!(
+        unsafe { ComputeQueue::from_programs(device, &budget, &borrowed, TEST_SIZES) }.is_err()
+    );
+    assert!(!kernel.events().contains(&"allocate"));
+    assert!(kernel.state.lock().unwrap().allocations.is_empty());
+    assert_eq!(budget.current_bytes(), 0);
+    assert!(owner.upgrade().is_none());
 }
 
 #[test]
@@ -1000,13 +1152,251 @@ fn consecutive_dispatches_refresh_descriptor_lengths_and_scalar_arguments() {
 }
 
 #[test]
-fn invalid_constructor_inputs_refuse_before_context_or_allocations() {
+fn large_slot_preserves_page_rounding_guards_bounds_and_owned_lifetime() {
+    const LARGE_SIZE: u32 = 2 * 1024 * 1024 + 17;
+    const LARGE_ALLOCATION: u64 = 2 * 1024 * 1024 + 3 * TEST_PAGE;
+    const CHARGE: u64 = LARGE_ALLOCATION + 8 * TEST_PAGE;
+    for explicit_close in [false, true] {
+        let Fixture {
+            device,
+            owner,
+            kernel,
+            budget,
+        } = fixture_with_budget(Fault::None, CHARGE);
+        // Private mock allocations only; this test does not submit GPU work.
+        let mut queue = unsafe {
+            ComputeQueue::from_device(
+                device,
+                &budget,
+                &probe_packets::shader_bytes(),
+                [LARGE_SIZE, 19, 32],
+            )
+        }
+        .unwrap();
+        assert_eq!(queue.allocation_bytes(), CHARGE);
+        assert_eq!(budget.current_bytes(), CHARGE);
+        assert_eq!(budget.remaining(), 0);
+        assert!(owner.upgrade().is_some());
+        {
+            let state = kernel.state.lock().unwrap();
+            for (_, allocation) in state.allocations.range(3..) {
+                // Inspect the complete idle mock mapping without copying it:
+                // chunked initialization must cover payload, padding and guards.
+                let storage = unsafe {
+                    std::slice::from_raw_parts(allocation.pointer as *const u8, allocation.size)
+                };
+                assert!(storage.iter().all(|byte| *byte == CANARY));
+            }
+        }
+
+        let tail = u64::from(LARGE_SIZE) - 4;
+        queue.write(0, tail, &[1, 2, 3, 4]).unwrap();
+        let mut bytes = [0; 4];
+        queue.read(0, tail, &mut bytes).unwrap();
+        assert_eq!(bytes, [1, 2, 3, 4]);
+        for result in [
+            queue.write(0, tail + 1, &[5, 6, 7, 8]),
+            queue.read(0, tail + 1, &mut bytes),
+        ] {
+            assert!(matches!(
+                result,
+                Err(ProbeError::Transport(Error::OutOfBounds))
+            ));
+        }
+        {
+            let state = kernel.state.lock().unwrap();
+            assert_eq!(state.allocations.len(), 5);
+            let allocation = &state.allocations[&3];
+            assert_eq!(allocation.size as u64, LARGE_ALLOCATION);
+            // Only the injected driver's idle anonymous mapping is inspected.
+            let storage = unsafe {
+                std::slice::from_raw_parts(allocation.pointer as *const u8, allocation.size)
+            };
+            assert!(storage[..TEST_PAGE as usize]
+                .iter()
+                .all(|byte| *byte == CANARY));
+            assert!(storage[TEST_PAGE as usize + LARGE_SIZE as usize..]
+                .iter()
+                .all(|byte| *byte == CANARY));
+            assert_eq!(state.submits, 0);
+        }
+        if explicit_close {
+            queue.close().unwrap();
+        } else {
+            drop(queue);
+        }
+        assert_eq!(budget.current_bytes(), 0);
+        assert!(kernel.state.lock().unwrap().allocations.is_empty());
+        assert!(owner.upgrade().is_none());
+    }
+}
+
+#[test]
+fn insufficient_budget_refuses_large_gem_before_allocation_and_releases_prior_buffers() {
+    for (limit, admitted, requested) in [
+        (0, 0, TEST_PAGE),
+        (64 * 1024, 2, 2 * 1024 * 1024 + 3 * TEST_PAGE),
+    ] {
+        let Fixture {
+            device,
+            owner,
+            kernel,
+            budget,
+        } = fixture_with_budget(Fault::None, limit);
+        // Query/context creation may occur, but each GEM needs its own reservation.
+        let result = unsafe {
+            ComputeQueue::from_device(
+                device,
+                &budget,
+                &probe_packets::shader_bytes(),
+                [2 * 1024 * 1024 + 17, 19, 32],
+            )
+        };
+        assert!(matches!(
+            result,
+            Err(ProbeError::Transport(Error::Budget(
+                crate::budget::BudgetError::LimitExceeded {
+                    limit_bytes,
+                    current_bytes,
+                    requested_bytes,
+                }
+            ))) if limit_bytes == limit
+                && current_bytes == admitted as u64 * TEST_PAGE
+                && requested_bytes == requested
+        ));
+        let state = kernel.state.lock().unwrap();
+        assert_eq!(
+            state
+                .ordinary
+                .iter()
+                .filter(|request| **request == uapi::GEM_CREATE)
+                .count(),
+            admitted
+        );
+        assert!(state.allocations.is_empty());
+        assert_eq!(state.submits, 0);
+        assert_eq!(budget.current_bytes(), 0);
+        assert!(owner.upgrade().is_none());
+    }
+}
+
+#[test]
+fn large_slot_budget_refuses_before_large_gem_without_large_host_allocation() {
+    for capacity in [
+        165_306_368,
+        633_233_408,
+        1 << 31,
+        MAX_SLOT_BYTES - 1,
+        MAX_SLOT_BYTES,
+    ] {
+        let Fixture {
+            device,
+            owner,
+            kernel,
+            budget,
+        } = fixture_with_budget(Fault::None, 64 * 1024);
+        kernel.state.lock().unwrap().virtual_address_max = Some(1 << 40);
+        let result = unsafe {
+            ComputeQueue::from_device(
+                device,
+                &budget,
+                &probe_packets::shader_bytes(),
+                [capacity, 19, 32],
+            )
+        };
+        let requested = u64::from(capacity).div_ceil(TEST_PAGE) * TEST_PAGE + 2 * TEST_PAGE;
+        assert!(matches!(result, Err(ProbeError::Transport(Error::Budget(
+            crate::budget::BudgetError::LimitExceeded { limit_bytes: 65536, current_bytes, requested_bytes }
+        ))) if current_bytes == 2 * TEST_PAGE && requested_bytes == requested));
+        let state = kernel.state.lock().unwrap();
+        assert_eq!(
+            state
+                .ordinary
+                .iter()
+                .filter(|request| **request == uapi::GEM_CREATE)
+                .count(),
+            2
+        );
+        assert!(state.allocations.is_empty());
+        assert_eq!(state.submits, 0);
+        assert_eq!(budget.current_bytes(), 0);
+        assert!(owner.upgrade().is_none());
+    }
+}
+
+#[test]
+fn maximum_slot_payload_and_guard_ranges_cross_u32_without_wrapping() {
+    assert_eq!(MAX_SLOT_BYTES, u32::MAX - 4095);
+    assert_eq!(
+        guarded_slot_bytes(MAX_SLOT_BYTES),
+        (1_u64 << 32) + TEST_PAGE
+    );
+    assert_eq!(
+        guarded_slot_bytes(MAX_SLOT_BYTES - 1),
+        guarded_slot_bytes(MAX_SLOT_BYTES)
+    );
+    assert_eq!(guarded_slot_bytes(MAX_SLOT_BYTES - 4096), 1_u64 << 32);
+    assert_eq!(guarded_slot_bytes(1), 3 * TEST_PAGE);
+
+    // Check the actual payload admission arithmetic without backing these
+    // descriptor sizes with a host allocation or touching a GPU.
+    let size = u64::from(MAX_SLOT_BYTES);
+    assert_eq!(
+        payload_range(MAX_SLOT_BYTES, 0, MAX_SLOT_BYTES as usize).unwrap(),
+        TEST_PAGE
+    );
+    assert_eq!(
+        payload_range(MAX_SLOT_BYTES, size - 4, 4).unwrap(),
+        (1_u64 << 32) - 4
+    );
+    assert_eq!(payload_range(MAX_SLOT_BYTES, size, 0).unwrap(), 1_u64 << 32);
+    for (offset, length) in [(size - 3, 4), (size, 1), (size + 1, 0), (u64::MAX, 1)] {
+        assert!(payload_range(MAX_SLOT_BYTES, offset, length).is_err());
+    }
+}
+
+#[test]
+fn large_slot_address_plan_counts_guards_without_truncation_or_overlap() {
+    let mut details = uapi::DeviceInfo {
+        virtual_address_offset: 0xffff_0000,
+        virtual_address_max: 1 << 40,
+        virtual_address_alignment: 4096,
+        ..Default::default()
+    };
+    let ip = abi::HwIpInfo {
+        ib_start_alignment: 256,
+        ib_size_alignment: 32,
+        ..Default::default()
+    };
+    let guarded = u64::from(MAX_SLOT_BYTES) + 2 * TEST_PAGE;
+    let sizes = [2 * TEST_PAGE, TEST_PAGE, guarded, guarded, guarded];
+    let addresses = plan_addresses(&details, &ip, sizes).unwrap();
+    assert_eq!(addresses[0], details.virtual_address_offset);
+    for index in 1..addresses.len() {
+        assert_eq!(addresses[index], addresses[index - 1] + sizes[index - 1]);
+        assert_eq!(addresses[index] % TEST_PAGE, 0);
+    }
+    assert!(addresses[3] > u64::from(u32::MAX));
+    let end = addresses[4] + sizes[4];
+    details.virtual_address_max = end;
+    assert!(plan_addresses(&details, &ip, sizes).is_ok());
+    details.virtual_address_max = end - 1;
+    assert!(plan_addresses(&details, &ip, sizes).is_err());
+    details.virtual_address_max = u64::MAX;
+    details.virtual_address_offset = (1 << 48) - TEST_PAGE;
+    assert!(plan_addresses(&details, &ip, sizes).is_err());
+}
+
+#[test]
+fn invalid_constructor_inputs_refuse_before_queries_context_or_allocations() {
     for (code, sizes) in [
         (Vec::new(), TEST_SIZES),
         (vec![0; 3], TEST_SIZES),
         (vec![0; 4100], TEST_SIZES),
         (vec![0; 4], [0, 1, 1]),
-        (vec![0; 4], [1, 1, 1024 * 1024 + 1]),
+        (vec![0; 4], [MAX_SLOT_BYTES + 1, 1, 1]),
+        (vec![0; 4], [1, MAX_SLOT_BYTES + 1, 1]),
+        (vec![0; 4], [1, 1, MAX_SLOT_BYTES + 1]),
     ] {
         let Fixture {
             device,
@@ -1014,8 +1404,15 @@ fn invalid_constructor_inputs_refuse_before_context_or_allocations() {
             kernel,
             budget,
         } = fixture(Fault::None);
+        let before = {
+            let state = kernel.state.lock().unwrap();
+            (state.once.clone(), state.ordinary.clone())
+        };
         assert!(unsafe { ComputeQueue::from_device(device, &budget, &code, sizes) }.is_err());
-        assert!(kernel.events().is_empty());
+        let state = kernel.state.lock().unwrap();
+        assert_eq!((state.once.clone(), state.ordinary.clone()), before);
+        assert!(state.events.is_empty());
+        assert!(state.allocations.is_empty());
         assert_eq!(budget.current_bytes(), 0);
         assert!(owner.upgrade().is_none());
     }
