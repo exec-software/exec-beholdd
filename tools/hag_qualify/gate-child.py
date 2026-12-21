@@ -74,6 +74,9 @@ def main(argv=None):
     identity = None if mode == 'self-check' else binary_identity(mode)
     source_sha = None if mode == 'self-check' else source_identity()
     before = memory_snapshot(cgroup)
+    require_process_headroom(before)
+    if not clean_memory(before, before):
+        raise ValueError('cgroup already has pressure or swap events')
     report = {'mode': mode, 'cgroup': str(cgroup), 'limits': actual, 'no_new_privileges': True,
               'binary_sha256': identity, 'source_manifest_sha256': source_sha,
               'dependencies': dependencies, 'gate_files': gate_files, 'input_provenance': input_provenance, 'available_before_bytes': start_available,

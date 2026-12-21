@@ -21,6 +21,7 @@ from answer_quality import quality_assessment
 def load(name, filename):
     spec = importlib.util.spec_from_file_location(name, Path(__file__).parent / filename)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -39,6 +40,13 @@ def thermal_fixture():
     summary = {'ok': True, 'aborted_for_heat': False, 'abort_reason': None, 'process_started': True,
                'exit_code': 0, 'samples': 2, 'max_tctl_c': 60.0, 'residual_group_cleaned': False}
     return samples, summary
+
+
+def stage_memory_fixture():
+    memory = {'memory_current_bytes': 1, 'memory_peak_bytes': 2, 'swap_current_bytes': 0,
+              'swap_peak_bytes': 0, 'memory_events': {'high': 0, 'max': 0, 'oom': 0, 'oom_kill': 0}}
+    return {'minimum_available_bytes': common.STOP_HEADROOM, 'cgroup_memory_peak_bytes': 2,
+            'child': {'memory_clean': True, 'memory_before': memory, 'memory_after': dict(memory)}}
 
 
 def answer(fixture_id, text, prompt=30, completion=20):
@@ -1331,9 +1339,54 @@ class Gates(unittest.TestCase):
         with self.assertRaises(ValueError):
             runner.probe_evidence('self-check', log('answers', self.report('answers')), self.root)
 
+    def test_every_inference_stage_requires_self_check_before_model_or_process_access(self):
+        for mode in ('cpu-reference', 'answers', 'timing'):
+            (self.root / (mode + '-result.json')).unlink(missing_ok=True)
+            with self.subTest(mode=mode), patch.multiple(
+                    runner, ROOT=self.root, approved_contract=lambda: self.contract,
+                    available_memory=lambda: common.START_HEADROOM, dependency_identity=lambda: {},
+                    gate_identity=lambda: {}, provenance_identity=lambda: {}, client_identity=lambda root: None,
+                    checkpoint_identity=Mock(), binary_identity=Mock(), capture_session=Mock()), \
+                    patch.object(runner.subprocess, 'Popen') as launch:
+                with self.assertRaisesRegex(FileNotFoundError, 'self-check-result.json'):
+                    runner.main([mode])
+                runner.binary_identity.assert_not_called()
+                runner.checkpoint_identity.assert_not_called()
+                runner.capture_session.assert_not_called()
+                launch.assert_not_called()
+
+    def test_self_check_replays_containment_and_log_against_current_inputs(self):
+        samples, summary = thermal_fixture()
+        data = '\n'.join(map(json.dumps, samples))
+        text = json.dumps(summary)
+        (self.root / 'self-check.log').write_text(text)
+        (self.root / 'self-check-thermal.jsonl').write_text(data)
+        result = stage_memory_fixture()
+        identity = {'gate_files': {'gate': 'hash'}, 'dependencies': {'guard': 'hash'},
+                    'input_provenance': {'source': 'revision'}}
+        result['child'].update(identity, failure=None, exit_code=0, limits=common.EXPECTED_LIMITS,
+                               no_new_privileges=True, binary_sha256=None, source_manifest_sha256=None)
+        result.update(identity, mode='self-check', profile=self.profile, qualified=True, failures=[],
+                      capture_ok=True, exit_code=0, journal_exit_code=0, driver_messages=[],
+                      qualification_kind=self.contract['qualification_kind'], require_semantic_match=True,
+                      quality_is_diagnostic=False, probe={'self_check': True},
+                      start='2026-10-04T12:00:00+00:00', end='2026-10-04T12:01:00+00:00',
+                      thermal=runner.thermal_evidence(data, text))
+        common.write_json(self.root / 'self-check-child-result.json', result['child'])
+        path = self.root / 'self-check-result.json'
+        common.write_json(path, result)
+        runner.require_self_check(self.root, self.contract, **identity, client=None)
+        for change in ({'qualified': False}, {'profile': 'semantic-c128'}, {'dependencies': {}},
+                       {'gate_files': {}}, {'input_provenance': {}}, {'capture_ok': False},
+                       {'cgroup_memory_peak_bytes': common.STOP_CGROUP_BYTES},
+                       {'checkpoint_sha256': common.MODEL_SHA256}, {'thermal': {}}, {'probe': {}}):
+            path.write_text(json.dumps({**result, **change}))
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                runner.require_self_check(self.root, self.contract, **identity, client=None)
+
     def test_prerequisites_bind_exact_source_checkpoint_and_watcher(self):
         gate_files = {'fixture': 'hash'}
-        prior = {'mode': 'cpu-reference', 'qualified': True, 'failures': [],
+        prior = {**stage_memory_fixture(), 'mode': 'cpu-reference', 'qualified': True, 'failures': [],
                  'binary_sha256': 'binary', 'source_manifest_sha256': 'source',
                  'checkpoint_sha256': common.MODEL_SHA256, 'gate_files': gate_files, 'capture_session': None}
         runner.require_prior(prior, 'cpu-reference', 'binary', 'source', gate_files)
@@ -1353,7 +1406,10 @@ class Gates(unittest.TestCase):
                                      'binary', 'source', gate_files, profile='backend-parity-c128')
         for key, bad in [('mode', 'answers'), ('qualified', False), ('failures', ['fault']),
                          ('binary_sha256', 'different'), ('source_manifest_sha256', 'different'),
-                         ('checkpoint_sha256', 'different'), ('gate_files', {}), ('capture_session', {'pid': 1})]:
+                         ('checkpoint_sha256', 'different'), ('gate_files', {}), ('capture_session', {'pid': 1}),
+                         ('cgroup_memory_peak_bytes', common.STOP_CGROUP_BYTES),
+                         ('cgroup_memory_peak_bytes', True), ('cgroup_memory_peak_bytes', 1),
+                         ('minimum_available_bytes', common.STOP_HEADROOM - 1), ('child', None)]:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 runner.require_prior({**prior, key: bad}, 'cpu-reference', 'binary', 'source', gate_files)
         observed = {'git_head': 'a' * 40, 'binary_source_relation': 'not_verified_by_runner'}
@@ -1580,10 +1636,49 @@ class Gates(unittest.TestCase):
     def test_process_memory_stops_at_1536_mib_before_hard_limit(self):
         self.assertEqual(common.STOP_CGROUP_BYTES, 1536 * 1024 ** 2)
         self.assertLess(common.STOP_CGROUP_BYTES, common.MEMORY_LIMIT)
-        common.require_process_headroom({'memory_current_bytes': common.STOP_CGROUP_BYTES - 1})
-        for value in [common.STOP_CGROUP_BYTES, common.MEMORY_LIMIT]:
-            with self.assertRaises(ValueError):
-                common.require_process_headroom({'memory_current_bytes': value})
+        below = common.STOP_CGROUP_BYTES - 1
+        common.require_process_headroom({'memory_current_bytes': below, 'memory_peak_bytes': below})
+        for current, peak in [(1, common.STOP_CGROUP_BYTES), (1, common.MEMORY_LIMIT),
+                              (common.STOP_CGROUP_BYTES, common.STOP_CGROUP_BYTES),
+                              (-1, 2), (2, 1), (0, True), (0, None), (False, 1)]:
+            with self.subTest(current=current, peak=peak), self.assertRaises(ValueError):
+                common.require_process_headroom({'memory_current_bytes': current, 'memory_peak_bytes': peak})
+        with self.assertRaises(ValueError):
+            common.require_process_headroom({'memory_current_bytes': 1})
+
+    def test_child_refuses_an_existing_peak_or_pressure_before_starting_thermal_guard(self):
+        for name, value in common.EXPECTED_LIMITS.items():
+            (self.root / name).write_text(value)
+        for change in ({'memory_peak_bytes': common.STOP_CGROUP_BYTES}, {'swap_current_bytes': 1},
+                       {'memory_events': {'high': 1, 'max': 0, 'oom': 0, 'oom_kill': 0}}):
+            snapshot = {**stage_memory_fixture()['child']['memory_before'], **change}
+            with self.subTest(change=change), patch.multiple(
+                    child, ROOT=self.root, cgroup_path=lambda _: self.root, verify_limits=Mock(),
+                    available_memory=lambda: common.START_HEADROOM, dependency_identity=lambda: {},
+                    gate_identity=lambda: {}, provenance_identity=lambda: {}, client_identity=lambda root: None,
+                    approved_contract=lambda: self.contract, stage_deadlines=lambda mode: (180, 195, 210),
+                    memory_snapshot=lambda cgroup: snapshot), patch.object(child.subprocess, 'Popen') as launch:
+                with self.assertRaisesRegex(ValueError, 'early-stop|pressure or swap'):
+                    child.main(['self-check'])
+                launch.assert_not_called()
+                self.assertFalse((self.root / 'self-check-cgroup.json').exists())
+
+    def test_completed_burst_invalidates_child_and_retained_stage(self):
+        stage = stage_memory_fixture()
+        prior = stage['child']
+        prior.update(exit_code=0, failure=None)
+        before = prior['memory_before']
+        after = prior['memory_after']
+        self.assertTrue(common.clean_memory(before, after))
+        for peak in (common.STOP_CGROUP_BYTES, common.MEMORY_LIMIT, 1):
+            after['memory_peak_bytes'] = peak
+            self.assertFalse(common.clean_memory(before, after))
+            self.assertTrue(runner.child_failures(prior))
+            with self.assertRaisesRegex(ValueError, 'memory supervision'):
+                common.require_stage_memory(stage)
+        after['memory_peak_bytes'] = common.STOP_CGROUP_BYTES
+        self.assertIn(common.PROCESS_MEMORY_STOP, runner.child_failures(prior))
+        self.assertFalse(common.clean_memory(after, before))
 
 
     def test_host_headroom_and_invalid_meminfo(self):
@@ -1917,6 +2012,33 @@ class Gates(unittest.TestCase):
             self.assertTrue(closeout.qualification_scope(contract, True)['semantic_quality_qualified'])
             self.assertFalse(closeout.qualification_scope(contract, False)['semantic_quality_qualified'])
 
+    def test_stage_fails_on_peak_after_last_live_poll_even_with_successful_child(self):
+        samples, summary = thermal_fixture()
+        record = stage_memory_fixture()['child']
+        record['memory_after']['memory_peak_bytes'] = common.STOP_CGROUP_BYTES
+        record.update(failure=None, exit_code=0, minimum_available_bytes=common.START_HEADROOM,
+                      binary_sha256=None, source_manifest_sha256=None, limits=common.EXPECTED_LIMITS,
+                      no_new_privileges=True, dependencies={}, gate_files={}, input_provenance={})
+
+        def launch(*args, **kwargs):
+            common.write_json(self.root / 'self-check-child-result.json', record)
+            (self.root / 'self-check-thermal.jsonl').write_text('\n'.join(map(json.dumps, samples)))
+            kwargs['stdout'].write(json.dumps(summary) + '\n')
+            kwargs['stdout'].flush()
+            return Mock(returncode=0, poll=lambda: 0)
+
+        with patch.multiple(runner, ROOT=self.root, available_memory=lambda: common.START_HEADROOM,
+                            dependency_identity=lambda: {}, gate_identity=lambda: {},
+                            provenance_identity=lambda: {}, approved_contract=lambda root=None: self.contract), \
+             patch.object(runner.subprocess, 'Popen', side_effect=launch), \
+             patch.object(runner.subprocess, 'run', return_value=Mock(returncode=0)), \
+             patch.object(runner.time, 'sleep'), patch('builtins.print'):
+            self.assertEqual(runner.main(['self-check']), 1)
+        result = common.read_json(self.root / 'self-check-result.json')
+        self.assertFalse(result['qualified'])
+        self.assertEqual(result['cgroup_memory_peak_bytes'], common.STOP_CGROUP_BYTES)
+        self.assertEqual(result['failures'], [common.PROCESS_MEMORY_STOP])
+
     def test_failed_child_retains_thermal_cause_without_claiming_oom(self):
         samples, summary = thermal_fixture()
         samples[-1]['tctl_c'] = 90.375
@@ -1992,7 +2114,7 @@ class Gates(unittest.TestCase):
                             provenance_identity=lambda: {}, approved_contract=lambda root=None: self.contract,
                             binary_identity=lambda mode: TEST_BINARY_SHA, source_identity=lambda: TEST_SOURCE_SHA,
                             checkpoint_identity=lambda: common.MODEL_SHA256,
-                            model_path=lambda root: self.root / 'answer-fixtures.json'), \
+                            require_self_check=Mock(), model_path=lambda root: self.root / 'answer-fixtures.json'), \
              patch.object(runner.subprocess, 'Popen', side_effect=launch), \
              patch.object(runner.subprocess, 'run', return_value=Mock(returncode=0)), \
              patch.object(runner.time, 'sleep'), patch('builtins.print'):

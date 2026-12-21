@@ -12,9 +12,9 @@ import subprocess
 import sys
 import time
 
-from gate_common import (ROOT, MEMORY_LIMIT, model_path, EXPECTED_LIMITS, STOP_HEADROOM, available_memory,
+from gate_common import (ROOT, STOP_CGROUP_BYTES, PROCESS_MEMORY_STOP, model_path, EXPECTED_LIMITS, STOP_HEADROOM, available_memory,
                          binary_identity, source_identity, dependency_identity, checkpoint_identity, clean_memory, memory_snapshot,
-                         read_json, require_headroom, write_json, require_process_headroom, gate_identity,
+                         read_json, require_headroom, write_json, require_process_headroom, require_stage_memory, gate_identity,
                          strict_json, MODES, GPU_MODES, SERVICE_SECONDS, OUTER_SECONDS,
                          approved_contract, provenance_identity, digest, require_sha, MODEL_SHA256, stage_deadlines, private_cgroup_attestation,
                          phase_diagnostics, require_phase_diagnostics)
@@ -163,6 +163,17 @@ def require_prior(prior, mode, identity, source_sha, gate_files, session=None, i
                                'require_semantic_match': spec['require_semantic_match'],
                                'quality_is_diagnostic': not spec['require_semantic_match']})
     require_client_identity(prior, client)
+    require_stage_memory(prior)
+
+
+def require_self_check(root, contract, gate_files, dependencies, input_provenance, client):
+    """Replay the containment-only stage using the same checks as final closeout."""
+    from closeout import validate_gate
+    identities = {key: contract[key] for key in ('profile', 'qualification_kind', 'require_semantic_match')}
+    identities.update(gate_files=gate_files, dependencies=dependencies, input_provenance=input_provenance,
+                      client_identity=client)
+    record = read_json(root / 'self-check-result.json')
+    validate_gate('self-check', record, sys.modules[__name__], None, None, None, identities, root)
 
 
 def require_client_identity(record, expected):
@@ -759,9 +770,15 @@ def child_failures(child):
         failures.append('child supervisor stopped: ' + str(child['failure']))
     if type(child.get('exit_code')) is not int or child['exit_code'] != 0:
         failures.append('child process exited ' + str(child.get('exit_code')))
-    if (child.get('memory_clean') is not True
-            or not clean_memory(child['memory_before'], child['memory_after'])):
-        failures.append('cgroup memory counters recorded pressure, OOM or swap')
+    try:
+        require_process_headroom(child['memory_before'])
+        require_process_headroom(child['memory_after'])
+    except ValueError as error:
+        failures.append(str(error))
+    else:
+        if (child.get('memory_clean') is not True
+                or not clean_memory(child['memory_before'], child['memory_after'])):
+            failures.append('cgroup memory counters recorded pressure, OOM or swap')
     return failures
 
 
@@ -850,6 +867,8 @@ def main(argv=None):
     gate_files = gate_identity()
     input_provenance = provenance_identity()
     client = client_identity(ROOT)
+    if mode != 'self-check' and 'self-check' in profile_modes(contract['profile']):
+        require_self_check(ROOT, contract, gate_files, dependencies, input_provenance, client)
     identity = None if mode == 'self-check' else binary_identity(mode)
     source_sha = None if mode == 'self-check' else source_identity()
     model_sha = None if mode == 'self-check' else checkpoint_identity()
@@ -998,6 +1017,8 @@ def main(argv=None):
             raise ValueError('capture session changed after execution')
     except (OSError, ValueError, KeyError, TypeError) as error:
         failures.append(str(error))
+    if observed_peak >= STOP_CGROUP_BYTES and PROCESS_MEMORY_STOP not in failures:
+        failures.append(PROCESS_MEMORY_STOP)
     if returncode != 0:
         failures.append(f'service runner exited {returncode}')
     if journal_code != 0 or relevant:
