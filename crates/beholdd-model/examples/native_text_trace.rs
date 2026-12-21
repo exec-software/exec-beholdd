@@ -69,46 +69,50 @@ impl Profile {
     }
 
     fn paths(self, first: &Path) -> Result<Vec<PathBuf>> {
-        // Constrain discovery before opening any shard. GGUF normally also
-        // accepts a path naming a continuation of a split.
-        let split = first
+        if matches!(self, Self::CoderNext) {
+            return CoderNextModel::shard_paths(first);
+        }
+        // Keep open_checked's pre-parse identity check for Mini without
+        // allowing a split suffix to trigger any sibling discovery.
+        if let Some((index, count)) = first
             .file_name()
             .and_then(|s| s.to_str())
             .and_then(|name| name.strip_suffix(".gguf"))
             .and_then(|stem| stem.rsplit_once("-of-"))
-            .and_then(|(left, count)| Some((left.rsplit_once('-')?, count)))
-            .filter(|((_, index), count)| {
+            .and_then(|(left, count)| left.rsplit_once('-').map(|(_, index)| (index, count)))
+            .filter(|(index, count)| {
                 !index.is_empty()
                     && !count.is_empty()
                     && index
                         .bytes()
                         .chain(count.bytes())
                         .all(|b| b.is_ascii_digit())
-            });
-        let Some(((stem, index), count)) = split else {
+            })
+        {
             ensure!(
-                matches!(self, Self::Mini),
-                "expected a split Coder Next GGUF"
+                index.len() == count.len()
+                    && index.parse::<usize>()? == 1
+                    && count.parse::<usize>()? == 1,
+                "expected a single Phi-4 Mini file"
             );
-            return Ok(vec![first.to_owned()]);
-        };
-        let width = count.len();
-        ensure!(
-            index.len() == width && index.parse::<usize>()? == 1,
-            "pass the first GGUF shard"
-        );
-        let count = count.parse::<usize>()?;
-        match self {
-            Self::Mini => ensure!(count == 1, "expected a single Phi-4 Mini file"),
-            Self::CoderNext => ensure!(
-                matches!(count, 2 | 3),
-                "expected two or three Coder Next shards"
-            ),
         }
-        Ok((1..=count)
-            .map(|i| first.with_file_name(format!("{stem}-{i:0width$}-of-{count:0width$}.gguf")))
-            .collect())
+        Ok(vec![first.to_owned()])
     }
+}
+
+#[test]
+fn mini_preflight_never_expands_a_split() -> Result<()> {
+    let file = Path::new("stage/Phi-4-mini-instruct-Q8_0.gguf");
+    assert_eq!(Profile::Mini.paths(file)?, [file.to_owned()]);
+    for split in [
+        "mini-00001-of-00002.gguf",
+        "mini-00002-of-00002.gguf",
+        "mini-1-of-999999.gguf",
+        "Qwen3-Coder-Next-Q6_K-00001-of-00002.gguf",
+    ] {
+        assert!(Profile::Mini.paths(Path::new(split)).is_err(), "{split}");
+    }
+    Ok(())
 }
 
 // Exclude atime. Recheck the retained handles and pathnames to catch common

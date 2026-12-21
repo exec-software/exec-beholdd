@@ -3,6 +3,7 @@
 //! BF16 shared gate and tokenizer. Payload provenance is checked separately.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
 use beholdd_core::ggml_block_geometry;
@@ -33,6 +34,17 @@ struct Export {
     file_type: u64,
     kind: u32,
     shards: &'static [Shard],
+}
+
+impl Export {
+    fn shard_name(self, index: usize) -> String {
+        format!(
+            "Qwen3-Coder-Next-{}-{:05}-of-{:05}.gguf",
+            self.label,
+            index + 1,
+            self.shards.len()
+        )
+    }
 }
 
 const Q6_K: Export = Export {
@@ -75,12 +87,14 @@ const Q8_0: Export = Export {
     ],
 };
 
+const EXPORTS: [Export; 2] = [Q6_K, Q8_0];
+
 fn check_split(gguf: &Gguf) -> Result<Export> {
-    let export = match gguf.metadata().get("general.file_type") {
-        Some(Value::U(18)) => Q6_K,
-        Some(Value::U(7)) => Q8_0,
-        _ => anyhow::bail!("expected the Q6_K or Q8_0 Coder-Next export"),
-    };
+    let file_type = gguf.metadata().get("general.file_type");
+    let export = EXPORTS
+        .into_iter()
+        .find(|e| file_type == Some(&Value::U(e.file_type)))
+        .context("expected the Q6_K or Q8_0 Coder-Next export")?;
     let count = export.shards.len();
     ensure!(
         gguf.shard_count() == count && gguf.len() == TENSORS,
@@ -91,11 +105,7 @@ fn check_split(gguf: &Gguf) -> Result<Export> {
         // The GGUF reader validates split.no, split.count and split.tensors.count
         // on every file. Continuations must have only those three fields.
         let keys = if i == 0 { KEYS } else { 3 };
-        let name = format!(
-            "Qwen3-Coder-Next-{}-{:05}-of-{count:05}.gguf",
-            export.label,
-            i + 1
-        );
+        let name = export.shard_name(i);
         ensure!(
             gguf.shards()[i].file_name().and_then(|n| n.to_str()) == Some(name.as_str())
                 && gguf.shard_len(i) == Some(shard.bytes)
@@ -354,6 +364,20 @@ fn check_layout<'a>(export: Export, lookup: impl Fn(&str) -> Option<Slot<'a>>) -
 }
 
 impl CoderNextModel {
+    /// Derive the complete, ordered Q6_K or Q8_0 split from its exact first
+    /// filename. This performs no I/O, allowing storage preflight on every
+    /// expected path before GGUF discovery or header parsing.
+    pub fn shard_paths(first: &Path) -> Result<Vec<PathBuf>> {
+        let name = first.file_name().and_then(|name| name.to_str());
+        let export = EXPORTS
+            .into_iter()
+            .find(|e| name == Some(e.shard_name(0).as_str()))
+            .context("expected the exact first Q6_K or Q8_0 Coder-Next shard filename")?;
+        Ok((0..export.shards.len())
+            .map(|i| first.with_file_name(export.shard_name(i)))
+            .collect())
+    }
+
     /// Bind a complete LM Studio Q6_K or Q8_0 indexed split. Checks parsed
     /// descriptors only. No payload is read or authenticated by this call.
     pub fn load(gguf: &Gguf) -> Result<Self> {
@@ -430,6 +454,43 @@ impl CoderNextModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preflight_derives_only_pinned_siblings_from_the_exact_first_name() -> Result<()> {
+        let q6 = [
+            "stage/Qwen3-Coder-Next-Q6_K-00001-of-00002.gguf",
+            "stage/Qwen3-Coder-Next-Q6_K-00002-of-00002.gguf",
+        ]
+        .map(PathBuf::from);
+        let q8 = [
+            "Qwen3-Coder-Next-Q8_0-00001-of-00003.gguf",
+            "Qwen3-Coder-Next-Q8_0-00002-of-00003.gguf",
+            "Qwen3-Coder-Next-Q8_0-00003-of-00003.gguf",
+        ]
+        .map(PathBuf::from);
+        assert_eq!(CoderNextModel::shard_paths(&q6[0])?, q6);
+        assert_eq!(CoderNextModel::shard_paths(&q8[0])?, q8);
+        for continuation in [&q6[1], &q8[1], &q8[2]] {
+            assert!(CoderNextModel::shard_paths(continuation).is_err());
+        }
+        for name in [
+            "Qwen3-Coder-Next-Q6_K-00001-of-00003.gguf",
+            "Qwen3-Coder-Next-Q8_0-00001-of-00002.gguf",
+            "Qwen3-Coder-Next-Q8_0-00001-of-99999.gguf",
+            "Qwen3-Coder-Next-Q8_0-1-of-3.gguf",
+            "Qwen3-Coder-Next-Q8_0-00001-of-00003.gguf.part",
+            "Qwen3-Coder-Next-Q4_K_M-00001-of-00002.gguf",
+            "other-Q6_K-00001-of-00002.gguf",
+            "Qwen3-Coder-Next-Q6_K.gguf",
+            "",
+        ] {
+            assert!(
+                CoderNextModel::shard_paths(Path::new(name)).is_err(),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn profiles_are_closed_and_export_specific() -> Result<()> {
