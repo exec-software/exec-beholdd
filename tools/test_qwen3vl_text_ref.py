@@ -52,6 +52,31 @@ class TextReference(unittest.TestCase):
         self.assertEqual(values[5, 3], 0.25 * 20 * (-127))
         self.assertEqual(values[5, 19], 0.25 * 20 * 113)
 
+    def test_cached_row_needs_matching_full_prefix_and_all_scores(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            first, second, artifact = root / "one.npz", root / "two.npz", root / "steps.bin"
+            scores = np.linspace(-1, 1, ref.VOCAB, dtype="<f4")
+            prompt, generated = (9707, 0), (ref.VOCAB - 1, 0)
+            body = struct.pack("<IIII", *prompt, *generated) + scores.tobytes() + (-scores).tobytes()
+            header = capture.HEADER.pack(capture.MAGIC, capture.VERSION, capture.HEADER_LEN, 1,
+                                         2, 2, ref.VOCAB, ref.VOCAB * 2, len(body), 0)
+            footer = capture.FOOTER.pack(len(header) + len(body) + capture.FOOTER_LEN,
+                                         capture.FOOTER_MAGIC)
+            artifact.write_bytes(header + body + footer)
+            values = scores.astype(np.float64)
+            np.savez(first, token_ids=prompt, logits=values)
+            np.savez(second, token_ids=prompt + generated[:1], logits=-values)
+            comparison.compare(first, artifact, second)
+            with self.assertRaisesRegex(ValueError, "each generated token"):
+                comparison.compare(first, artifact)
+            with self.assertRaisesRegex(ValueError, "identical prompt"):
+                comparison.compare(first, artifact, first)
+            values[100] += 0.1
+            np.savez(second, token_ids=prompt + generated[:1], logits=-values)
+            with self.assertRaisesRegex(ValueError, "acceptance limits"):
+                comparison.compare(first, artifact, second)
+
     def test_full_score_validation_rejects_wrong_prompt_and_nonwinning_drift(self):
         with tempfile.TemporaryDirectory() as temp:
             artifact, oracle = Path(temp) / "scores.bin", Path(temp) / "reference.npz"

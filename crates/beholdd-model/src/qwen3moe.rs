@@ -42,6 +42,7 @@ mod recorded_attention;
 mod recorded_ffn;
 mod recorded_model;
 mod recorded_vocabulary;
+mod vision;
 
 pub use forward::{
     BlockOutput, DecodeOutput, ForwardOutput, GenerateOutput, GenerationFinishReason, StepRoute,
@@ -116,7 +117,7 @@ impl FeedForwardProfile {
 pub enum QwenArchitecture {
     /// Dense Qwen3 with a gated SwiGLU feed-forward network in every block.
     Qwen3,
-    /// The dense Qwen3-VL language model, with scalar text positions and no visual inputs.
+    /// Dense Qwen3-VL language weights. Visual inputs require the paired encoder API.
     Qwen3VlText,
     /// Qwen3-MoE with a softmax top-k routed feed-forward network in every block.
     Qwen3Moe,
@@ -628,6 +629,11 @@ impl QwenModel {
             architecture: core.architecture,
             core,
         })
+    }
+
+    /// Identity of the language checkpoint whose tensor ranges this model uses.
+    pub fn checkpoint_id(&self) -> CheckpointId {
+        self.core.checkpoint_id
     }
 
     /// Architecture selected from the checkpoint's exact GGUF tag.

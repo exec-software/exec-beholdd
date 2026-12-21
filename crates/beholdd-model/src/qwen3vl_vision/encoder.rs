@@ -6,7 +6,7 @@
 
 use anyhow::{ensure, Context, Result};
 use beholdd_backend::{Device, RopeLayout, Weight};
-use beholdd_format::GgmlType;
+use beholdd_format::{CheckpointId, GgmlType};
 use beholdd_kernel::vecops;
 use beholdd_memory::{ResidentWeight, WeightAccess, WeightSource};
 
@@ -27,6 +27,7 @@ type Control<'a> = dyn FnMut() -> Result<()> + Send + 'a;
 /// decoder. Each slice is row-major with one 4,096-element row per 2×2 group.
 #[derive(Debug)]
 pub struct VisionFeatures {
+    text_checkpoint_id: CheckpointId,
     width: usize,
     height: usize,
     merged: Vec<f32>,
@@ -34,6 +35,11 @@ pub struct VisionFeatures {
 }
 
 impl VisionFeatures {
+    /// Identity of the language model paired with the visual encoder at bind time.
+    pub fn text_checkpoint_id(&self) -> CheckpointId {
+        self.text_checkpoint_id
+    }
+
     /// Number of merged features across the image.
     pub fn grid_width(&self) -> usize {
         self.width
@@ -104,6 +110,7 @@ impl Qwen3VlProjector {
         );
         (encoder.control)()?;
         Ok(VisionFeatures {
+            text_checkpoint_id: self.text_checkpoint_id(),
             width: w / MERGE,
             height: h / MERGE,
             merged,
@@ -420,6 +427,89 @@ fn attention(device: &dyn Device, qkv: &[f32], control: &mut Control<'_>) -> Res
 mod tests {
     use super::*;
     use beholdd_backend::cpu::Cpu;
+
+    #[test]
+    #[ignore = "requires BEHOLDD_QWEN3_VL_MODEL pointing to the 8B language GGUF"]
+    fn real_qwen3vl_image_admission_and_cancellation_precede_weight_reads() -> Result<()> {
+        use beholdd_format::{Gguf, WeightRange};
+        use beholdd_memory::WeightRequest;
+
+        struct MetadataOnly(CheckpointId);
+        impl WeightSource for MetadataOnly {
+            fn checkpoint_id(&self) -> CheckpointId {
+                self.0
+            }
+
+            fn load_range(&self, _: &WeightRange, _: WeightAccess) -> Result<ResidentWeight> {
+                panic!("image admission must not load weights")
+            }
+
+            fn prefetch_phase(&self, _: &[WeightRequest]) -> Result<()> {
+                panic!("image admission must not prefetch weights")
+            }
+        }
+
+        let path = std::env::var_os("BEHOLDD_QWEN3_VL_MODEL")
+            .context("set BEHOLDD_QWEN3_VL_MODEL to the 8B language GGUF")?;
+        let text = Gguf::open(&path)?;
+        let model = crate::QwenModel::load(&text)?;
+        let cpu = Cpu::new();
+        let source = MetadataOnly(text.checkpoint_id());
+        let mut features = VisionFeatures {
+            text_checkpoint_id: text.checkpoint_id(),
+            width: 1,
+            height: 1,
+            merged: vec![0.0; PROJECTION],
+            deepstack: std::array::from_fn(|_| vec![0.0; PROJECTION]),
+        };
+        let prompt = [151_652, 151_655, 151_653, 9707];
+        // Zero steps still run admission, so a valid image span must be
+        // accepted here and rejected by the ordinary text-only entry point.
+        let admitted = model.greedy_decode_image(&cpu, &source, &prompt, &features, 0)?;
+        assert_eq!(admitted.tokens, prompt);
+        assert!(admitted.generated.is_empty() && admitted.step_logits.is_empty());
+        let plain = model
+            .greedy_decode(&cpu, &source, &prompt, 0, false)
+            .unwrap_err();
+        assert!(plain.to_string().contains("visual tokens"));
+
+        let cancelled = model
+            .generate_image_greedy_controlled(
+                &cpu,
+                &source,
+                &prompt,
+                &features,
+                1,
+                &[],
+                || anyhow::bail!("cancel image prefill"),
+                |_| panic!("cancelled prefill must not emit a token"),
+            )
+            .unwrap_err();
+        assert_eq!(cancelled.root_cause().to_string(), "cancel image prefill");
+
+        let invalid = |rows: &VisionFeatures| {
+            model
+                .greedy_decode_image(&cpu, &source, &prompt, rows, 1)
+                .unwrap_err()
+        };
+        features.width = 2;
+        assert!(invalid(&features).to_string().contains("image span"));
+        features.width = 1;
+        features.deepstack[2].pop();
+        assert!(invalid(&features).to_string().contains("feature shape"));
+        features.deepstack[2].push(0.0);
+
+        // Opening the same path again produces a different locator identity.
+        let other = MetadataOnly(Gguf::open(&path)?.checkpoint_id());
+        assert_ne!(source.0, other.0);
+        let wrong_source = model
+            .greedy_decode_image(&cpu, &other, &prompt, &features, 1)
+            .unwrap_err();
+        assert!(wrong_source.to_string().contains("weight source"));
+        features.text_checkpoint_id = other.0;
+        assert!(invalid(&features).to_string().contains("paired Qwen3-VL"));
+        Ok(())
+    }
 
     #[test]
     fn rotary_uses_merge_order_axial_frequencies_and_split_halves() -> Result<()> {
