@@ -227,7 +227,7 @@ fn native(
             // run() has released both buffers and the private checker. The shared
             // queue wrapper checks this final state and then the released budget.
             expected.tensor_live_bytes = 0;
-            Ok(Some(result))
+            Ok(Some(("activation", result)))
         },
     )
 }

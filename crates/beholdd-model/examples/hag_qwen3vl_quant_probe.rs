@@ -1,11 +1,13 @@
-//! Synthetic Qwen3-VL packed-matvec and activation diagnostics. No GGUF access.
-//! Start with --cpu or --cpu-activation. Native modes require explicit node
+//! Synthetic Qwen3-VL matvec, activation and attention diagnostics. No GGUF access.
+//! Start with --cpu, --cpu-activation or --cpu-attention. Native modes require explicit node
 //! selection, HAG_TRACE_SUBMISSION=0 and external process, memory and thermal
-//! supervision. Native activation also requires explicit error tolerances.
+//! supervision. Native activation and attention require explicit error tolerances.
 //! The entire CPU rehearsal finishes before the first device examination.
 
 #[path = "hag_qwen3vl_quant_probe/activation.rs"]
 mod activation;
+#[path = "hag_qwen3vl_quant_probe/attention.rs"]
+mod attention;
 #[path = "qwen3vl_diagnostics/numerics.rs"]
 mod numerics;
 
@@ -32,6 +34,7 @@ use serde_json::{json, Value};
 
 const USAGE: &str = "usage: hag_qwen3vl_quant_probe --cpu | --native /dev/dri/renderDNNN\n\
     hag_qwen3vl_quant_probe --cpu-activation | --native-activation /dev/dri/renderDNNN --atol A --rtol R\n\
+    hag_qwen3vl_quant_probe --cpu-attention | --native-attention /dev/dri/renderDNNN --atol A --rtol R\n\
     A and R must be finite in 0..=1.";
 const ROWS: [usize; 4] = [1, 63, 64, 65];
 const WIDTHS: [usize; 2] = [4096, 12288];
@@ -44,6 +47,7 @@ type Node = (PathBuf, u8);
 enum Selection {
     Packed(Option<Node>),
     Activation(Option<(Node, numerics::Tolerance)>),
+    Attention(Option<(Node, numerics::Tolerance)>),
 }
 
 fn parse(args: &[OsString], trace: Option<&OsStr>) -> Result<Selection> {
@@ -67,13 +71,18 @@ fn parse(args: &[OsString], trace: Option<&OsStr>) -> Result<Selection> {
         [flag] if flag == "--cpu" => Ok(Selection::Packed(None)),
         [flag, node] if flag == "--native" => Ok(Selection::Packed(Some(render(node)?))),
         [flag] if flag == "--cpu-activation" => Ok(Selection::Activation(None)),
+        [flag] if flag == "--cpu-attention" => Ok(Selection::Attention(None)),
         [flag, node, a, atol, r, rtol]
-            if flag == "--native-activation" && a == "--atol" && r == "--rtol" =>
+            if (flag == "--native-activation" || flag == "--native-attention")
+                && a == "--atol"
+                && r == "--rtol" =>
         {
-            Ok(Selection::Activation(Some((
-                render(node)?,
-                numerics::Tolerance::parse(atol, rtol)?,
-            ))))
+            let target = Some((render(node)?, numerics::Tolerance::parse(atol, rtol)?));
+            if flag == "--native-attention" {
+                Ok(Selection::Attention(target))
+            } else {
+                Ok(Selection::Activation(target))
+            }
         }
         _ => anyhow::bail!(USAGE),
     }
@@ -89,7 +98,7 @@ fn check(start: Instant) -> Result<()> {
 
 fn admit() -> Result<()> {
     // All 16 packed fixtures, both input/score pairs and the largest packed
-    // copy fit in 8 MiB. The separate activation mode is smaller. Reserve
+    // copy fit in 8 MiB. The activation and attention modes are smaller. Reserve
     // a further 56 MiB for the bounded native queue,
     // transfer staging, worker stacks, CPU scratch and process overhead.
     ensure!(
@@ -303,7 +312,7 @@ fn with_native(
         &NativeExecutionDevice,
         &MemoryBudget,
         &mut NativeExecutionStats,
-    ) -> Result<Option<Value>>,
+    ) -> Result<Option<(&'static str, Value)>>,
 ) -> Result<Value> {
     use std::{
         fs,
@@ -375,8 +384,8 @@ fn with_native(
         "host_read_bytes": stats.host_read_bytes, "fenced_dispatches": stats.dispatch_count,
         "logical_submissions": stats.logical_submissions,
     });
-    if let Some(activation) = details {
-        report["activation"] = activation;
+    if let Some((name, detail)) = details {
+        report[name] = detail;
         report["auxiliary_peak_bytes"] = json!(stats.auxiliary_peak_bytes);
     }
     Ok(report)
@@ -395,7 +404,7 @@ fn main() -> Result<()> {
     ensure!(
         matches!(
             &selection,
-            Selection::Packed(None) | Selection::Activation(None)
+            Selection::Packed(None) | Selection::Activation(None) | Selection::Attention(None)
         ) || cfg!(all(target_os = "linux", feature = "hag-native")),
         "native probing requires Linux and --features hag-native"
     );
@@ -417,6 +426,7 @@ fn main() -> Result<()> {
             })
         }
         Selection::Activation(target) => activation::rehearse(target, start)?,
+        Selection::Attention(target) => attention::rehearse(target, start)?,
     };
     report["schema"] = json!(1);
     report["gpu_qualified"] = json!(false);
