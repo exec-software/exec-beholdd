@@ -33,6 +33,9 @@ jobs:
       - name: Verify the checked-in HAG snapshot
         run: python3 tools/test_sync_hag.py
 
+      - name: Test standalone CPU and HAG without managed workers
+        run: cargo test --workspace --locked --no-default-features --features beholdd-cli/hag-native
+
       - name: Test native HAG serving without hardware
         run: cargo test --workspace --locked --features beholdd-cli/hag-openmythos,beholdd-embed/hag-native,beholdd-runtime/test-fault-injection
 

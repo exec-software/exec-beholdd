@@ -27,9 +27,15 @@ From the repository root:
 
 ```sh
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/beholdd/target}"
-cargo build -p beholdd-cli --release --locked
+cargo build -p beholdd-cli --release --locked --no-default-features
 "$CARGO_TARGET_DIR/release/beholdd" serve --config ./config.example.yaml
 ```
+
+This standalone build excludes Python and media workers. Add
+`--features hag-native` to include experimental HAG for explicitly configured
+models. Omitting `--no-default-features` preserves the source build's
+`managed-workers` feature for deployments with byte, image, video or audio
+sections. An isolated build of `beholdd-embed` supports the same feature choice.
 
 Before requesting inference, obtain a supported checkpoint under its own license
 and edit [config.example.yaml](config.example.yaml) to name its location and an
@@ -40,7 +46,7 @@ For text generation and embeddings on one listener, use
 Relative checkpoint paths resolve beside the
 configuration file. Weights are not included or downloaded automatically.
 
-The example describes a Qwen3-Coder-30B Q8_0 checkpoint of approximately 32.48 GB;
+The original `config.example.yaml` describes a Qwen3-Coder-30B Q8_0 checkpoint of approximately 32.48 GB;
 its 40 GB execution budget is not suitable for every machine. Review
 [serving configuration](docs/serving.md#configuration) before using it. Model IDs
 are registered at startup, but checkpoint loading is lazy and begins with the

@@ -122,6 +122,25 @@ def linked_libraries(path):
     return sorted(needed)
 
 
+def verify_standalone_imports(path):
+    """Reject process launchers left in a native CLI, including absolute-path workers."""
+    table = subprocess.check_output(['readelf', '--dyn-syms', '--wide', str(path)],
+                                    text=True, env={**os.environ, 'LC_ALL': 'C'})
+    imports = set()
+    for line in table.splitlines():
+        fields = line.split()
+        if len(fields) >= 8 and fields[6] == 'UND':
+            imports.add(fields[7].partition('@')[0])
+    if '__libc_start_main' not in imports:
+        raise ValueError('missing dynamic import evidence for standalone CLI')
+    launchers = imports.intersection({
+        'execv', 'execve', 'execveat', 'execvp', 'execvpe', 'execl', 'execle', 'execlp',
+        'fexecve', 'fork', 'vfork', 'posix_spawn', 'posix_spawnp', 'popen', 'system',
+    })
+    if launchers:
+        raise ValueError(f'unexpected process launch imports: {sorted(launchers)}')
+
+
 def smoke(path):
     """Exercise the actual packaged executable without registering a model."""
     with tempfile.TemporaryDirectory() as temporary:
@@ -186,6 +205,9 @@ def release_packages(metadata):
     selected = []
     for identifier in sorted(visited):
         package = packages[identifier]
+        if (package.get('name', '').startswith('beholdd-')
+                and 'managed-workers' in nodes[identifier].get('features', [])):
+            raise ValueError(f'managed workers in standalone release graph: {package["name"]}')
         for name in (package.get('name'), package.get('links')):
             if name and INFERENCE_BINDING.match(name):
                 raise ValueError(f'external inference dependency in release graph: {name}')
@@ -372,6 +394,7 @@ def inside(arguments):
         versions = subprocess.check_output(['readelf', '--version-info', '--wide', str(binary)], text=True)
         required = verify_binary(binary, versions)
         needed = linked_libraries(binary)
+        verify_standalone_imports(binary)
         command = ['cargo', 'metadata', '--locked', '--offline', '--format-version', '1',
                    '--filter-platform', 'x86_64-unknown-linux-gnu', '--manifest-path',
                    '/source/crates/beholdd-cli/Cargo.toml', '--no-default-features']
@@ -391,6 +414,7 @@ def inside(arguments):
         receipt = {'cargoFeatures': ['hag-native'] if component == 'hag' else [],
                    'binary': {'path': f'{component}/bin/beholdd', 'sha256': digest(binary), 'bytes': binary.stat().st_size},
                    'requiredGlibcVersions': required, 'neededLibraries': needed,
+                   'managedWorkers': False, 'processLaunchImportCheck': 'passed',
                    'emptyRegistryHttpSmoke': 'passed'}
         (output / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
     elif action == 'hag-library':
@@ -550,8 +574,11 @@ def main():
                                       '--manifest-path', '/source/vendor/exec-hag/Cargo.toml'], network=True)
     builder.stage('rust-tests', ['run', 'cargo', 'test', '--workspace', '--locked', '--offline'])
     builder.stage('feature-tests', ['run', 'cargo', 'test', '--workspace', '--locked', '--offline', '--features', FEATURES])
+    builder.stage('standalone-tests', ['run', 'cargo', 'test', '--workspace', '--locked', '--offline',
+                                         '--no-default-features', '--features', 'beholdd-cli/hag-native'])
     for component in ['cpu', 'hag']:
-        command = ['run', 'cargo', 'build', '--release', '--locked', '--offline', '-p', 'beholdd-cli']
+        command = ['run', 'cargo', 'build', '--release', '--locked', '--offline', '-p', 'beholdd-cli',
+                   '--no-default-features']
         if component == 'hag':
             command += ['--features', 'hag-native']
         builder.stage('build-' + component, command)

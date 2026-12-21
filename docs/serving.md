@@ -73,8 +73,10 @@ requires a future global reservation scheduler.
 
 Configuration is strict YAML. Unknown fields, duplicate model IDs, invalid enum values,
 inconsistent prefetch limits, and resident configurations with nonzero streaming caches
-are rejected. The optional `byte_models`, `image`, `video` and `audio` sections are documented
-separately in the [project overview](../README.md#moving-off-the-legacy-server).
+are rejected. The standalone CPU and HAG executables accept native GGUF models only. They
+reject the `byte_models`, `image`, `video` and `audio` fields, even when empty.
+A source build with the default `managed-workers` feature enables those sections
+and the corresponding media endpoints. Their setup is documented separately in the [project overview](../README.md#moving-off-the-legacy-server).
 The GGUF root fields are:
 
 | field | required/default | meaning |

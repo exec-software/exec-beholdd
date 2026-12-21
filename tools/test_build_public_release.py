@@ -84,6 +84,28 @@ class ReleaseBoundaryTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'evidence'):
                     release.linked_libraries(binary)
 
+    def test_standalone_executable_has_no_worker_launch_imports(self):
+        main = '   8: 0000000000000000     0 FUNC GLOBAL DEFAULT UND __libc_start_main@GLIBC_2.34 (2)\n'
+        for name in ['fork', 'execve', 'execvp', 'posix_spawn', 'posix_spawnp', 'popen', 'system']:
+            with self.subTest(name=name), patch.object(
+                    release.subprocess, 'check_output', return_value=main + main.replace('__libc_start_main', name)):
+                with self.assertRaisesRegex(ValueError, 'launch imports'):
+                    release.verify_standalone_imports('binary')
+        with patch.object(release.subprocess, 'check_output', return_value=main):
+            release.verify_standalone_imports('binary')
+        with patch.object(release.subprocess, 'check_output', return_value=''):
+            with self.assertRaisesRegex(ValueError, 'evidence'):
+                release.verify_standalone_imports('binary')
+
+    def test_standalone_graph_rejects_workers_unified_through_another_crate(self):
+        metadata = {'packages': [{'id': 'cli', 'name': 'beholdd-cli'},
+                                 {'id': 'rt', 'name': 'beholdd-runtime'}],
+                    'resolve': {'root': 'cli', 'nodes': [
+                        {'id': 'cli', 'deps': [{'pkg': 'rt', 'dep_kinds': [{'kind': None}]}]},
+                        {'id': 'rt', 'deps': [], 'features': ['managed-workers']}]}}
+        with self.assertRaisesRegex(ValueError, 'managed workers'):
+            release.release_packages(metadata)
+
     def test_release_graph_follows_renamed_transitive_build_and_normal_edges(self):
         def edge(kind):
             return {'pkg': 'bindings', 'name': 'renamed', 'dep_kinds': [{'kind': kind}]}

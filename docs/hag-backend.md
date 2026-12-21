@@ -60,7 +60,8 @@ OpenMythos profiles still use llama.cpp/Vulkan until those gates pass.
   [exact vocabulary scope](#native-row-decode-and-tied-vocabulary-qualification--2026-10-03).
 - `DenseModelPlan` now composes the shared vocabulary and every dense
   attention/FFN layer into a private `ResidentDenseModel`. Aggregate limits precede
-  preparation I/O, and global position publication waits for the complete head.
+  preparation I/O. The full-step operation publishes a position only after the
+  vocabulary head has completed.
   All 91 model tests passed, including seven new complete-model tests. The
   staged native first-token and two three-token requests passed on the selected
   complete 28-layer checkpoint, with **642,682,880 HAG bytes** released after each
@@ -99,6 +100,23 @@ forecasts **4,629,168,128 native bytes** and **5,417,203,904 combined host/UMA b
 with 128 MiB runtime headroom, under separate 4608-MiB native and 6-GiB combined
 budgets. Bounded hardware-free validation passed; live C16384 execution remains unqualified.
 Existing C2048 results retain their original source identities and scope.
+
+Dense serving now uses a state-only step for each prompt token before the last.
+This step fences every attention and FFN layer, commits the KV position, and
+invalidates any earlier logits. The final prompt token and evaluated decode
+tokens still run the full head. Both paths keep the same memory reservations.
+The required accounting on the pinned 28-layer model is as follows.
+
+| Operation | Dispatches and attempts | Logical submissions |
+| --- | ---: | ---: |
+| Update KV without logits | 3,753 | 57 |
+| Update KV and project logits | 3,793 | 58 |
+
+A state-only step saves one head submission with two normalization dispatches
+and 38 output tiles. The existing full-step probes retain their original
+schedule. Live-device correctness and timing for mixed prefill/decode require a
+fresh qualification with this executable. Earlier timings apply only to their
+recorded binaries.
 
 The historical bounded C64 and real
 TCP gates passed on October 4 with the prior recording layout. The subsequent
