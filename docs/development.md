@@ -663,8 +663,16 @@ for probe in refusal red blue; do
 done
 ```
 
-The same full-vocabulary error limits apply independently to both rows. The
-offline command checks use an empty executable search path. Each positive
+The same full-vocabulary error limits apply independently to both rows.
+With the pinned language and projector files, CPU decoding matched both
+reference IDs. The table covers all 151,936 scores in each row.
+
+| Step | Greedy ID | Maximum absolute error | RMS error | Cosine similarity |
+| --- | ---: | ---: | ---: | ---: |
+| Image prefill | 50994 | 0.000065540 | 0.000013329 | 0.999999999994 |
+| Cached text | 2428 | 0.000066463 | 0.000015936 | 0.999999999995 |
+
+The offline command checks use an empty executable search path. Each positive
 probe writes a 32×32 P6 image with the same filename and asks `Red or blue?`
 with a one-token limit. The refusal probe checks injected controls, a wrong
 projector, an insufficient budget and a truncated raster. This tests a narrow
