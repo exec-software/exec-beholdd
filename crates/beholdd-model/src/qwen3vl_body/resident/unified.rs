@@ -47,6 +47,7 @@ impl ResidentPlan {
     /// Cumulative counters for a single fresh request. None ends after encoding,
     /// Some(0) after decoder preparation and Some(n) after n score rows. The
     /// caller retains the four features until after the final snapshot.
+    /// Pinned decoder weights become live at Some(0), after encoder retirement.
     pub fn hag_unified_expected(
         &self,
         vision: &DeviceVisionPlan<'_>,
@@ -145,6 +146,8 @@ fn combine_counters(
     // and at most 2,048 evaluated positions. Traffic fits in u64.
     Ok(NativeExecutionStats {
         allocation_bytes: charge,
+        // Encoder tiles retire before the decoder pins any weights.
+        weight_live_bytes: t.weight_live_bytes,
         tensor_live_bytes: features + t.tensor_live_bytes,
         tensor_peak_bytes: features + v.tensor_peak_bytes.max(t.tensor_peak_bytes),
         weight_peak_bytes: v.weight_peak_bytes.max(t.weight_peak_bytes),
@@ -221,6 +224,75 @@ mod tests {
             assert_eq!(encoded.host_write_bytes, split.host_write_bytes + features);
             assert_eq!(encoded.allocation_bytes, charge);
             assert!(combine_requirements(v, text, u32::MAX as u64).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn serialized_cache_uses_the_larger_weight_arena_without_double_counting() -> Result<()> {
+        let gguf = checkpoint()?;
+        let projector = Qwen3VlProjector::for_test(
+            gguf.checkpoint_id(),
+            gguf.get("output_norm.weight").unwrap(),
+        );
+        let plan = projector.device_plan(64, 64)?;
+        let vision = plan.hag_requirements()?;
+        let v = plan.hag_expected(
+            vision
+                .0
+                .allocation_bytes_for_profile(Profile::Qwen3VlVisionProbe)?,
+        )?;
+        let features = plan.resident_memory().feature_bytes;
+        // The encoder wins for a single retained tile. For three retained
+        // tiles, the decoder's packed prefix alone exceeds the vision peak.
+        let tile = 1_720_320;
+        for tiles in [1, 3] {
+            let pinned = tile * tiles;
+            let text = (
+                NativeExecutionConfig {
+                    weight_capacity_bytes: (pinned + tile).try_into()?,
+                    ..vision.0
+                },
+                NativeRecordingFootprint {
+                    weight_allocations: tiles + 1,
+                    ..vision.1
+                },
+            );
+            let (config, recording) = combine_requirements(vision, text, features)?;
+            let charge = config.allocation_bytes_for_profile(UNIFIED)?;
+            assert_eq!(recording.weight_allocations, tiles + 1);
+            let encoded = combine_counters(v, None, charge, features, 0)?;
+            assert_eq!(encoded.weight_live_bytes, 0);
+            assert_eq!(encoded.weight_peak_bytes, 4_718_592);
+            let t = NativeExecutionStats {
+                weight_live_bytes: pinned,
+                weight_peak_bytes: pinned,
+                uploaded_weight_bytes: pinned,
+                host_write_bytes: pinned,
+                ..Default::default()
+            };
+            let ready = combine_counters(v, Some(t), charge, features, 0)?;
+            assert_eq!(ready.weight_live_bytes, pinned);
+            assert_eq!(ready.weight_peak_bytes, pinned.max(4_718_592));
+            assert_eq!(
+                ready.uploaded_weight_bytes,
+                encoded.uploaded_weight_bytes + pinned
+            );
+            assert_eq!(ready.host_write_bytes, encoded.host_write_bytes + pinned);
+            let running = NativeExecutionStats {
+                weight_peak_bytes: pinned + tile,
+                uploaded_weight_bytes: pinned + tile,
+                host_write_bytes: pinned + tile + features,
+                ..t
+            };
+            let last = combine_counters(v, Some(running), charge, features, 4)?;
+            assert_eq!(last.weight_live_bytes, pinned);
+            assert_eq!(last.weight_peak_bytes, (pinned + tile).max(4_718_592));
+            assert_eq!(
+                last.weight_peak_bytes,
+                u64::from(config.weight_capacity_bytes)
+            );
+            assert_eq!(last.host_write_bytes, ready.host_write_bytes + tile + 16);
         }
         Ok(())
     }

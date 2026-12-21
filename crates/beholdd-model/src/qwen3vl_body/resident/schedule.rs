@@ -17,6 +17,7 @@ impl ResidentPlan {
             .context("missing resident HAG finite checker")?;
         self.check_spec(spec)?;
         let memory = self.memory();
+        let cache = self.weight_cache();
         let width = self.text.prefill.tokens().min(self.capacity);
         let dispatches = (3 * self.shape.heads * width) as u64;
         let config = NativeExecutionConfig {
@@ -28,7 +29,9 @@ impl ResidentPlan {
         let footprint = NativeRecordingFootprint {
             batches: 1,
             dispatches,
-            weight_allocations: 1,
+            // Each pinned tile retains one allocation. Even with every
+            // projection cached, selected embedding rows still stream.
+            weight_allocations: cache.body_tiles + cache.head_tiles + 1,
             // Shared scratch, shared KV, norm storage and the status packet.
             tensor_allocations: 4,
             auxiliary_allocations: 2,
@@ -48,8 +51,9 @@ impl ResidentPlan {
     }
 
     /// Expected cumulative native counters for one fresh request. Sample zero
-    /// describes the prepared graph before any prompt evaluation. Subsequent
-    /// snapshots cover the prompt and exactly samples - 1 cached evaluations.
+    /// includes the prepared graph and the initial upload of each pinned
+    /// weight tile. Later snapshots cover the prompt and exactly samples - 1
+    /// cached evaluations, with the prepared weights still live.
     pub fn hag_expected(
         &self,
         charge: u64,
@@ -102,14 +106,22 @@ impl ResidentPlan {
         let spec = PROFILE
             .finite_check_spec()
             .context("missing resident HAG finite checker")?;
-        let live = self.memory().tensor_bytes;
+        let live = u64::from(config.tensor_capacity_bytes);
+        let cache = self.weight_cache();
+        // Native allocation ranges include four-byte tail alignment. Only
+        // logical packed bytes cross the transport at preparation.
+        let initial_upload = cache.body_bytes + cache.head_bytes;
         let mut receipt = NativeExecutionStats {
             allocation_bytes: charge,
+            weight_live_bytes: cache.allocation_bytes,
+            weight_peak_bytes: cache.allocation_bytes,
+            uploaded_weight_bytes: initial_upload,
             tensor_live_bytes: live,
             tensor_peak_bytes: live,
             host_write_bytes: live - CHECKER_BYTES
                 + self.norm_bytes()
-                + spec.initialization_write_bytes,
+                + spec.initialization_write_bytes
+                + initial_upload,
             ..Default::default()
         };
         if samples == 0 {
@@ -140,9 +152,17 @@ impl ResidentPlan {
         let embed = self.text.embedding.row_bytes() as u64;
         let head = self.text.head.geometry();
         let body = self.text.body_cost();
-        let packed = (body.packed_bytes - embed) * chunks
-            + embeddings * embed
-            + samples * head.row_range(0..head.rows())?.nbytes();
+        // Every chunk reuses the pinned body prefix. Only sampling reuses
+        // the head. Prepared tiles still record and submit each application.
+        let streamed_body = (body.packed_bytes - embed)
+            .checked_sub(cache.body_bytes)
+            .context("cached body exceeds projection payload")?;
+        let streamed_head = head
+            .row_range(0..head.rows())?
+            .nbytes()
+            .checked_sub(cache.head_bytes)
+            .context("cached head exceeds vocabulary payload")?;
+        let packed = streamed_body * chunks + embeddings * embed + samples * streamed_head;
         let packed_commands = n * body.tiles - cells + samples * self.text.head.tiles() as u64;
         let residual_tiles = self
             .text
@@ -168,9 +188,11 @@ impl ResidentPlan {
             + 3 * n * layers * s.heads as u64
             + checks * spec.physical_dispatches;
         receipt.dispatch_attempts = receipt.dispatch_count;
-        receipt.weight_peak_bytes = self.memory().packed_bytes;
+        // The prompt always includes a text lookup, even for images with
+        // every projection pinned, since both delimiters are embeddings.
+        receipt.weight_peak_bytes = u64::from(config.weight_capacity_bytes);
         receipt.auxiliary_peak_bytes = self.auxiliary_bytes(evaluated) as u64;
-        receipt.uploaded_weight_bytes = packed;
+        receipt.uploaded_weight_bytes += packed;
         // Poison the embedding, seven attention destinations, three FFN
         // destinations and the two final projection views. Scaled adds use
         // the previous hidden row as their read/write destination.
@@ -195,3 +217,6 @@ impl ResidentPlan {
         Ok(receipt)
     }
 }
+
+#[cfg(test)]
+mod tests;
