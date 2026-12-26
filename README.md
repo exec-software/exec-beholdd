@@ -11,7 +11,8 @@ Beholdd reports the reason. It does not silently reduce precision or send
 the request to another inference service.
 
 [Serving guide](docs/serving.md) · [Rust embedding](docs/serving.md#in-process-embedding) ·
-[Development guide](docs/development.md)
+[Development guide](docs/development.md) ·
+[Support Execute Software on Ko-fi](https://ko-fi.com/execsoftware)
 
 ## Start a local server
 
@@ -141,5 +142,4 @@ and [roadmap](ROADMAP.md).
 Beholdd is available under the [Apache License 2.0](LICENSE).
 Model checkpoints retain their own licenses.
 
-[Support development on Ko-fi](https://ko-fi.com/execsoftware) ·
 [Enterprise licensing and support](mailto:admin@executesoftware.com)
