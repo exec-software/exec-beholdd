@@ -1,180 +1,221 @@
 # Beholdd
 
-Beholdd is a modular inference engine and HTTP server written in Rust. It provides
-native model execution, explicit memory budgeting, exact-byte weight streaming,
-text embeddings, and an in-process API. Unsupported models and execution modes are
-reported as errors; requests do not fall back to an external inference server.
+Beholdd runs language models locally on Linux. Start an HTTP server for
+clients that use OpenAI-compatible chat completions, or embed the same
+inference engine in a Rust application. The CPU backend runs dense and
+mixture-of-experts Qwen3 models from GGUF checkpoints. It also supports
+[embeddings](docs/serving.md#text-embeddings), [image questions](docs/serving.md#image-chat)
+and [Demiurge byte completion](docs/demiurge.md).
 
-The project is under active development. Linux is the implemented platform.
-CPU serving supports `qwen3`, `qwen3moe` and
-[Qwen3-VL-8B text generation](docs/serving.md#qwen3-vl-8b-text-only),
-[Nomic Embed Text v1.5 F16](docs/serving.md#text-embeddings) vectors and
-[Demiurge](docs/demiurge.md) byte completion from pinned local checkpoints.
-[Image chat](docs/serving.md#image-chat) accepts one inline PNG or JPEG on
-an explicitly paired CPU model. The [offline command](docs/serving.md#offline-image-questions)
-also reads local PPM and BMP files. The 8B Instruct profile uses an F16
-projector. Qwen3.6-35B-A3B image chat requires its own Q8_0 language model
-and BF16 projector. Six [experimental CPU text profiles](docs/serving.md#experimental-text-profiles)
-cover Phi-4 14B, Phi-4 Reasoning Plus 14B, Phi-4 Mini Instruct, Nemotron 3
-Nano 4B, Qwen3-Coder-Next and Qwen3.6-35B-A3B without a projector.
-All six await qualification.
-HAG is an explicitly selected experimental backend, including scoped dense-Qwen3
-qualification and ongoing OpenMythos development. CPU remains the default.
-The [8B HAG development probe](docs/qwen3vl-hag-coverage.md#stream-the-language-matrices)
-streams all 254 packed language matrices. An [optional device FFN](docs/qwen3vl-hag-coverage.md#keep-feed-forward-activations-on-the-device)
-keeps gate and up activations on the device through the down projection.
-The [resident text schedule](docs/qwen3vl-hag-coverage.md#resident-text-graph)
-also keeps attention, normalization, residuals and KV on the device.
-A [single-image diagnostic](docs/qwen3vl-hag-coverage.md#single-image-hag-path)
-pairs the F16 vision encoder with the resident language decoder.
-The [unified profile](docs/qwen3vl-hag-coverage.md#unified-image-queue)
-keeps the merged embedding and all three DeepStack matrices on one HAG queue.
-The split diagnostic can still compare intermediate features with CPU results.
-An [optional weight cache](docs/qwen3vl-hag-coverage.md#packed-weight-cache)
-holds selected decoder and vocabulary tiles across prompt chunks, generated
-tokens and requests on a prepared graph.
-The same diagnostics can [share a HAG fence](docs/qwen3vl-hag-coverage.md#sharing-fences-across-independent-rows)
-across two or four independent matrix projections with `--batch-rows`.
-Qwen3-VL serving stays on CPU. Vulkan and HIP
-operator benchmarks are separate from serving qualification.
+Choose how much memory a model may use and whether to keep its weights in
+memory or read them on demand. If a request cannot run within those limits,
+Beholdd reports the reason. It does not silently reduce precision or send
+the request to another inference service.
 
-The public source history starts at rolling version **v1**. Cargo's `0.0.1`
-component version is independent. Earlier measurements remain historical records;
-this source import does not requalify devices or publish a new binary.
+[Serving guide](docs/serving.md) · [Rust embedding](docs/serving.md#in-process-embedding) ·
+[Development guide](docs/development.md)
 
-## Build and run
+## Start a local server
 
-A Rust/Cargo toolchain compatible with the locked dependencies and a native C
-build toolchain are required. Python 3.11 or newer is needed for the repository's
-development scripts. The default CPU build does not require a GPU SDK, HAG
-checkout, private package registry, or another application.
-
-From the repository root:
+Use Linux, a current stable Rust toolchain with Cargo, and a native C compiler
+and linker. The CPU build needs no GPU SDK. Run these commands from the
+repository root to start the server with the small Qwen3 configuration.
 
 ```sh
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/beholdd/target}"
-cargo build -p beholdd-cli --release --locked --no-default-features
-"$CARGO_TARGET_DIR/release/beholdd" serve --config ./config.example.yaml
+cargo build --release --locked -p beholdd-cli --no-default-features
+"$CARGO_TARGET_DIR/release/beholdd" serve --config ./config.dev.example.yaml
 ```
 
-This standalone build excludes Python and media workers. Add
-`--features hag-native` to include experimental HAG for explicitly configured
-models. Omitting `--no-default-features` preserves the source build's
-`managed-workers` feature for deployments with legacy byte workers, image, video or audio
-sections. An isolated build of `beholdd-embed` supports the same feature choice.
-
-Before requesting inference, obtain a supported checkpoint under its own license
-and edit [config.example.yaml](config.example.yaml) to name its location and an
-appropriate memory budget. For a smaller bring-up fixture, use
-[config.dev.example.yaml](config.dev.example.yaml) with Qwen3-0.6B Q8_0.
-For Qwen3-VL-8B-Instruct text requests, use
-[config.qwen3vl-text.example.yaml](config.qwen3vl-text.example.yaml).
-For the experimental text profiles, start with
-[config.experimental-text.example.yaml](config.experimental-text.example.yaml).
-For text generation and embeddings on one listener, use
-[config.embedding.example.yaml](config.embedding.example.yaml).
-For native [Demiurge byte completion](docs/demiurge.md), use
-[config.demiurge.example.yaml](config.demiurge.example.yaml) and the original
-hash-pinned checkpoint. The Rust reader and decoder run entirely on CPU.
-Relative checkpoint paths resolve beside the
-configuration file. Weights are not included or downloaded automatically.
-
-The original `config.example.yaml` describes a Qwen3-Coder-30B Q8_0 checkpoint of approximately 32.48 GB;
-its 40 GB execution budget is not suitable for every machine. Review
-[serving configuration](docs/serving.md#configuration) before using it. Model IDs
-are registered at startup, but checkpoint loading is lazy and begins with the
-first inference request.
-
-The server listens on `127.0.0.1:6768` by default. Keep it on loopback unless you
-provide appropriate network access controls; the native serving interface is not
-an authenticated public gateway.
+This standalone build runs without Python or media workers. You can check
+the service before downloading any weights. In a second terminal, run
 
 ```sh
-curl http://127.0.0.1:6768/health
-curl http://127.0.0.1:6768/v1/beholdd/info
-curl http://127.0.0.1:6768/v1/models
+curl --fail http://127.0.0.1:6768/health
+curl --fail http://127.0.0.1:6768/v1/beholdd/info
+curl --fail http://127.0.0.1:6768/v1/models
 ```
 
-See [Native serving](docs/serving.md) for embeddings, raw and chat completions, SSE, tool-call
-translation, model unloading, and the `beholdd-embed` API.
+The health response is `{"status":"ok"}`. The CPU architecture list includes
+`qwen3`, `qwen3moe` and `qwen3vl`. The model registry lists `qwen3-0.6b`
+as unloaded and unverified until the first completion binds the checkpoint.
+Keep the listener on loopback unless you provide authentication and network
+access controls.
 
-## Moving off the legacy server
+## Send a chat request
 
-Run this executable with its own config on port 6768. The older supervisor on
-6767 uses a different schema and may launch external backends. Move one model
-at a time by pointing its client at the new listener and checking
-`/v1/models`. The per-model `execution_backend` names the configured route.
-Verify a completion or embedding and the observed `loaded` state before retiring a deployment.
+Obtain a **Qwen3-0.6B Q8_0 GGUF** checkpoint under its own license.
+Beholdd does not download weights. Stop the server, copy the example to a
+local configuration, and set the model’s `path` to your file.
 
-GGUF generation and embeddings use Beholdd's tokenizers, forward passes and native kernels.
-Both run without a llama.cpp executable or linked llama library. GGUF is the
-input format. The source tree retains historical reference comparisons and
-[attribution for IQ codebook data](crates/beholdd-kernel/src/iquant_tables.rs). The optional [legacy byte worker](docs/demiurge.md), [image](docs/image-generation.md),
-[video](docs/wan-video.md) and [audio](docs/audio-generation.md) workers have
-separate dependencies. The standalone build includes native still-image
-input for the two supported pairs. Video input remains unsupported.
+```sh
+mkdir -p .beholdd/models
+cp -n config.dev.example.yaml .beholdd/config.yaml
+```
 
-For a reproducible [CPU smoke test](docs/development.md#standalone-cpu-smoke-test),
-use the pinned small checkpoint with an empty executable search path. For
-GPU work follow the [HAG qualification procedure](docs/hag-qualification.md)
-before moving traffic. A legacy backend name alone cannot select native HAG.
+Paths resolve relative to the YAML file. With the example unchanged, place
+the checkpoint at `.beholdd/models/Qwen3-0.6B-Q8_0.gguf`. The example uses a
+3 GiB execution budget including 1 GiB of headroom. Use local, non-rotational
+storage that passes the [storage checks](docs/serving.md#configuration).
 
-## Current capabilities and limits
+Restart the server in the same shell.
 
-| Area | Status |
+```sh
+"$CARGO_TARGET_DIR/release/beholdd" serve --config .beholdd/config.yaml
+```
+
+In the second terminal, request a short reply.
+
+```sh
+curl --fail-with-body http://127.0.0.1:6768/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "qwen3-0.6b",
+    "messages": [{"role": "user", "content": "What is a byte?"}],
+    "max_tokens": 64,
+    "temperature": 0
+  }'
+```
+
+The first request includes loading time. Set `"stream": true` and use
+`curl -N` to receive server-sent events. The [HTTP reference](docs/serving.md#http-api)
+covers [raw completions](docs/serving.md#raw-text-completions), request
+limits and unloading. The [tool guide](docs/serving.md#tools)
+explains how a client can process and return tool results.
+
+## Choose a runtime
+
+| Use case | Configuration |
 | --- | --- |
-| Native CPU serving | Dense `qwen3`, routed `qwen3moe`, `qwen3vl` 8B text, Nomic Embed Text v1.5 F16 and grouped Demiurge byte generation |
-| Storage formats | Serving accepts GGUF and pinned Demiurge `.pt` files. Safetensors reader available separately |
-| Memory policy | Explicit budgets, resident or streamed weights, cgroup-aware admission, storage checks |
-| HTTP API | Health, capability discovery, model list/unload, embeddings, raw and chat completions, SSE |
-| Embedded API | The same native runtime without an HTTP listener |
-| Vulkan | Experimental packed operators and bounded routed-MoE qualification |
-| HAG | Explicit experimental Linux AMDGPU serving; model/device/context-specific qualification |
-| HIP/rocWMMA | Isolated research benchmarks, not a serving backend |
-| Experimental text | Phi-4, Phi-4 Reasoning Plus, Phi-4 Mini, Nemotron 3 Nano 4B, Qwen3-Coder-Next and Qwen3.6-35B-A3B on CPU |
-| Other architectures | OpenMythos/Qwen3.5 experimental HAG profile, MiMo correctness work and an [offline Nemotron Super CPU decoder](docs/research/native-nemotron-super.md) |
-| Other operating systems | Not currently implemented and validated |
+| Small CPU example | [Qwen3-0.6B](config.dev.example.yaml) loads resident weights on first use. |
+| Larger coding model | [Qwen3-Coder-30B](config.example.yaml) specifies a 40 GB execution budget for a 32.48 GB checkpoint. Check available memory before use. |
+| Qwen3-VL-8B-Instruct text | Use the [text configuration](config.qwen3vl-text.example.yaml) and [matching GGUF profile](docs/serving.md#qwen3-vl-8b-text-only). |
+| Image chat | Pair the [8B language model and F16 projector](config.vision.example.yaml) for [one inline PNG or JPEG](docs/serving.md#image-chat). |
+| Text generation and embeddings | Serve Qwen3 and [Nomic Embed Text v1.5 F16](config.embedding.example.yaml) on the same listener. |
+| Byte completion | Point [the Demiurge configuration](config.demiurge.example.yaml) at the original hash-pinned `.pt` checkpoint. The native Rust reader and decoder run on CPU. |
+| Keep fewer weights resident | Set `weight_mode: streaming` and configure [cache and prefetch budgets](docs/serving.md#configuration). |
+| Call from Rust | [`beholdd-embed`](crates/beholdd-embed) exposes `Embed::from_config_path`, `generate`, and `generate_with` without an HTTP listener. |
 
-Backend compilation does not establish model support. HAG qualification is tied
-to named model fixtures, devices, context positions and request profiles. The
-16k admission/attention checks do not qualify every full-context model request,
-and operator timing is not generated-token throughput. Current qualification limits are documented in
-[HAG backend status](docs/hag-backend.md),
-[native acceleration](docs/research/native-acceleration.md), and
-[the roadmap](ROADMAP.md).
+The [memory policy](docs/adr/0001-fit-contract.md) accounts for weights,
+caches, generation buffers, temporary backend storage, and headroom.
+The runtime checks available memory, cgroup limits and storage before
+admitting a model. The default `exact` policy preserves checkpoint precision.
+Use `refuse` to report a shortfall. A `degrade` request that would require a
+change in model semantics still fails because that executor is unavailable.
 
-Historical Antimatter client profiles require commits absent from the clean public
-history and are not runnable public workflows. See the
-[qualification scope](docs/hag-qualification.md#public-source-scope) before using
-those records. The ordinary CPU build and standalone backend profiles do not
-require those client commits.
+Choose a GGUF file with a supported architecture tag. Beholdd uses its own
+tokenizers and kernels for GGUF generation and embeddings.
+No llama.cpp executable or library is required. See the
+[IQ codebook attribution](crates/beholdd-kernel/src/iquant_tables.rs).
+The [format reader](crates/beholdd-format) also understands Safetensors.
 
-The recorded CPU client integration test completed its two-completion tool
-workflow in about 27 minutes. Its guarded service later reached the configured
-runtime timeout, so the service lifecycle was not a clean pass. This is evidence
-of a narrow functional integration, not production latency or reliability.
+### Other CPU profiles
 
-## Design principles
+The [offline image command](docs/serving.md#offline-image-questions) also
+reads local PPM and BMP files. The experimental Qwen3.6-35B-A3B image pair
+requires its own Q8_0 language model and BF16 projector. Both pairs run on
+CPU and accept still images only.
 
-- **Explicit fit policy.** `Exact` preserves checkpoint precision and streams when
-  supported; `Refuse` reports a shortfall. `Degrade` is an explicit policy value,
-  but serving refuses if semantic degradation would require an unimplemented
-  executor. It never silently requantizes a model.
-- **Accounted memory.** Weight storage, caches, generation buffers, backend
-  scratch, and headroom contribute to admission. Observed memory and I/O accompany
-  forecasts.
-- **Replaceable layers.** Storage, arithmetic, execution, model definitions, and
-  serving have separate interfaces and tests.
-- **Measured claims.** Numerical equivalence, bitwise equivalence, model quality,
-  and throughput are different claims. Research records state their fixtures,
-  devices, bounds, failures, and remaining gates.
-- **No implicit fallback.** A request either uses an implemented native execution
-  path or returns a diagnostic error.
+The [experimental text configuration](config.experimental-text.example.yaml)
+covers Phi-4 14B, Phi-4 Reasoning Plus, Phi-4 Mini Instruct, Nemotron 3 Nano 4B,
+Qwen3-Coder-Next and Qwen3.6-35B-A3B without a projector. All six
+[CPU profiles](docs/serving.md#experimental-text-profiles) await qualification.
+Separate research covers MiMo correctness and an
+[offline Nemotron Super CPU decoder](docs/research/native-nemotron-super.md).
 
-The accepted [fit contract](docs/adr/0001-fit-contract.md) and
-[project notebook](notebook/Index.md) describe these decisions in detail.
+### Moving off the legacy server
 
-## Workspace structure
+Start Beholdd with its own configuration on port 6768. The older supervisor
+on port 6767 uses a different schema and may launch external backends.
+Move one model at a time. Check its `execution_backend` in `/v1/models`,
+send a completion or embedding request, then verify the observed `loaded`
+state before retiring the previous deployment. For an isolated check with
+a pinned fixture and an empty executable search path, follow the
+[standalone CPU smoke test](docs/development.md#standalone-cpu-smoke-test).
+
+### Optional backends and media
+
+- [HAG](docs/hag-backend.md) provides experimental native AMDGPU execution.
+  Add `--features hag-native` to the build and explicitly select HAG for
+  a matching device, model and request profile. A legacy backend name
+  alone cannot select HAG. See the [configuration example](config.hag.example.yaml) and
+  [tested configurations](docs/hag-qualification.md#public-source-scope).
+- For [legacy byte](docs/demiurge.md), [image](docs/image-generation.md),
+  [video](docs/wan-video.md) or [audio](docs/audio-generation.md) workers,
+  omit `--no-default-features` to enable the default `managed-workers`
+  feature. The same choice applies when building `beholdd-embed` separately.
+  Follow the [media setup guide](runtimes/media/README.md) for dependencies,
+  weights, and resource requirements.
+- [Vulkan operators](docs/research/native-acceleration.md) and
+  [HIP benchmarks](tools/hip/README.md) measure individual operations.
+  They do not establish end-to-end serving performance. Vulkan also has
+  bounded routed-MoE tests. The HIP wrappers require explicit `ROCM_CORE`
+  and `ROCWMMA_INCLUDE` paths and the documented toolchain.
+
+### HAG experiments and qualification
+
+Follow the [HAG qualification procedure](docs/hag-qualification.md) before
+moving traffic. The dense Qwen3 results apply only to the tested fixtures,
+devices, context positions and requests. The 16k admission and attention
+checks do not establish full-context serving. OpenMythos and Qwen3.5 remain
+experimental. Some historical Antimatter profiles require unavailable client
+commits. The [public source scope](docs/hag-qualification.md#public-source-scope)
+identifies standalone profiles that run independently of that history.
+
+**Qwen3-VL serving stays on CPU.** The following HAG diagnostics still await
+hardware and numerical qualification.
+
+- The [8B probe](docs/qwen3vl-hag-coverage.md#stream-the-language-matrices)
+  streams 254 packed language matrices. The [device FFN](docs/qwen3vl-hag-coverage.md#keep-feed-forward-activations-on-the-device)
+  keeps intermediate activations on the device. The [resident text graph](docs/qwen3vl-hag-coverage.md#resident-text-graph)
+  also keeps attention, normalization, residuals and the KV cache there.
+- The [single-image diagnostic](docs/qwen3vl-hag-coverage.md#single-image-hag-path)
+  pairs the F16 encoder with the resident decoder and can compare intermediate
+  features with CPU results. The [unified queue](docs/qwen3vl-hag-coverage.md#unified-image-queue)
+  keeps the merged embedding and all three DeepStack matrices on one queue.
+- The [weight cache](docs/qwen3vl-hag-coverage.md#packed-weight-cache) reuses
+  decoder and vocabulary tiles across prompt chunks, tokens and requests on
+  a prepared graph. With [`--batch-rows`](docs/qwen3vl-hag-coverage.md#sharing-fences-across-independent-rows),
+  two or four independent projections share a single fence.
+
+The [recorded CPU client test](docs/serving.md#recorded-product-client-gate)
+took about 27 minutes to generate two replies and process a tool result.
+The service then hit its runtime limit. The test left shutdown behavior
+and production latency unverified.
+
+## Development and tests
+
+Run the Rust library tests without a checkpoint or GPU. The `--lib` flag
+keeps optional hardware examples out of this build.
+
+```sh
+cargo test --workspace --locked --lib
+```
+
+For changes to the Python tools, run
+`python3 -m unittest discover -s tools -p 'test_*.py'` with Python 3.11 or
+newer and NumPy installed. The [release build](tools/release/python-wheel.json)
+pins NumPy 2.4.6 for Python 3.12.
+
+Some ignored tests require specific checkpoints, devices, or resource limits.
+Choose an individual test using the [development guide](docs/development.md)
+and its optional Linux resource supervisor. Supply the documented fixtures
+and resource limits before setting `BEHOLDD_QWEN3_DENSE_MODEL` or
+`BEHOLDD_QWEN3_CODER_MODEL` for real-checkpoint tests.
+
+The repository includes a [vendored HAG snapshot](vendor/exec-hag).
+A normal build needs no sibling checkout.
+See the [sync procedure](docs/hag-backend.md#source-ownership-and-reproducibility)
+before updating it.
+
+The manual [Linux build](docs/public-release-build.md) produces separate CPU
+and HAG artifacts from a clean commit with hardware-free checks, an older
+glibc toolchain and dependency notices. Publication and hardware qualification
+are separate steps. See the [test records](docs/research/README.md),
+[project notebook](notebook/Index.md) and [roadmap](ROADMAP.md) for scope,
+results and outstanding checks.
+
+### [Workspace crates](Cargo.toml)
 
 | Crate | Responsibility |
 | --- | --- |
@@ -189,60 +230,13 @@ The accepted [fit contract](docs/adr/0001-fit-contract.md) and
 | `beholdd-embed` | In-process inference |
 | `beholdd-cli` | Server executable |
 
-## Development and verification
+## Contributing and license
 
-The manual [public Linux build](docs/public-release-build.md) produces separate
-CPU/HAG artifacts from an exact clean commit, with bounded hardware-free tests,
-an older glibc toolchain and complete dependency notices. It does not publish or
-qualify live inference automatically.
+[Contributing](CONTRIBUTING.md) · [Contributors](CONTRIBUTORS.md) ·
+[Security](SECURITY.md)
 
-[Development setup](docs/development.md) describes build prerequisites and the
-optional Linux resource supervisor. The ordinary suite uses synthetic fixtures; it does not require downloading a
-checkpoint or submitting work to a GPU:
+Beholdd is available under the [Apache License 2.0](LICENSE).
+Model checkpoints retain their own licenses.
 
-```sh
-cargo test --workspace --locked
-python3 -m unittest discover -s tools -p 'test_*.py'
-```
-
-Use an external Cargo target directory as shown above. Tests marked ignored may
-require large checkpoints, a supported GPU, or a separate toolchain. Do not run
-all ignored tests indiscriminately. The opt-in model tests use
-`BEHOLDD_QWEN3_DENSE_MODEL` and `BEHOLDD_QWEN3_CODER_MODEL`; supply the exact
-documented fixture and apply resource limits before running them.
-
-HAG is a checked-in source snapshot under `vendor/exec-hag`. A normal checkout
-builds without a sibling repository. Maintainers can refresh it from an explicit
-standalone HAG checkout using [the documented sync procedure](docs/hag-backend.md#source-ownership-and-reproducibility).
-
-The HIP research wrappers require explicit `ROCM_CORE` and `ROCWMMA_INCLUDE`
-paths. See [HIP benchmark documentation](tools/hip/README.md); their frozen
-toolchain and source checks are intentional.
-
-## Documentation
-
-- [Native serving and configuration](docs/serving.md)
-- [Architecture decisions](docs/adr/0001-fit-contract.md)
-- [Research and qualification records](docs/research/README.md)
-- [HAG integration](docs/hag-backend.md)
-- [Roadmap and acceptance gates](ROADMAP.md)
-
-All essential setup and design documentation is maintained in this repository.
-A private notebook, developer-specific filesystem layout, or unrelated project
-checkout is not required.
-
-## Support
-
-Beholdd is built by Execute Software and its community. See
-[CONTRIBUTORS.md](CONTRIBUTORS.md) for the core team and contributor credits.
-
-Contributions and reproducible bug reports are welcome. You can support ongoing
-development on [Ko-fi](https://ko-fi.com/execsoftware).
-
-For enterprise licensing and support, contact
-[admin@executesoftware.com](mailto:admin@executesoftware.com).
-
-## License
-
-Beholdd is licensed under the [Apache License 2.0](LICENSE). Model
-checkpoints are not covered by it and remain under their own licenses.
+[Support development on Ko-fi](https://ko-fi.com/execsoftware) ·
+[Enterprise licensing and support](mailto:admin@executesoftware.com)
