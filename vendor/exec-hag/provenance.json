@@ -18,7 +18,7 @@
     },
     "VERSION": {
       "bytes": 3,
-      "sha256": "81db67b6a5702b9b68f0016f061c409bf3fb16d062fc854d1b424bb4e9c28c56"
+      "sha256": "1875add404b2a01dbb52d1e58dee41d1f480be457a34bd7e1bd2a69d53f35db3"
     },
     "docs/development.md": {
       "bytes": 5823,
@@ -33,8 +33,8 @@
       "sha256": "8fa8008e4b7b5ad73948b34b1a4f832d378c123d1c03dd07172d6e6830e22021"
     },
     "docs/native-compute.md": {
-      "bytes": 16640,
-      "sha256": "b698c3f39955493a6f3b9ff2bc4bdfb35ebb92962857d1904c542a852b36b887"
+      "bytes": 17846,
+      "sha256": "cbfe3d193b0d89546dcf48eabb688866074990cd2f9fb547aa02bc013e93dbce"
     },
     "docs/native-probe.md": {
       "bytes": 5467,
@@ -53,8 +53,8 @@
       "sha256": "c234305d5d571cb58a0881b6ab29acda912a2fffa5c49c4da17d3324c7a9cb45"
     },
     "scripts/check_public_tree.py": {
-      "bytes": 3297,
-      "sha256": "70977bf7d36d1c9183bbcd2dda67c11451ccaee415909b740290815dd68b823c"
+      "bytes": 3447,
+      "sha256": "57374893ab03a61d3107fe8089e4aee4e48a41a69193b178ffb4da9cbbffeecc"
     },
     "src/budget.rs": {
       "bytes": 13095,
@@ -73,16 +73,16 @@
       "sha256": "b1819fcf9902bac4b3e3923167c5bd7d91959d7ab36446f14d980857cf337f1e"
     },
     "src/linux/compute.rs": {
-      "bytes": 36093,
-      "sha256": "cbada7c9d169fb0726afc3ce4a18e797714b590fdd7a5133a8d4e548987c08cb"
+      "bytes": 39418,
+      "sha256": "985dba24581569a9d867fdf29fd5b6090eb63e37e5e449bbc5a362d30fc24a73"
     },
     "src/linux/compute/packets.rs": {
-      "bytes": 14206,
-      "sha256": "cf9f810886ca322c9ecab045825ac5c26c227f4b07c22306e0898a1db19b545c"
+      "bytes": 19075,
+      "sha256": "ba000ab7324cbabe5c4036285ba5070ece65fba8407bbad9e64b877671e87dac"
     },
     "src/linux/compute/tests.rs": {
-      "bytes": 59343,
-      "sha256": "6855c8d0308d574894a5d8302ce72af980a170e040b153451a4c1feea3d949a2"
+      "bytes": 67231,
+      "sha256": "6bfbabcd45608e509fbcddde4f424f39fe327e99488c0ca384860da953b26a3e"
     },
     "src/linux/probe.rs": {
       "bytes": 23329,
@@ -118,6 +118,6 @@
   "source": {
     "dirty": false,
     "repository": "https://github.com/exec-software/exec-hag",
-    "revision": "cf9dc6a3c536d98251907d0cd72901bf384614de"
+    "revision": "f50b708eacf6c5b2ab0746929c72201cc000dd48"
   }
 }

@@ -1,3 +1,6 @@
+// Copyright (C) 2008 - 2026 Execute Software.  All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Explicit, single-dispatch native compute proof; not an inference backend.
 //!
 //! This runs only a fixed AMD/IGT GFX11 buffer-fill shader on the initially

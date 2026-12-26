@@ -9,10 +9,10 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-from gate_common import (ROOT, MODES, GPU_MODES, EXPECTED_LIMITS, STOP_HEADROOM, STOP_CGROUP_BYTES,
+from gate_common import (ROOT, MODES, GPU_MODES, EXPECTED_LIMITS, require_stage_memory,
                          binary_identity, checkpoint_identity, dependency_identity, digest,
                          gate_identity, read_json, source_identity, strict_json, write_json,
-                         clean_memory, provenance_identity, approved_contract, require_phase_diagnostics)
+                         provenance_identity, approved_contract, require_phase_diagnostics)
 from antimatter import SOURCE_PATHS, GROUNDED_SOURCE_PATHS
 from gate_common import client_identity
 from profiles import (profile_spec, profile_limits, GROUNDED_PROFILE, GROUNDED_PROFILES, PROJECT_PROFILE,
@@ -90,11 +90,7 @@ def validate_gate(mode, result, runner, session, start, end, identities, root=RO
             and result.get('input_provenance') == identities['input_provenance'], mode + ' helper/provenance identity differs')
     stage_start, stage_end = instant(result['start']), instant(result['end'])
     require(stage_start <= stage_end, mode + ' timestamps are reversed')
-    require(type(result.get('minimum_available_bytes')) is int
-            and result['minimum_available_bytes'] >= STOP_HEADROOM
-            and type(result.get('cgroup_memory_peak_bytes')) is int
-            and 0 <= result['cgroup_memory_peak_bytes'] < STOP_CGROUP_BYTES,
-            mode + ' memory supervision limits differ')
+    require_stage_memory(result)
     child = read_json(root / (mode + '-child-result.json'))
     contract = approved_contract(root)
     require_phase_diagnostics(result, contract, mode)
@@ -115,7 +111,6 @@ def validate_gate(mode, result, runner, session, start, end, identities, root=RO
                 and result.get('private_cgroup_attestation') == child['private_cgroup_attestation'],
                 mode + ' private containment receipt differs')
         runner.validate_cooldown(read_json(root / (mode + '-start-cooldown.json')))
-    require(clean_memory(child['memory_before'], child['memory_after']), mode + ' memory events or swap are not clean')
     if mode != 'self-check':
         require(result.get('binary_sha256') == identities['binaries'][mode]
                 and result.get('source_manifest_sha256') == identities['source']

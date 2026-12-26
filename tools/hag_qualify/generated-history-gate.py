@@ -11,7 +11,7 @@ import subprocess
 import time
 
 import generated_history as proof
-from gate_common import PHASE_ENVIRONMENT, write_json
+from gate_common import PHASE_ENVIRONMENT, require_model_backend, write_json
 
 ROOT = Path(__file__).resolve().parent
 answer = proof.answer_helpers()
@@ -74,6 +74,7 @@ class Server(answer.Server):
         proof.require(status == 200 and type(value.get('data')) is list and len(value['data']) == 1,
                       'model discovery differs')
         model = value['data'][0]
+        require_model_backend(model, self.backend)
         proof.require(model.get('id') == proof.MODEL_ID and model.get('loaded') is loaded,
                       'model residency differs')
         proof.equal(model.get('execution_limits', {}).get('max_evaluated_tokens'),
@@ -160,6 +161,7 @@ def native_chat(server, turn, document, prompt, parent, identities):
     root, stem = server.root, f'answers-turn-{turn}'
     descriptor = proof.read_json(root / ('answers-cold-model.json' if turn == 1 else 'answers-after-turn-1-model.json'))
     descriptor = proof.http_body(descriptor)['data'][0]
+    require_model_backend(descriptor, 'hag')
     envelope = {'profile': proof.PROFILE, 'turn': turn, 'prompt_tokens': prompt,
                 'request': proof.request_body(document, turn, None if parent is None else parent['text']),
                 'model_descriptor': descriptor, 'history_parent': parent}

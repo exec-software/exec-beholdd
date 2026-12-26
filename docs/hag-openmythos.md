@@ -282,8 +282,9 @@ variant left a `match dialect` in the bounded-schema fixture non-exhaustive, so
 --workspace` still passed. The fixture now excludes the dialect explicitly:
 OpenMythos spells tool-call arguments through its own function-tag format with
 separate number and argument spelling, not Qwen3's JSON wrapper, so this fixture
-cannot encode it. Bounded-schema validation for the OpenMythos dialect is
-therefore not covered and requires its own fixture.
+cannot encode it. The [separate OpenMythos fixtures](../crates/beholdd-server/src/protocol/openmythos_tests.rs)
+now cover nested numeric bounds, array lengths and all-or-nothing publication
+of generated calls across stream splits.
 
 The guarded host gate then passed 524 tests, zero failed, seven ignored:
 64 backend, 157 model, 90 server, 60 memory, 49 format, 35 kernel, 43 runtime,

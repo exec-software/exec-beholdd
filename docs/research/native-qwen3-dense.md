@@ -1,10 +1,9 @@
 # Dense Qwen3 native execution gate
 
-Dense `qwen3` is the next bounded architecture implemented after `qwen3moe`. It is useful
-Hub breadth and a proof that the architecture boundary can share attention/tokenization
-without pretending that later Qwen families are aliases. It does **not** close
-Antimatter's current `qwen3next` text-model gap or its `qwen35moe` vision-model gap.
-Those architecture tags remain rejected.
+Dense `qwen3` and `qwen3moe` share attention and tokenization while
+retaining separate binders. The experimental [Coder-Next](native-qwen3-coder-next.md)
+and [Qwen3.6](native-qwen36-vision.md) implementations use separate graphs.
+The dense profile still rejects their architecture tags.
 
 ## Executable contract
 
@@ -26,8 +25,9 @@ shapes, missing tensors, and extra tensors fail before payload execution. The
 Weight-fit accounting includes every encoded tensor in the checkpoint total and the
 checked sum of dense gate/up/down bytes as one concurrent live cohort. Each matrix is
 loaded once and retained across a multi-position prefill instead of being reread for
-every prompt token. CPU matvec calls remain sequential, so dequantization scratch is the
-largest individual matrix, not the sum of all three. Decode-buffer accounting includes
+every prompt token. The original CPU forecast reserved scratch for the largest individual matrix.
+The current packed row kernels bound decoded weight scratch to one block per
+worker without changing the live encoded cohort. Decode-buffer accounting includes
 the dense gate and up scratch vectors. This is deliberately different from the routed
 branch, whose largest live request is one expert slab rather than its aggregate expert
 tensor.

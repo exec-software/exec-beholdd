@@ -1,0 +1,12 @@
+# One native CPU pair. Paths resolve relative to this configuration.
+memory_budget_bytes: 1610612736
+runtime_headroom_bytes: 536870912
+models:
+  - id: qwen3-vl-8b
+    path: models/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf
+    vision_projector_path: models/mmproj-F16.gguf
+    task: completion
+    execution_backend: cpu
+    weight_mode: streaming
+    fit_policy: exact
+    allow_unsafe_storage: false

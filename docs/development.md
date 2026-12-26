@@ -500,3 +500,320 @@ block with synthetic boundary inputs, including its per-head width-128 norms and
 split-half RoPE. Full-model embedding/head residency, logits/token parity, GPU
 serving, broader inputs and performance were separate gates at this stage. Serving
 was then CPU-only; the later complete-model and serving records retain separate scopes.
+
+## Standalone CPU smoke test
+
+Use an existing local copy of the Qwen3-0.6B Q8_0 checkpoint identified in
+[HAG qualification](hag-qualification.md). This test checks the SHA-256 before
+launching a temporary loopback server with an empty PATH and its own home and
+config. It checks the known greedy answer to `Hello`, raw and chat JSON/SSE
+agreement, lazy residency, two unloads, reload and graceful SIGTERM. It selects
+CPU explicitly, even for a binary that includes HAG.
+
+```sh
+python3 tools/run_dev_guarded.py -- python3 tools/native_cpu_smoke.py \
+    /absolute/path/to/beholdd /absolute/path/to/Qwen3-0.6B-Q8_0.gguf
+```
+
+The test needs local solid-state storage and uses a 2 GiB execution budget
+inside the development supervisor's 3 GiB limit. It does not exercise the GPU.
+
+### Native embedding and mixed-model verification
+
+The following test uses NumPy for an independent double-precision reference.
+The executable itself runs with an empty PATH. Obtain the
+[matching Nomic F16 GGUF](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/blob/main/nomic-embed-text-v1.5.f16.gguf)
+locally. The script checks checkpoint hashes before running inference.
+
+```sh
+python3 tools/run_dev_guarded.py -- python3 tools/native_embedding_smoke.py \
+    /absolute/path/to/beholdd /absolute/path/to/nomic-embed-text-v1.5.f16.gguf \
+    --completion-checkpoint /absolute/path/to/Qwen3-0.6B-Q8_0.gguf
+```
+
+Omit `--completion-checkpoint` for the encoder-only check. The reference compares
+a full vector and a reversed batch of unequal lengths at reduced width, including
+token counts, elementwise error, cosine similarity and vector norms. Supplying
+both checkpoints also exercises task mismatch errors and model eviction on a
+single listener. Neither test requires a GPU or an external inference server.
+
+### Experimental text qualification
+
+The [six CPU profiles](serving.md#experimental-text-profiles) are opt-in.
+Compile the standalone targets first. The following commands are for later
+qualification on a guarded host with the relevant local checkpoints.
+
+```sh
+python3 tools/run_dev_guarded.py -- cargo check --locked --workspace --all-targets --no-default-features
+python3 tools/run_dev_guarded.py -- cargo test --locked -p beholdd-runtime --lib native_text::
+python3 tools/run_dev_guarded.py -- cargo test --locked -p beholdd-server --lib experimental_text::
+python3 tools/run_dev_guarded.py -- cargo test --locked -p beholdd-model --lib tokenizer::
+python3 tools/run_dev_guarded.py -- env BEHOLDD_EXPERIMENTAL_CONFIG="$CONFIG" \
+  cargo test --locked -p beholdd-runtime --lib bind_experimental_text_profiles -- --ignored
+python3 tools/run_dev_guarded.py -- env BEHOLDD_EXPERIMENTAL_MODEL="$MODEL" \
+  cargo test --locked -p beholdd-server --lib real_experimental_checkpoint_requires_the_exact_template -- --ignored
+```
+
+Set `CONFIG` to a copy of the example registry containing only staged models.
+For the last command, set `MODEL` to the first or only GGUF of a Phi, Nano
+or Coder-Next export. Repeat for each, including both Coder-Next splits.
+Binding reads metadata and validates the execution plan. It neither reads
+matrix payloads nor proves a decode result. Preserve the exact input bytes,
+token IDs and model hashes with the eventual comparison record.
+
+* Compare encoded prompts and detokenization with a trusted implementation,
+  including BOS, alternate end markers, multi-digit numbers, contractions,
+  combining marks and split UTF-8 output. The native splitter uses runs of up
+  to three numbers for DBRX and Pixtral. Pixtral tries a whole piece before
+  merge ranks. See the pinned [GGUF splitting rules](https://github.com/ggml-org/llama.cpp/blob/4da6337767f973e2b4d0797e5b323d77d8565e4a/src/llama-vocab.cpp#L263-L286)
+  and [profile mapping](https://github.com/ggml-org/llama.cpp/blob/4da6337767f973e2b4d0797e5b323d77d8565e4a/src/llama-vocab.cpp#L2014-L2025).
+* Compare complete score rows and greedy continuations with an independent
+  reference. Follow the [Phi-4](research/native-phi4.md), [Nano](research/native-nemotron-nano.md),
+  [Mini](research/native-phi4-mini.md), [Coder-Next](research/native-qwen3-coder-next.md)
+  and [Qwen3.6](research/native-qwen36-vision.md) notes. Check the literal
+  Reasoning Plus end markers as well as token-level stop behavior.
+* Replay each fixed prompt through embedded, HTTP and SSE clients. Compare
+  text, usage and finish reasons. Cancel early, reuse the model, unload it,
+  switch profiles and verify that an invalid request opens no stream.
+* Measure prefill and decode separately. Qwen3-VL CPU prefill can share an
+  unpacked Q4_K, Q5_K, Q6_K or IQ4_XS block across up to eight positions.
+  Compare cached and fresh prompts on both sides of the eight-position
+  boundary, then repeat the paired image requests before claiming a speedup.
+  The [HAG head procedure](qwen3vl-hag-coverage.md) is a separate hardware check.
+
+### Mini and Coder-Next score captures
+
+For later numerical comparison, use local solid-state copies with previously
+verified hashes. Pass the only Mini file or the exact first Coder-Next shard.
+The diagnostic reads numeric IDs verbatim and never adds BOS, EOS or a chat
+turn. Use one to sixteen in-vocabulary IDs and one to four sampling steps.
+The example uses two arbitrary numeric IDs to exercise the decoder.
+
+```sh
+python3 tools/run_dev_guarded.py -- cargo build --release --locked --offline \
+  -p beholdd-model --no-default-features --example native_text_trace
+python3 tools/run_dev_guarded.py -- target/release/examples/native_text_trace \
+  phi4-mini "$MINI" mini.bin 2 42 17
+python3 tools/run_dev_guarded.py -- target/release/examples/native_text_trace \
+  qwen3-coder-next "$CODER_FIRST" coder.bin 2 42 17
+```
+
+The [writer](../crates/beholdd-model/examples/native_text_trace.rs) checks
+file identities and the memory forecast with 512 MiB of headroom. It publishes
+a complete new file without replacing an existing path. The eight ASCII
+bytes `P4MNv001` identify Mini and `Q3CNv001` identify Coder-Next. Integers
+are little-endian u32 and scores are little-endian f32. The header gives
+the input count, sampled row count and vocabulary width. Input IDs follow.
+Each row starts with the selected ID followed by one score per vocabulary
+entry, including the row that selected a stop.
+
+Use Python 3.10 or later. Freeze the tolerances before collecting results.
+Compare two distinct files made with identical inputs and quantization.
+The reference must come from an independent implementation.
+
+```sh
+python3 tools/compare_native_text.py reference.bin coder.bin --atol "$ATOL" --rtol "$RTOL"
+```
+
+The comparator requires identical greedy choices. Each score difference
+must be at most `atol + rtol × abs(reference)`. Zero tolerances request
+exact numeric equality. Keep the [Super trace procedure](research/native-nemotron-h-moe.md)
+separate because it also captures per-block states and routing.
+
+### Qwen3-VL-8B text and patch checks
+
+Use the existing single-file Qwen3-VL-8B-Instruct UD-Q4_K_XL checkpoint
+(SHA-256 `e3d1a6e87c5cb31e054f2c3bc0dd82ffde052f613de5eef3665b7bd33c9b703e`).
+Set `BEHOLDD_QWEN3_VL_MODEL` to its absolute path. Set
+`BEHOLDD_QWEN3_VL_PROJECTOR` to the matching `mmproj-F16.gguf` for the
+optional visual checks. Text generation does not read the projector. Use a new output
+directory for each run. The independent Python reference needs NumPy.
+
+```sh
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/beholdd/target}"
+out=$(mktemp -d)
+python3 tools/run_dev_guarded.py -- env CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+  cargo build --locked --release --no-default-features -p beholdd-cli
+python3 tools/run_dev_guarded.py -- env CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+  cargo build --locked --release -p beholdd-model --example decode
+python3 tools/run_dev_guarded.py -- env BEHOLDD_QWEN3_VL_MODEL="$BEHOLDD_QWEN3_VL_MODEL" \
+  BEHOLDD_QWEN3_VL_PROJECTOR="$BEHOLDD_QWEN3_VL_PROJECTOR" \
+  cargo test --locked -p beholdd-model -p beholdd-server --lib --no-default-features \
+  -- real_qwen3vl real_qwen3_vl --ignored
+python3 tools/run_dev_guarded.py -- python3 tools/qwen3vl_text_ref.py \
+  "$BEHOLDD_QWEN3_VL_MODEL" "$out/reference.npz" --tokens 9707 0
+python3 tools/run_dev_guarded.py -- "$CARGO_TARGET_DIR/release/examples/decode" \
+  "$BEHOLDD_QWEN3_VL_MODEL" 1 'Hello!' --weight-mode streaming --fit-policy exact \
+  --memory-budget-bytes 1610612736 --runtime-headroom-bytes 536870912 \
+  --logits-out "$out/native.bin"
+python3 tools/run_dev_guarded.py -- python3 tools/compare_qwen3vl.py "$out/reference.npz" "$out/native.bin"
+for probe in raw chat; do
+  python3 tools/run_dev_guarded.py -- python3 tools/native_qwen3vl_smoke.py \
+    --binary "$CARGO_TARGET_DIR/release/beholdd" --checkpoint "$BEHOLDD_QWEN3_VL_MODEL" --probe "$probe" || break
+done
+```
+
+The comparison requires matching prompt IDs and greedy token, and checks all
+151,936 final scores against a tiled float64 forward pass. The limits are 0.02
+maximum absolute error, 0.002 RMS error and 0.999999 minimum cosine similarity.
+The HTTP tests check raw JSON, chat SSE, cold and warm visual request refusals,
+capabilities, unloading and shutdown with an empty executable search path.
+The HTTP probes use 960 MiB with 384 MiB of headroom for their short requests,
+leaving space for the checksum pass in the same supervised cgroup. The
+projector tests validate the paired manifest and compare a 32×32 RGB image's
+four patch vectors against scalar convolution. They do not run the vision
+transformer or establish image understanding.
+
+### Qwen3-VL still-image encoder comparison
+
+The vision library has a separate entry point for oriented, packed RGB8 still
+images. Both sides must be multiples of 32 in the range 32–768. This
+encoder check starts after resizing and ends before language-model injection.
+Use the same local model paths and output directory as the preceding text test.
+The matching `mmproj-F16.gguf` has SHA-256
+`d406d03ebabefdef86a2c86bf0c1b65f9e046f7a81c218f25de4931b46a07fc4`.
+
+```sh
+python3 tools/run_dev_guarded.py -- env CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+  cargo build --release --locked -p beholdd-model --example qwen3vl_vision
+python3 tools/run_dev_guarded.py -- python3 tools/qwen3vl_vision_ref.py \
+  "$BEHOLDD_QWEN3_VL_PROJECTOR" "$out/vision.npz"
+python3 tools/run_dev_guarded.py -- "$CARGO_TARGET_DIR/release/examples/qwen3vl_vision" \
+  "$BEHOLDD_QWEN3_VL_MODEL" "$BEHOLDD_QWEN3_VL_PROJECTOR" "$out/vision.json"
+python3 tools/run_dev_guarded.py -- python3 tools/compare_qwen3vl_vision.py \
+  "$out/vision.npz" "$out/vision.json"
+```
+
+The native example and tiled NumPy reference independently construct a 32×32
+RGB pattern. They project four patches, add learned positions, run 27 blocks
+and merge one 2×2 group. The comparison checks 4,096 values each from
+DeepStack blocks 8, 16 and 24 and the final merger. Each row must have
+relative L2 error at most 0.001 and cosine similarity at least 0.999999.
+The image exercises the learned grid's four corners. Separate unit tests
+cover non-square grids and fractional interpolation. These checks stop before
+the language decoder and do not qualify the HTTP server for visual inputs.
+
+#### Local CPU results for the paired checkpoints
+
+With the pinned files above, the streamed Rust decoder and float64 reference
+both chose ID 358 (` I`, including the leading space) for `Hello!` (IDs 9707, 0).
+Across all 151,936 logits, the maximum absolute error was 0.000057402 and RMS
+error was 0.000010628. The Rust decoder read 4,792,685,056 bytes with caching
+disabled and reported lifetime peak RSS of 577,802,240 bytes. This measurement
+covers a two-token prompt and a single output token.
+
+The four visual rows were compared independently against the float64 encoder
+with the same checkpoint and synthetic RGB pixels.
+
+| Output | Maximum absolute error | Relative L2 error |
+| --- | ---: | ---: |
+| DeepStack 8 | 0.000005076 | 0.000002513 |
+| DeepStack 16 | 0.000004095 | 0.000002900 |
+| DeepStack 24 | 0.000004124 | 0.000004338 |
+| Final merger | 0.000008816 | 0.000004271 |
+
+These measurements cover CPU text generation and vision encoding separately.
+
+### Qwen3-VL image-conditioned decoding
+
+Use the preceding model paths, build directory and a fresh output directory.
+Both programs construct the same nonuniform 64×64 RGB pattern. It yields
+four merged cells and advances the text position by two. The Rust example
+inserts those features at the four placeholders and adds DeepStack outputs
+after language layers 0, 1 and 2. It computes one prefill and one cached
+step. The independent NumPy reference recomputes the full prefix twice.
+The second invocation appends the pinned first greedy ID. A changed first
+prediction must fail the comparison.
+
+```sh
+python3 tools/run_dev_guarded.py -- env CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+  cargo build --release --locked -p beholdd-model --example qwen3vl_multimodal
+set -- 9707 151652 151655 151655 151655 151655 151653 0
+python3 tools/run_dev_guarded.py -- env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  python3 tools/qwen3vl_multimodal_ref.py "$BEHOLDD_QWEN3_VL_MODEL" \
+  "$BEHOLDD_QWEN3_VL_PROJECTOR" "$out/first.npz" --fixture pattern --tokens "$@"
+python3 tools/run_dev_guarded.py -- env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  python3 tools/qwen3vl_multimodal_ref.py "$BEHOLDD_QWEN3_VL_MODEL" \
+  "$BEHOLDD_QWEN3_VL_PROJECTOR" "$out/next.npz" --fixture pattern --tokens "$@" 50994
+python3 tools/run_dev_guarded.py -- "$CARGO_TARGET_DIR/release/examples/qwen3vl_multimodal" \
+  "$BEHOLDD_QWEN3_VL_MODEL" "$BEHOLDD_QWEN3_VL_PROJECTOR" "$out/visual.bin"
+python3 tools/run_dev_guarded.py -- python3 tools/compare_qwen3vl.py \
+  "$out/first.npz" "$out/visual.bin" --continuation "$out/next.npz"
+for probe in refusal red blue; do
+  python3 tools/run_dev_guarded.py -- python3 tools/native_vision_smoke.py \
+    --binary "$CARGO_TARGET_DIR/release/beholdd" --model "$BEHOLDD_QWEN3_VL_MODEL" \
+    --projector "$BEHOLDD_QWEN3_VL_PROJECTOR" --probe "$probe" || break
+done
+```
+
+The same full-vocabulary error limits apply independently to both rows.
+With the pinned language and projector files, CPU decoding matched both
+reference IDs. The table covers all 151,936 scores in each row.
+
+| Step | Greedy ID | Maximum absolute error | RMS error | Cosine similarity |
+| --- | ---: | ---: | ---: | ---: |
+| Image prefill | 50994 | 0.000065540 | 0.000013329 | 0.999999999994 |
+| Cached text | 2428 | 0.000066463 | 0.000015936 | 0.999999999995 |
+
+The offline command checks use an empty executable search path. Each positive
+probe writes a 32×32 P6 image with the same filename and asks `Red or blue? One word only.`
+with a three-token limit. The refusal probe checks injected controls, a wrong
+projector, an insufficient budget and a truncated raster. This tests a narrow
+CPU use case. General image understanding, HTTP vision, GPU execution and
+other checkpoint families need separate validation.
+
+### Image chat checks
+
+Use the two checkpoint variables above and a freshly built standalone CLI.
+The helper starts a temporary loopback server with an empty executable search
+path. Pillow generates fixtures in the test client. The server decodes both
+formats in Rust. Keep each probe under its own resource guard.
+
+```sh
+for probe in refusal text png jpeg; do
+  python3 tools/run_dev_guarded.py -- python3 tools/native_image_chat_smoke.py \
+    --binary "$CARGO_TARGET_DIR/release/beholdd" --model "$BEHOLDD_QWEN3_VL_MODEL" \
+    --projector "$BEHOLDD_QWEN3_VL_PROJECTOR" --probe "$probe" || break
+done
+```
+
+The color probes send identical text with a red PNG and a blue JPEG, check
+finish reason and usage, exercise cold and warm refusals, and verify unload.
+The [GPU coverage example](qwen3vl-hag-coverage.md) separately rehearses the
+Q6_K head on CPU. The Q5_K matrix shader in the backend is a test-only
+candidate. No production shader profile can dispatch it.
+
+### Demiurge checkpoint comparison
+
+To check all three pinned checkpoints without installing PyTorch, point the
+test at a directory containing the original `<sha256>.pt` files. It uses the
+Python standard library and the [recorded reference bytes](../tools/demiurge-fixtures.json).
+Both the short prose continuation and the Matrix code continuation are
+compared in raw and Chat responses. The Matrix prompt gives a different
+continuation for each checkpoint, making a route mix-up observable.
+
+```sh
+python3 tools/run_dev_guarded.py -- python3 -B tools/native_demiurge_smoke.py \
+  --binary "$CARGO_TARGET_DIR/release/beholdd" --checkpoint-dir "$DEMIURGE_CHECKPOINTS"
+```
+
+For a live comparison against a trusted local worker installation, supply
+the standalone binary, the reference Python interpreter with PyTorch and PyYAML
+and a private YAML file containing the original `byte_models` entries. The
+reference subprocess imports code from each configured `implementation` root.
+Use only trusted source directories. Each entry needs the grouped weighted
+architecture and an output limit of at least 16 bytes.
+
+```sh
+python3 tools/run_dev_guarded.py -- python3 -B tools/native_demiurge_smoke.py \
+  --binary "$CARGO_TARGET_DIR/release/beholdd" \
+  --python "$REFERENCE_PYTHON" --config "$REFERENCE_CONFIG"
+```
+
+The live test sends synthetic prompts to each reference worker, then starts the
+native server separately with an empty executable search path and a disposable
+home. It checks raw and Chat JSON and SSE against the generated bytes. The
+first model also receives a 513-byte prompt whose retained window starts
+inside a UTF-8 character. The second output byte exercises the shifted prefix.
+The test checks rejection of a mismatched digest, model switching, unload and
+shutdown. It leaves the existing service and metrics journals alone.

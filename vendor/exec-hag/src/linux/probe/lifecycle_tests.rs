@@ -1,3 +1,6 @@
+// Copyright (C) 2008 - 2026 Execute Software.  All rights reserved.
+// SPDX-License-Identifier: MIT
+
 use super::*;
 use crate::linux::{DeviceInner, Kernel};
 use std::collections::BTreeMap;

@@ -60,7 +60,7 @@ class Server(answer.Server):
 
     def residency(self, stem, loaded):
         self.recorded_json(stem + '-model', 'GET', '/v1/models')
-        proof.model_artifact(self.root, self.mode + '-' + stem + '-model', loaded, self.backend)
+        proof.model_artifact(self.root, self.mode + '-' + stem + '-model', loaded, self.backend, live=True)
 
     def snapshot(self, label):
         proof.require(self.process.poll() is None, 'server exited before lifecycle snapshot')

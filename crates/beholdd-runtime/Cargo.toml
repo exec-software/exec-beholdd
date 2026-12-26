@@ -6,14 +6,23 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+default = ["managed-workers"]
+managed-workers = ["dep:libc", "dep:serde_json"]
+hag-native = ["beholdd-backend/hag-native"]
+# Explicitly isolated until the complete pinned graph and lifecycle gates pass.
+hag-openmythos = ["hag-native", "beholdd-model/hag-native"]
 test-fault-injection = ["beholdd-memory/test-fault-injection"]
 
 [dependencies]
 anyhow.workspace = true
+sha2 = "=0.10.9"
+png = "=0.18.1"
+zune-core = { version = "=0.5.5", features = ["std"] }
+zune-jpeg = { version = "=0.5.17", default-features = false, features = ["std"] }
 thiserror.workspace = true
 serde.workspace = true
 serde_yaml.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, optional = true }
 beholdd-core = { path = "../beholdd-core" }
 beholdd-format = { path = "../beholdd-format" }
 beholdd-model = { path = "../beholdd-model" }
@@ -21,4 +30,7 @@ beholdd-memory = { path = "../beholdd-memory" }
 beholdd-backend = { path = "../beholdd-backend" }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { version = "0.2", optional = true }
+
+[dev-dependencies]
+jpeg-encoder = "=0.7.1"

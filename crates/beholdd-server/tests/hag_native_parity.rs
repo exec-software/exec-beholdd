@@ -120,6 +120,7 @@ impl Settings {
             models: vec![model],
             memory_budget_bytes: None,
             runtime_headroom_bytes: RUNTIME_ALLOWANCE,
+            ..RuntimeConfig::default()
         }
     }
 }
@@ -407,6 +408,7 @@ fn hag_recorder_forwards_template_refusal_and_cancellation_without_loading() -> 
         )],
         memory_budget_bytes: None,
         runtime_headroom_bytes: 0,
+        ..RuntimeConfig::default()
     })?);
     let recorder = RecordingRuntime::new(Arc::clone(&native));
     let error = recorder

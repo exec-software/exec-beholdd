@@ -56,7 +56,16 @@ fn exact_identity_and_default_thinking_are_preserved() {
         ChatTemplate::Checkpoint(Some(QWEN3_CHAT_TEMPLATE.into())),
         ChatTemplate::Checkpoint(Some(QWEN3_CODER_CHAT_TEMPLATE.into())),
     ] {
-        assert!(prepare_chat(&history, &[], &old, Some(true), None).is_err());
+        let enabled = prepare_chat(&history, &[], &old, Some(true), None);
+        if matches!(&old, ChatTemplate::Checkpoint(Some(text)) if text == QWEN3_CHAT_TEMPLATE) {
+            let (prompt, dialect) = enabled.unwrap();
+            assert!(matches!(dialect, super::super::OutputDialect::Qwen3Json));
+            assert!(prompt.ends_with("<|im_start|>assistant\n"));
+        } else {
+            assert!(enabled.is_err());
+        }
+        // Only OpenMythos can preserve historical reasoning explicitly.
+        assert!(prepare_chat(&history, &[], &old, None, Some(true)).is_err());
         assert!(prepare_chat(
             &messages(json!([{"role":"developer","content":"a"}])),
             &[],

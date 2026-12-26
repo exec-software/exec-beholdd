@@ -206,6 +206,7 @@ mod proof {
             NativeExecutionConfig {
                 weight_capacity_bytes: 4096,
                 tensor_capacity_bytes: 4096,
+                ..Default::default()
             },
         )?;
         let resident_bytes = budget.current_bytes();

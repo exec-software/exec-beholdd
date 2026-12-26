@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context, Result};
 
+pub mod demiurge;
 pub mod gguf;
 pub mod mxfp4;
 pub mod safetensors;

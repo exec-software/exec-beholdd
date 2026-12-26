@@ -1,327 +1,273 @@
+<!--
+Copyright (C) 2008 - 2026 Execute Software.  All rights reserved.
+SPDX-License-Identifier: MIT
+-->
+
 # Experimental reusable native queues
 
-`native-compute` adds a serial `linux::compute::ComputeQueue` on the same narrowly
-allowlisted GC 11.5.1 device as the fixed probe. It is not a general inference
-backend or an Anomalous kernel ABI. Model formats and arithmetic kernels remain
-in Beholdd; HAG provides the hardware resource and command lifetime.
+The `native-compute` feature provides `linux::compute::ComputeQueue` on the same
+narrowly admitted AMD GC `11.5.1` device as the [fixed probe](native-probe.md).
+HAG owns hardware resources and command lifetimes. Trusted kernel providers own
+shader semantics; downstream applications own model and request behavior.
 
 ## Resource contract
 
 One queue owns a dedicated render connection, normal-priority context, immutable
-shader page, reusable command buffer, three resident data slots and one BO list.
-Each data slot has a logical capacity of 1 byte through 1 MiB. All five GTT
-allocations are page-rounded and charged to the caller's shared memory budget.
-Every data slot includes a 4-KiB prefix, alignment padding and a 4-KiB suffix
-checked after each dispatch. Shader and IB storage are 4 KiB each.
+shader allocation, reusable command buffer, three resident data slots and a BO
+list. Its five GTT allocations are charged to a shared `MemoryBudget` before
+each individual GEM allocation request. Admission is per allocation, not an
+atomic reservation of the whole queue; definite partial-construction failures
+release resources already created.
 
-Host reads/writes and dispatch require `&mut self`; no handles, GPU addresses,
-mapped pointers or borrowed storage escape. Every buffer is initialized/mapped
-before its first GPU access. Kernel code is never overwritten after upload.
-Data and command storage can be updated only while the queue is ready.
-Shader and command-buffer GPU mappings are read/execute; data mappings are
-read/write and non-executable. Command fetch requires execute permission even
-though the IB contains PM4 rather than shader ISA. No mapping is GPU RWX.
+Each logical data slot admits 1 byte through `MAX_SLOT_BYTES`: **4 GiB minus
+4 KiB**. Its allocation rounds the payload up to a 4-KiB page and adds a 4-KiB
+guard at each end. Shader storage occupies 4–32 KiB, according to the actual
+packed library size. The indirect command buffer (IB) occupies 4 KiB. For slot
+capacities `sizes`, the full charge is:
 
-Submission changes state before the one-shot CS ioctl. Only a real fence,
-completed finite wait, healthy context and intact guards make the queue ready
-again. Any uncertainty or a caught submission panic permanently poisons it;
-later reads, writes and dispatches refuse. Drop retains the complete device,
-context, mapping, BO and budget ownership chain until process exit. Explicit
-`close()` reports cleanup failures and stops at the first uncertain release.
-Timeout/process termination is not GPU cancellation or guaranteed reset isolation.
+```text
+shader_library_bytes(programs) + 4096
+    + sum(round_up(sizes[i], 4096) + 8192)
+```
+
+`shader_library_bytes(&[&[u8]])` checks library geometry and returns the shader
+charge without opening a device, auditing ISA or reserving budget.
+`ComputeQueue::allocation_bytes()` reports the actual admitted total. Slot
+limits do not establish process-memory fit, device availability or qualification
+of every workload within them. Host staging, application memory and driver
+allocations require separate accounting and limits.
+
+Host reads, writes and dispatch require `&mut self`; GPU addresses, handles,
+mappings and borrowed storage do not escape. Initialization uses a fixed 4-KiB
+page rather than a slot-sized temporary. Data payload, padding and guards start
+with canaries; shader and IB storage start zeroed. Programs are immutable after
+upload. Shader and IB mappings are GPU read/execute; data is read/write and
+non-executable. No mapping is GPU RWX.
+
+Each submission waits synchronously for one fence. The serial calls issue one
+dispatch and independent rows share one fence across two or four dispatches.
+A valid fence, completed finite wait, healthy context and intact guards are
+required before reuse. Uncertain submission, completion or cleanup and caught
+submission panics permanently poison the queue. Later reads, writes and
+dispatches refuse.
+Uncertain resources retain the complete ownership and budget chain until process
+exit; explicit `close()` reports cleanup failure and stops at the first uncertain
+release. A timeout or process exit is not a GPU cancellation guarantee.
 
 ## Trusted shader boundary
 
-Both construction and dispatch are `unsafe`: independently audited code must
-match `GFX1151_SERIAL_ABI`, its bounded indexing and termination contracts. Generic
-shape/length checks cannot validate arbitrary shader semantics. Do not feed
-untrusted model/user bytes or arbitrary command packets into this API.
+Construction and dispatch are unsafe Rust operations. Programs must be audited
+GFX1151 wave64 ISA with bounded indexing, correct instruction-fetch padding and
+termination for every submitted argument. Geometry checks cannot validate those
+properties. Untrusted model bytes, user programs and arbitrary command packets
+must not enter this interface; GPU faults can affect other clients.
 
-The fixed wave64 ABI has three raw byte-buffer descriptors in s0..s11, two scalar
-arguments in s12/s13, group X in s14 and packed local ID in v0. HAG publishes the
-register/descriptor/thread contract; Beholdd checks it before uploading its
-static programs. Descriptor lengths must fit their slots; scalar values are
-1..65536 and group X is 1..64. Kernel providers apply tighter semantic bounds.
+The base `GFX1151_SERIAL_ABI` uses three raw byte-buffer descriptors in s0..s11,
+two scalar arguments in s12/s13, group X in s14 and packed local ID in v0.
+Workgroups contain `[64, 1, 1]` threads. The default ABI allocates eight VGPRs and
+admits up to 64 workgroups. Both raw scalar values must be in `1..=65536`.
 
-`open_programs()` packs one through eight trusted programs into the same 4-KiB
-shader page, with 256-byte-aligned entry points. Each program must include its
-audited instruction-fetch padding, and the complete packed set must fit the page.
-The existing `open()` API still selects one program at entry zero. Neither API
-permits code replacement after construction; multiple entries require no extra
-hardware allocation.
+`KernelAbi::with_vgprs()` admits multiples of four from 8 through 64 and changes
+only the VGPR allocation field. `with_max_groups()` admits a library-specific
+limit from 1 through 65,536. `open_programs_with_abi()` uses the chosen ABI for
+the entire library. These extended bounds do not establish hardware or numerical
+qualification for additional registers, groups or workloads.
 
-`dispatch_regions()` selects an immutable program and three `BufferRegion`
-descriptors. Each region names a data slot, logical byte offset and nonzero length;
-guards are not part of its addressable range. Descriptors may occupy disjoint
-regions of the same slot. Out-of-bounds regions, overlapping descriptors and any
-overlap with the complete shader page are rejected before command-buffer mutation.
-Alignment and semantic shape restrictions beyond this raw-byte ABI belong to the
-trusted kernel provider. The old `dispatch()` API retains program zero and the
-three slot prefixes.
+`open_programs()` packs 1–32 programs with 256-byte-aligned entry points into
+one allocation. Each program must be nonempty, consist of four-byte instruction
+words and occupy at most 4,096 bytes including audited fetch padding. A program
+may cross a page boundary. Alignment gaps and final page rounding count toward
+`MAX_SHADER_BYTES`, currently 32 KiB. `open()` retains one program at entry zero;
+neither API allows code replacement after construction.
 
-This is still one synchronous physical submission and fence per dispatch, not a
-multi-operation command-buffer compiler. Completed outputs may become inputs to
-the next dispatch without host tensor staging. Ordinary dispatch reads allocation
-guards/padding, not numerical payloads. Payload tracing is an explicit exception;
-resident adapters must reject `payload_tracing_enabled()` to preserve that promise.
+`dispatch_regions()` selects a program and three `BufferRegion` descriptors,
+each specifying a data slot, logical offset and nonzero byte length. Disjoint
+regions may use the same slot. Out-of-bounds or overlapping descriptors, and
+any overlap with the complete shader allocation, are rejected before IB mutation.
+Address arithmetic is checked against the descriptor's 48-bit address ceiling.
+Provider-specific alignment, shape and numerical constraints remain the caller's
+duty. `dispatch()` retains program zero and the three slot prefixes.
 
-Every reused IB sets `AMDGPU_IB_FLAG_EMIT_MEM_SYNC`. Linux's
-`amdgpu_ib_schedule()` requests a pre-IB cache synchronization; the GFX11 ring's
-ACQUIRE_MEM invalidates relevant caches so host-rewritten data is not stale.
-Its completion fence provides device writeback before host readback. CPU fences
-alone do not replace those GPU-side operations.
+`dispatch_independent_rows()` is an experimental Rust-only path for independent
+overwrite projections. The caller supplies one program, one read-only packed
+weight, two or four `[input, output]` pairs, one scalar pair and a per-row group
+count. Input lengths must match across rows, as must output lengths. Read-only
+inputs may overlap each other. Weight bytes must be separate from the inputs.
+Every output must be disjoint from the weight, every input and every other
+output. The shader must overwrite the output without reading its prior contents.
+There is no ordering or visibility guarantee between rows. Keep dependent work
+in separate submissions.
 
-## Beholdd's first packed operators
+The queue checks all extents and rejects payload tracing or a total group count
+above the library limit before writing the IB. The encoder sets up the program
+once, emits descriptors, scalars and a direct dispatch per row, then pads only
+the end of the single 4-KiB IB. One fence, context check and guard scan cover
+the entire submission. A failure never reports a completed prefix or retries
+any row. This transport has no hardware or numerical qualification.
 
-The separately selected `beholdd-backend/hag-native` feature adds a bounded
-`hag_linear_probe` example with original BF16 and GGML Q8_0 matrix-vector shaders.
-Weights stay packed and only the current element is widened in shader registers.
-These intentionally simple kernels use one 64-thread group, at most 64 rows and
-256 columns, serial F32 multiply/add, and no FMA or reordered reduction. Q8_0
-requires complete 32-element blocks (F16 scale plus 32 signed bytes).
+Completed outputs can feed later dispatches without host tensor staging.
+Ordinary dispatch checks guards and padding rather than numerical payloads.
+Payload tracing is an explicit exception; an adapter promising no such readback
+must reject `payload_tracing_enabled()`.
 
-The harness reuses one queue per format across changing shapes, weights and
-inputs. It poisons output, compares every result bit with an independent serial
-reference, separately bounds differences from the optimized CPU oracle, and
-checks full input/weight storage plus inactive output and allocation guards.
-The fixtures are finite small values, not complete floating-point edge coverage.
-Encoding tests assemble the checked-in ISA sources with LLVM and compare every
-embedded instruction byte; production builds do not require an assembler.
+Each reused IB requests `AMDGPU_IB_FLAG_EMIT_MEM_SYNC`. The driver performs a
+pre-IB GPU cache synchronization for host-rewritten data; completion provides
+writeback before host readback. CPU fences alone cannot replace those GPU-side
+operations.
 
-The ordinary `hag` feature still exposes discovery/preflight only. The separate
-`hag-native` feature also provides a bounded experimental `ExecutionDevice` for
-resident linear chains, with SwiGLU/residual extensions under separate qualification;
-it is not registered with the serving runtime.
-No serving capability or model default is changed by either proof.
+## C interface
 
-## Validation and next gates
+Build with `cargo build --locked --release --features capi` on Linux and use
+[include/exec_hag.h](../include/exec_hag.h). The C interface wraps the same trusted
+queue and does not validate arbitrary ISA or relax the Rust execution contract.
 
-Normal tests are hardware-free. They inject syscalls and verify resource reuse,
-descriptor updates, cache-sync flags, bad-argument refusal, fault/panic poisoning
-and uncertain cleanup. Explicit Linux-header and LLVM tests remain opt-in.
-Live examples must run under fixed memory/process/runtime limits. The development
-host operator authorized omitting the software thermal cutoff; that does not
-disable firmware/kernel protections or other isolation limits.
+The caller owns all input and output memory and must provide valid pointer
+ranges for every call. `hag_queue_open` returns one opaque owned handle on
+success. Serialize access and destruction: close it exactly once with
+`hag_queue_close`, and never use it after close. `hag_queue_dispatch` submits
+synchronously; read and write copy checked byte ranges. Negative status codes
+report failure. No Rust unwind crosses the boundary; a caught panic returns
+`HAG_PANIC` and leaves the handle unusable.
 
-Multiple resident kernels, subregion bindings and Beholdd's bounded owned execution
-adapter are implemented; one composed chain has passed the bounded live proof below.
-Next are broader numerical/shape qualification, additional model operators and
-efficient parallel reductions. Asynchronous retirement, VRAM transfer,
-concurrency, device-loss recovery and real-model parity remain separate gates.
-These kernels make no throughput or huge-model real-time claim.
+C `budget_bytes = 0` selects unlimited accounting, while Rust
+`MemoryBudget::new(0)` means zero capacity. C `max_groups = 0` selects the default
+64-group limit. Query the supported VGPR/group bounds through the header's
+functions. `hag_queue_allocation_bytes` reports the full charge;
+`hag_queue_budget_remaining` returns zero for a null handle. An unlimited budget
+reports `UINT64_MAX` minus its live allocation charge.
+Closing a poisoned handle does not make its quarantined GPU resources reusable.
 
-## Packed-operator qualification — 2026-09-26
+## Historical qualification
 
-The standalone crate passes 58 hardware-free tests, both explicit C-header ABI
-checks and strict all-target Clippy. Beholdd's complete backend suite with
-`hag-native` passes 52 tests, including 15 HAG tests with independent packed/scalar
-oracles; its separate LLVM assembly, extraction and disassembly check passes for
-both shaders. All 24 source-sync tool tests and the 21-file snapshot check pass.
+The following summarizes development results recorded from September 26 through
+October 15, 2026. It is not a new test run or a certification of the current source
+at every admitted bound. The fixed probe is shipped here; the downstream kernel
+libraries, inference harness and application clients are separate software and
+are not included in this crate. Original operational archives are not distributed
+with these public summaries, so the tables are not a complete reproduction kit.
 
-**The first arithmetic live test did not pass.** The initial BF16 fixture returned
-incomplete fence status; no per-case PASS was printed. HAG poisoned/quarantined
-the queue, and the outer process timeout exited 124 at approximately ten seconds.
-The AMDGPU kernel log reports a `comp_1.1.1` timeout at 21:00:36 EDT, followed by a
-successful compute-ring reset/recovery. No GPU VM-fault message appeared in that
-captured window. This is a hardware bring-up failure, not numerical parity.
+The selected inference checkpoint was dense **Qwen3-0.6B Q8_0**, with 28 layers.
+Earlier operator fixtures used smaller frozen libraries. RoPE/attention used ten
+programs in 8 KiB; vocabulary, complete-model and serving fixtures used eleven in
+8 KiB. Expanding current library or slot admission did not retroactively qualify
+new shader bytes, larger contexts or other models.
 
-Further live attempts were stopped until privileged diagnostic capture was ready.
-The initial root-readable dump expired before it could be copied. A second,
-single-fixture diagnostic at 22:45:02 EDT reproduced the timeout, with successful
-`comp_1.2.1` reset/recovery, and preserved the complete 6,064,631-byte dump.
+### Operator and resident-composition results
 
-That dump identifies a **command-buffer execute-permission defect**:
+| Date | Fixture | Recorded result |
+| --- | --- | --- |
+| 2026-09-26 | Packed BF16/Q8_0 arithmetic | 16 cases, 32 dispatches, 604 bitwise-checked rows; changed-input queue reuse, guards and zero final budget |
+| 2026-09-27 | Resident BF16-to-Q8_0 chain | Three changed-input rounds without intermediate host tensor staging |
+| 2026-10-03 | SwiGLU/residual feed-forward composition | Three cases × two rounds, six logical submissions, 30 physical dispatches and 576 stage values within declared tolerances |
+| 2026-10-03 | Selected real FFN layer | Three rounds, 12 dispatches and 3,072 checked outputs; 10,027,008 packed-weight bytes and 10,125,312 charged HAG bytes |
+| 2026-10-03 | RMSNorm and normalized residual block | 196 diagnostic values, then three real-block rounds with 21 dispatches and 3,072 outputs; maximum absolute error `2.384185791015625e-7`; HAG charge 10,129,408 bytes |
+| 2026-10-03 | RoPE | 13 dispatches, 1,562 bitwise-checked values and 26 guard checks; included a program crossing the first shader-page boundary |
+| 2026-10-03 | Attention primitives | 183 dispatches, 3,218 values and 14 guard checks; finite tolerance `2e-5 + 2e-5 * abs(reference)` |
+| 2026-10-03 | Real layer-0 attention with resident KV | Two three-step requests, 762 dispatches and 6,144 outputs; maximum absolute error `2.384185791015625e-7`; HAG charge 7,098,368 bytes |
+| 2026-10-03 | Embedding and tied vocabulary projection | 17,152 synthetic row values and 6,144 real embedding values bitwise exact; three heads checked 455,808 logits with zero observed error and exact CPU greedy agreement; HAG charge 165,974,016 bytes |
 
-- Fault VA `0x11000` exactly matches the submitted IB, previously mapped R-only.
-- Cached fault `0x700880` decodes to VMID 7, client 4 (CPF), permission fault 8,
-  read access, and no mapping/walker error.
-- The failed HQD has IB base `0x11000` and `CP_HQD_ERROR=0x200`
-  (`IB_UTCL1_ERROR`).
-- All 288 uploaded IB bytes and the full shader page match the intended stream.
+Successful resident fixtures reported no submit/wait tensor staging and complete
+budget retirement. The vocabulary plan shared 38 packed tiles and bounded
+checkpoint payload staging to 4,456,448 bytes. Zero observed head error does not
+change its declared acceptance criterion: finite per-value tolerance plus exact
+greedy agreement. The real attention and vocabulary fixtures used
+`3e-4 + 3e-5 * abs(reference)`.
 
-[Linux's fault decoder](https://docs.kernel.org/gpu/amdgpu/debugging.html#decoding-a-gpuvm-page-fault)
-defines permission bit 3 as missing execute, and the
-[GC 11.5 client table](https://github.com/torvalds/linux/blob/v6.17/drivers/gpu/drm/amd/amdgpu/gfxhub_v11_5_0.c)
-identifies client 4 as the command processor frontend. The fix adds execute
-permission to the IB only (R to RX); shader RX and data RW stay unchanged.
-An injected mapping-permission test now asserts that exact matrix. No shader,
-resource register, arithmetic or cache-sync changes were made for this defect.
-The corrected path passed the single-case validation below. Post-reset ring
-contents from the failure are not a snapshot of the stalled shader PC.
+The first packed-arithmetic attempts failed because the command buffer lacked
+GPU execute permission. They triggered recovered compute-ring resets before the
+mapping fix; they were not numerical passes. Later successful runs do not erase
+that failure history. The original small arithmetic result also does not qualify
+all extended BF16/Q8_0 shapes or floating-point edge cases.
 
-### Corrected single-case validation — 23:05 EDT
+### Complete-model and bounded serving results
 
-One explicitly supervised `--diagnose-first` process passed BF16 1x1 with the
-same shader, IB bytes, arguments and VA layout as the failing diagnostic. The IB
-mapping is now RX. Sequence 1 completed (`wait.status=0`, context flags 0), the
-output matched the ordered scalar reference bitwise and the CPU oracle exactly,
-and input, inactive output and allocation guards were unchanged. All 73,728
-allocated bytes were released (`budget_after=0`). The process exited 0; the
-runner reported success, 8 ms service runtime, 992 KiB peak memory and no swap.
-The runtime includes setup/tracing/verification/cleanup; it is not a benchmark.
+Here `C16`, `C64` and `C128` name the downstream allocation's evaluated-position
+capacity, not a global HAG limit. Complete-model comparisons used the declared
+finite tolerance `2e-3 + 2e-4 * abs(reference)` plus exact CPU greedy choices.
 
-The launch requested the existing 256-MiB memory, no-swap, 32-task, 50%-CPU,
-15-second service and 10-second child limits with no-new-privileges. The transient
-unit was already unloaded before the post-run property query; its absent-unit
-default properties are not evidence about applied limits. The runner's successful
-exit and resource report are retained in the log. There were no AMDGPU/DRM journal
-entries in the checked 23:05:07–23:05:59 EDT window.
+| Date / scope | Numerical or lifecycle coverage | HAG charge (bytes) |
+| --- | --- | ---: |
+| 2026-10-03, complete model | Two three-position requests with reset and cached decode; 911,616 logits, maximum absolute error `5.53131103515625e-5`, all six greedy choices exact; two near-zero sign differences reported | 642,682,880 |
+| 2026-10-03, C16 serving | Nine-token prompt plus cached decode; CPU token/text/usage parity, in-process HTTP/SSE cancellation at a completed-token boundary, reuse and unload/reload | 649,277,440 |
+| 2026-10-04, original C64 | 911,616 boundary logits, maximum absolute error `9.1552734375e-5`, six exact greedy choices; real TCP gate completed 136 evaluations with cancellation/reuse and clean shutdown | 689,303,552 |
+| 2026-10-04, reduced-storage C64 | Fresh boundary and TCP gates retained the same checked-value count, error, greedy agreement and 136 TCP evaluations | 658,952,192 |
+| 2026-10-04, C128 | 129 GPU evaluations, 489,297 physical dispatches and 7,482 logical submissions; 911,616 selected full-logit values, maximum absolute error `0.00012683868408203125`, six exact greedy choices and no sign/zero mismatches | 681,910,272 |
 
-This initial run confirmed one BF16 case after the transport fix, not Q8_0,
-broader shapes, queue reuse, model execution or throughput. It submitted only
-one dispatch; the separately authorized broader suite is recorded below.
-The tested binary SHA-256 is
-`de048fd52e620b330fa7ca18a05c91a58e56a6320fdbabe0f67779c09c5db5ea`.
+These successful gates released their complete HAG charge. The C16 HTTP/SSE
+fixture used an in-process router; actual socket behavior was covered by the
+later TCP fixtures. C128 compared full logits at positions 0, 31, 63, 64, 127 and
+replay 0, totaling 3,646,464 readback bytes. Refusal of a 129th position preserved
+state and dispatch counts before reset/replay.
 
-### Bounded packed-suite validation — 23:14 EDT
+The C128 TCP gate completed 200 evaluations across six successful requests and
+one real socket cancellation. Four invalid/overflow requests were refused before
+generation. Request reuse, busy-unload HTTP 409, unload/reload and clean SIGTERM
+exit passed. The three protocol reference replies contained only two tokens,
+`<think>\n`; those checks did not establish complete-answer quality.
 
-The same fixed binary passed the full finite fixture suite in one supervised
-`--execute` process, with root crash capture still armed and the same requested
-resource/runtime limits. There were no retries or changes between cases.
+Memory forecasts and measured process memory were separate from HAG accounting:
 
-- 16 cases: 10 BF16 and 6 GGML Q8_0, bounded to 64 rows and 256 columns.
-- 32 dispatches: each case ran twice with changed input, using one resident
-  queue per format. BF16 fence sequences were 1–20; Q8_0 sequences were 1–12.
-- 604 output rows matched the independent ordered scalar reference bitwise;
-  the optimized CPU comparison also had zero observed absolute error for these
-  finite fixtures. This is not coverage of all floating-point inputs/edge cases.
-- Every completed wait and context check passed, as did full input/weight
-  immutability, inactive-output poison, allocation guards and stable memory
-  accounting. Resident charges were 73,728 bytes (BF16) and 61,440 bytes (Q8_0).
-  Both queues closed successfully and final budget usage was zero.
-- The process exited 0. The runner reported success, 81 ms service runtime,
-  75 ms CPU time, 1.2 MiB reported peak memory and no swap. Timing includes
-  setup, verbose trace output, CPU references, readback and cleanup; it is not
-  a kernel or inference benchmark.
-- No AMDGPU/DRM journal entries appeared in the checked 23:14:05–23:15:53 EDT
-  window. The root capture watcher reached its existing ten-minute deadline
-  without a dump (`dump_bytes=0`, `dump_read_completed=no`). Its TERM status 143
-  describes the diagnostic watcher expiring, not the successful GPU test.
+| Historical configuration | HAG charge (bytes) | Combined runtime forecast (bytes) | Included recording/owner allowance |
+| --- | ---: | ---: | ---: |
+| Original C64 | 689,303,552 | 1,538,288,320 | 67 MiB |
+| Reduced-storage C64 | 658,952,192 | 1,485,916,864 | 46 MiB |
+| C128 | 681,910,272 | 1,556,061,376 | 91 MiB |
 
-This establishes packed-kernel correctness and synchronous queue reuse only for
-the tested fixtures/device. It does not establish general floating-point parity,
-larger matrices, concurrency, device-loss recovery, model execution or serving.
-At this stage the next gates were broader numerical coverage and composed
-device-resident operations through Beholdd's owned execution interface. The
-subsequent bounded composition result is recorded below; it does not change
-advertised runtime capabilities.
+C128's boundary and TCP process-cgroup peaks were 102,744,064 and 305,504,256
+bytes, respectively; maximum recorded Tctl was 75.75°C and 81.5°C. Both used a
+75% CPU quota, 2-GiB process-memory cap and zero swap. Their recorded intervals
+contained no memory/OOM events, matching driver faults or crash captures.
+These are bounded observations, not whole-machine or total shared-UMA usage,
+controlled performance measurements or a guarantee against future failures.
 
-Evidence on the development host:
+### Answer and client lifecycle fixtures
 
-- `/Execute/Logs/exec-beholdd/hag-packed-linear-live-20260926.log`
-- `/Execute/Logs/exec-beholdd/hag-packed-linear-driver-20260926.log`
-- `/Execute/Logs/exec-beholdd/hag-linear-diagnostic-20260926.log`
-- `/Execute/Logs/exec-beholdd/hag-linear-capture-20260926.WMLAPv/`
-- `/Execute/Logs/exec-beholdd/hag-linear-fixed-20260926.log`
-- `/Execute/Logs/exec-beholdd/hag-linear-fixed-driver-20260926.log`
-- `/Execute/Logs/exec-beholdd/hag-linear-suite-20260926.log`
-- `/Execute/Logs/exec-beholdd/hag-linear-suite-20260926.sha256`
-- `/Execute/Logs/exec-beholdd/hag-linear-suite-driver-20260926.log`
-- `/Execute/Logs/exec-beholdd/hag-linear-suite-capture-status-20260926.txt`
+On October 4, one integer-list prompt passed exact CPU/native raw text, usage
+and EOS parity with **29 prompt tokens, 27 emitted tokens and 56 evaluations**
+per request. One native answer and four timing requests reset and unloaded
+cleanly. The lazy-load response took 12.439 seconds; three warm SSE requests
+reached DONE in 11.588–11.821 seconds. These descriptive client timings included
+prefill and protocol overhead under a 75% CPU quota; they were not decode
+throughput or controlled cold-cache measurements. Three earlier recall failures,
+a terminal-period parser failure and a CPU thermal abort remained failed attempts.
+General answer quality was not established.
 
-The captured dump SHA-256 is
-`0bbd687529c1c437d7760537f7b4e18ce0fea7087773888812f800768c8803d4`.
+Later fixtures used a downstream **C2048** allocation without changing the scope
+of the earlier C128 results:
 
-For explicitly supervised diagnostics only, `HAG_TRACE_SUBMISSION=1` snapshots
-idle mapped bytes and VA/descriptor/IB metadata before submission, then records
-sequence, wait and context state. It can expose workload bytes; retain logs
-privately. It never reads mapped buffers after uncertain completion or clears
-poison. The Beholdd example's `--diagnose-first` option submits only BF16 1x1
-once while retaining the original queue capacities and VA layout. It is not the
-full parity suite and does not qualify Q8_0 or queue reuse.
+| Date | Fixture | Recorded result and boundary |
+| --- | --- | --- |
+| 2026-10-11 | Seeded conversation history | Complete raw reply, EOS and usage matched CPU: 491 prompt / 6 emitted / 497 evaluated positions; three native requests totaled 1,491 evaluations with healthy resets and unload |
+| 2026-10-11 | Generated two-turn history | Each second request included its backend's actual first reply; CPU/native parity at 467/6/473 and 491/6/497, totaling 970 evaluations per backend |
+| 2026-10-13 | Bounded headless client Stop and fresh-chat reuse | Stop cancelled native work after 481 evaluations; reset retained the loaded runtime; a fresh conversation matched CPU at 467/6/473; 954 total native evaluations within the 1,021 ceiling |
 
-The fixed fill, single BF16 case and bounded packed suite are scoped proofs.
-Serving/defaults remain unchanged.
+The standard seeded-history fixture observed a 128.875-second lazy-load response;
+a warm stream reached first content at 126.657 seconds and DONE at 128.624 seconds.
+These were single client-latency observations under a 75% CPU quota, including
+prefill and thinking markup. Maximum recorded native Tctl was 82.875°C for the
+standard history fixture, 82.625°C for generated history and 78.75°C for successful
+Stop/reuse. The successful recorded windows had no task swap/OOM events, crash
+captures or matching faults, with request reset and process retirement checked.
+The first Stop/reuse attempt remained unqualified because an empty pooled client
+connection prevented reuse; a separate repaired run passed. Earlier thermal
+stops likewise did not count as completed parity results.
 
-## Resident composition extension — 2026-09-27
+On October 15, downstream model-free client checks validated discovered capacity
+limits and oversized-request refusal. Checkpoint-template inspection measured a
+short-user prompt with 15 tool definitions at **4,826 prompt tokens**, requiring
+**5,337 evaluated positions** with a 512-token reply allowance. A no-tools control
+measured 86/597. These metadata and client checks ran no model or GPU inference;
+they did not extend the C2048 qualification to larger contexts or qualify tool
+execution. The full configured tool catalog and general coding quality remained
+outside those fixtures.
 
-The multi-program/region extension passes 65 hardware-free tests, both explicit
-Linux C-header ABI checks, strict all-target Clippy and formatting. Regressions
-cover packing/alignment, admission before allocation, remapped adjacent regions,
-program switching, rejection before buffer mutation and original ownership/failure
-behavior. The prior packed-suite result does not qualify these new bindings.
+## Remaining qualification
 
-Beholdd's `hag_execution_probe` is the explicit next live gate: a resident BF16
-32x32 operation feeds Q8_0 4x32, repeated for three changed inputs. It checks
-immutable recorded-batch ownership, packed-byte accounting, no adapter payload
-traffic during submission, exact final results and final budget release. This
-composed path passed the supervised run below. It is not model inference, a
-throughput benchmark or a claim that several operators share one physical fence.
-
-### Bounded resident-chain validation — 12:28 EDT
-
-At 12:28:47 EDT one process passed BF16 32x32 -> Q8_0 4x32 on the same allowlisted
-GC 11.5.1 device. The immutable two-command batch was reused for three changed
-inputs: six physical dispatches and 12 finite final values matched the independent
-exact oracle bitwise. The CPU executor had independently passed the same fixture
-before native access. There were no retries or program changes during the run.
-
-The queue retained 2,184 packed-weight bytes and 272 logical tensor bytes inside
-45,056 charged bytes, including arena page rounding, shader/IB, guards and the
-reserved slot. Preparing weights did not expand or reupload them. Original source
-commands, weight handles, intermediate handle and device were dropped before reuse;
-the recorded batch and cloned device retained their resources. Repeated waits on
-cloned completion tokens did not resubmit work. Final budget usage returned to zero.
-
-The intermediate remained in GPU-addressable GTT storage between the operators;
-this is not a claim of on-chip/VRAM residency. Adapter host-read/write counters did
-not change during submit/wait. Only four final F32 values per round were explicitly
-read back for validation (48 bytes total). HAG still uploads the small IB and reads
-guard/padding regions per dispatch; those are not numerical tensor staging. Payload
-tracing was disabled (`HAG_TRACE_SUBMISSION=0`).
-
-The checked binary SHA-256 was
-`1be60e82a618401af85cca21bf114351b126a95e60018f3f372c1ffea932819a`.
-That binary is archived on the development host at
-`/Execute/Builds/exec-beholdd/hag_execution_probe-resident-20260927-1be60e82`
-so rebuilding later extensions does not overwrite the qualified baseline.
-The runner requested 256-MiB memory, no swap, 32 tasks, 50%-CPU, a 15-second service
-limit and 10-second child limit with no-new-privileges. It reported success/exit 0,
-14-ms service runtime, 12-ms CPU, 2.0-MiB peak memory and zero swap. These include
-CPU-oracle checking, setup and cleanup; they are not inference throughput results.
-The user-armed root diagnostic watcher was active, and no devcoredump appeared
-during the check. No AMDGPU/DRM entries occurred in the inspected
-12:28:17–12:30:00 EDT kernel-journal window; unrelated host audit entries were present.
-
-Evidence on the development host:
-
-- `/Execute/Logs/exec-beholdd/hag-resident-live-20260927-1228.log`
-- `/Execute/Logs/exec-beholdd/hag-resident-driver-20260927-1228.log`
-- `/Execute/Logs/exec-beholdd/hag-resident-unit-20260927-1228.log`
-- `/Execute/Logs/exec-beholdd/hag-execution-probe-20260927.sha256`
-
-The live log SHA-256 is
-`dc1a64d995d06b5be00c2f59a7e1ae1e387854e835384501dbbebb563c2ffbdc`.
-This validates one small resident chain on this device, not arbitrary values,
-full models, optimized reductions, asynchronous execution or serving readiness.
-The composed proof checks final outputs, not every intermediate element or every
-unchanged input/weight byte; the earlier isolated suite's immutability checks are
-separate evidence, not assertions made by this new run.
-Broader shapes/numerics and additional model operators remain the next gates.
-
-## Subsequent feed-forward extension — not yet live-qualified
-
-Beholdd is extending its bounded executor with SwiGLU and scaled residual addition.
-The same immutable-library, three-disjoint-descriptor transport carries these
-operators; HAG gains no model-specific semantics or raw-argument exceptions.
-Beholdd uses the third resident slot for immutable F32 parameters and private
-matvec scratch. Parameters and scratch are prepared during recording; a scaled
-linear operation lowers to a packed matvec plus an elementwise multiply/add, each
-with its own physical submission/fence. Numerical tensor intermediates stay in GTT.
-
-These are new trusted programs requiring new live evidence. In particular,
-SwiGLU's exponential and reciprocal need explicit numerical error bounds and
-special-value handling; they are not covered by the previous linear suite's
-bitwise dyadic fixtures. The first planned test isolates SwiGLU, followed by a
-small gate/up/activation/down/residual block. This does not enable model inference
-or alter serving defaults. See Beholdd's `docs/hag-backend.md` for operator bounds,
-scratch accounting, test configuration and qualification status.
-
-Its hardware-free integration checks now pass: Beholdd workspace 389 passed,
-zero failed, nine ignored; five independent FFN CPU/oracle tests; all four
-assembly/embedded-byte matches; and the 21 adapter mock tests. Standalone HAG
-still passes 65 offline tests, strict Clippy and formatting with no transport or
-ABI change. Those results do not establish hardware execution of the new
-programs. The prepared `hag_ffn_probe` SHA-256 is
-`9ec3ce8b862543b8a3071b81328ca7b5cc8733caeb7cee75a75ef678b366dd52`;
-the new live gate remains pending a freshly armed crash watcher.
+The recorded results establish finite operator, model and client paths on one
+narrow device family. They do not cover arbitrary numerical inputs, every model
+or context, general answer quality, multi-runtime concurrency, shared-device
+isolation, asynchronous retirement, VRAM transfers, device-loss recovery or an
+alternate operating-system transport. Current extended admission bounds require
+new scoped evidence when used. Follow [backend gates](native-backend.md) and
+[exact inference](exact-inference.md) before making broader support or performance
+claims.

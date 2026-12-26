@@ -1,0 +1,20 @@
+# Native completion and embedding routes share one resident model at a time.
+# Change the paths to local checkpoints. Omit the first entry for embeddings alone.
+memory_budget_bytes: 1073741824
+runtime_headroom_bytes: 134217728
+models:
+  - id: qwen3-0.6b
+    path: models/Qwen3-0.6B-Q8_0.gguf
+    task: completion
+    execution_backend: cpu
+    weight_mode: resident
+    fit_policy: exact
+    memory_budget_bytes: 3221225472
+    runtime_headroom_bytes: 1073741824
+  - id: nomic-embed
+    path: models/nomic-embed-text-v1.5.f16.gguf
+    task: embedding
+    execution_backend: cpu
+    weight_mode: resident
+    fit_policy: exact
+    allow_unsafe_storage: false

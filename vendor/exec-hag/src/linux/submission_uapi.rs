@@ -1,3 +1,6 @@
+// Copyright (C) 2008 - 2026 Execute Software.  All rights reserved.
+// SPDX-License-Identifier: MIT
+
 // Linux AMDGPU submission UAPI; no libdrm linkage. Mirrors amdgpu_drm.h.
 // Copyright 2000 Precision Insight, Inc., Cedar Park, Texas.
 // Copyright 2000 VA Linux Systems, Inc., Fremont, California.

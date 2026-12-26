@@ -6,7 +6,6 @@
 //! host inference operation is greedy selection from a complete finite vocabulary.
 
 use std::ffi::OsStr;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -16,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use beholdd_backend::hag::native_execution::{MemoryBudget, NativeExecutionProfile};
-use beholdd_format::{Gguf, RangeReader};
+use beholdd_format::Gguf;
 use beholdd_model::qwen35::recorded_model::{
     ModelLimits, RecordedQwen35Plan, ResidentQwen35CheckedModel,
 };
@@ -25,9 +24,12 @@ use beholdd_model::qwen3moe::{GenerateOutput, GenerationFinishReason};
 use beholdd_model::Qwen2Tokenizer;
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+use super::native_hag::checkpoint::hash_reader;
+use super::native_hag::checkpoint::{FileStamp, HASH_CHUNK};
 use super::{
     native_hag,
-    native_phase::{Phase, Recorder},
+    native_phase::{session_reset, Phase, Recorder},
 };
 use crate::ModelConfig;
 
@@ -58,40 +60,7 @@ const PROTOCOL_DELIMITERS: [(u32, &str); 4] = [
     (248_068, "<think>"),
     (248_069, "</think>"),
 ];
-const HASH_CHUNK: usize = 65_536;
 const MIN_HEADROOM: u64 = 128 * 1024 * 1024;
-
-/// Detect ordinary replacement/truncation/in-place updates around verification and
-/// each complete token. The deployment must keep the checkpoint immutable while
-/// loaded; a metadata stamp is not protection against an adversarial file writer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    device: u64,
-    inode: u64,
-    bytes: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
-impl FileStamp {
-    fn read(path: &Path) -> Result<Self> {
-        let m = std::fs::metadata(path).context("reading pinned checkpoint identity")?;
-        ensure!(m.is_file(), "OpenMythos checkpoint is not a regular file");
-        Ok(Self {
-            device: m.dev(),
-            inode: m.ino(),
-            bytes: m.len(),
-            modified: (m.mtime(), m.mtime_nsec()),
-            changed: (m.ctime(), m.ctime_nsec()),
-        })
-    }
-    fn unchanged(self, path: &Path) -> Result<()> {
-        ensure!(
-            Self::read(path)? == self,
-            "pinned OpenMythos checkpoint changed; unload it"
-        );
-        Ok(())
-    }
-}
 
 fn verify_tokenizer(tokenizer: &Qwen2Tokenizer) -> Result<()> {
     ensure!(
@@ -147,29 +116,6 @@ pub(super) fn output_bytes(
     decode(token, false)
 }
 
-// Generic reader seam tests bounded reads, cancellation and digest completeness
-// without opening a checkpoint or trusting a filename/sidecar hash assertion.
-fn hash_reader(
-    bytes: u64,
-    mut read: impl FnMut(u64, &mut [u8]) -> Result<()>,
-    control: &mut dyn FnMut() -> Result<()>,
-) -> Result<[u8; 32]> {
-    ensure!(bytes > 0, "empty pinned checkpoint");
-    let mut buffer = vec![0u8; HASH_CHUNK];
-    let mut hasher = Sha256::new();
-    let mut offset = 0u64;
-    while offset < bytes {
-        control()?;
-        let n = usize::try_from((bytes - offset).min(HASH_CHUNK as u64))?;
-        read(offset, &mut buffer[..n])?;
-        control()?;
-        hasher.update(&buffer[..n]);
-        offset += n as u64;
-    }
-    control()?;
-    Ok(hasher.finalize().into())
-}
-
 fn require_pinned_digest(digest: [u8; 32]) -> Result<()> {
     ensure!(
         digest == CHECKPOINT_SHA256,
@@ -218,16 +164,9 @@ impl HagQwen35Execution {
             .context("missing explicit OpenMythos profile")?;
         control()?;
         verify_tokenizer(tokenizer)?;
-        ensure!(
-            checkpoint.shard_count() == 1 && checkpoint.shard_len(0) == Some(CHECKPOINT_BYTES),
-            "OpenMythos requires the exact single-file Q4_K checkpoint extent"
-        );
+        let checkpoint_stamp = FileStamp::single(checkpoint, CHECKPOINT_BYTES)
+            .context("checking the pinned OpenMythos Q4_K checkpoint")?;
         let checkpoint_path = checkpoint.shards()[0].clone();
-        let checkpoint_stamp = FileStamp::read(&checkpoint_path)?;
-        ensure!(
-            checkpoint_stamp.bytes == CHECKPOINT_BYTES,
-            "OpenMythos path extent changed"
-        );
         let binding = Binding::load(checkpoint)?;
         let c = binding.config();
         ensure!(
@@ -292,15 +231,7 @@ impl HagQwen35Execution {
         phases.emit(Phase::MemoryAdmissionEnd);
         // Hash the SAME retained GGUF handles later used for all packed reads.
         // No payload bytes are touched before full-file/process/device admission.
-        let digest = hash_reader(
-            CHECKPOINT_BYTES,
-            |offset, buffer| {
-                checkpoint.read_range_into(0, offset..offset + buffer.len() as u64, buffer)
-            },
-            control,
-        )?;
-        require_pinned_digest(digest)?;
-        checkpoint_stamp.unchanged(&checkpoint_path)?;
+        require_pinned_digest(checkpoint_stamp.digest(checkpoint, control)?)?;
         control()?;
         // Re-sample live admission after potentially long disk/hash work.
         native_hag::admit_memory(
@@ -308,6 +239,7 @@ impl HagQwen35Execution {
             process_budget,
             admission.source_file_bytes,
         )?;
+        checkpoint_stamp.check_source(checkpoint)?;
         phases.emit(Phase::DeviceOpenStart);
         let resident = plan.open_checked(
             &hag.device,
@@ -334,8 +266,8 @@ impl HagQwen35Execution {
             capacity: hag.context_capacity,
             cleanup_timeout: Duration::from_millis(profile.cleanup_timeout_ms),
         };
-        owner.checkpoint_stamp.unchanged(&owner.checkpoint_path)?;
         control()?;
+        owner.checkpoint_stamp.check_source(checkpoint)?;
         phases.emit(Phase::PreparationEnd);
         Ok(owner)
     }
@@ -502,14 +434,13 @@ struct Session<'a, O: TokenOwner> {
     phases: &'a Recorder,
 }
 impl<O: TokenOwner> Session<'_, O> {
-    fn finish(&mut self) -> Result<()> {
-        self.phases.emit(Phase::FinalResetStart);
-        // A cancelled request callback is deliberately NOT reused for cleanup.
+    fn cleanup(&mut self) -> Result<()> {
+        // Cleanup is independent of the request's cancellation or deadline.
         let deadline = Instant::now()
             .checked_add(self.cleanup_timeout)
             .context("OpenMythos cleanup deadline overflows")?;
         let healthy = self.healthy;
-        let result = self.owner.reset(&mut || {
+        let mut check = || {
             ensure!(
                 healthy.load(Ordering::Acquire),
                 "native health is latched failed"
@@ -519,19 +450,35 @@ impl<O: TokenOwner> Session<'_, O> {
                 "OpenMythos cleanup deadline exceeded"
             );
             Ok(())
-        });
-        self.phases.emit(if result.is_ok() {
-            Phase::FinalResetOk
-        } else {
-            Phase::FinalResetFailed
-        });
-        if result.is_err() {
+        };
+        self.owner.reset(&mut check)?;
+        // The final queue and state checks run after the owner's last poll.
+        check()
+    }
+
+    fn finish(
+        mut self,
+        result: Result<GenerateOutput>,
+        control: impl FnOnce() -> Result<()>,
+    ) -> Result<GenerateOutput> {
+        let phases = self.phases;
+        let cleanup = session_reset(false, || self.cleanup(), |phase| phases.emit(phase));
+        if cleanup.is_err() {
             self.healthy.store(false, Ordering::Release);
         }
-        // Keep the unwind guard armed until cleanup actually returns. A panic
-        // inside reset must lower the process latch just like a token/sink panic.
+        let outcome = match (result, cleanup) {
+            (Ok(output), Ok(())) => {
+                native_hag::publish_after_cleanup(self.healthy, output, control)
+            }
+            (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+            (Err(error), Err(cleanup)) => {
+                Err(error.context(format!("OpenMythos cleanup also failed: {cleanup:#}")))
+            }
+        };
+        // A returned cancellation permits reuse after successful cleanup. A
+        // panic in the publication callback must still trip the unwind guard.
         self.active = false;
-        result
+        outcome
     }
 }
 impl<O: TokenOwner> Drop for Session<'_, O> {
@@ -564,15 +511,16 @@ fn run_session(
     );
     ensure!(!stops.is_empty(), "OpenMythos requires an explicit EOG set");
     let callback_failed = std::cell::Cell::new(false);
-    let mut checked_control = || {
+    let mut observed_control = || {
         let result = control();
         callback_failed.set(callback_failed.get() || result.is_err());
         result
     };
+    let mut checked_control = || native_hag::poll_request_control(healthy, &mut observed_control);
     // Prepare bounded result storage before any model mutation.
     let mut generated = Vec::new();
     generated.try_reserve_exact(max_new_tokens)?;
-    let mut session = Session {
+    let session = Session {
         owner,
         healthy,
         cleanup_timeout,
@@ -677,19 +625,7 @@ fn run_session(
     if result.is_err() && !callback_failed.get() {
         healthy.store(false, Ordering::Release);
     }
-    let cleanup = session.finish();
-    match (result, cleanup) {
-        // Cleanup has its own deadline, but a request that expired during that
-        // cleanup must not publish a successful completion afterward.
-        (Ok(output), Ok(())) => {
-            checked_control()?;
-            Ok(output)
-        }
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Err(error), Err(cleanup)) => {
-            Err(error.context(format!("OpenMythos cleanup also failed: {cleanup:#}")))
-        }
-    }
+    session.finish(result, observed_control)
 }
 
 fn greedy_token(logits: &[f32]) -> Result<u32> {

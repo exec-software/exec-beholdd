@@ -14,12 +14,12 @@ import uuid
 
 try:
     from . import ui_history as history
-    from .gate_common import (approved_contract, dependency_identity, digest, gate_identity,
+    from .gate_common import (approved_contract, dependency_identity, digest, gate_identity, require_model_backend,
                               read_json, strict_json, model_path)
     from .profiles import UI_STOP_PROFILE, fixture_document, fixture_profile, profile_limits, profile_spec
 except ImportError:
     import ui_history as history
-    from gate_common import (approved_contract, dependency_identity, digest, gate_identity,
+    from gate_common import (approved_contract, dependency_identity, digest, gate_identity, require_model_backend,
                              read_json, strict_json, model_path)
     from profiles import UI_STOP_PROFILE, fixture_document, fixture_profile, profile_limits, profile_spec
 
@@ -289,6 +289,7 @@ def validate_server(root, mode, child=None):
         value = raw_control(root, mode, label + '-model', 'GET', '/v1/models', None)
         require(type(value.get('data')) is list and len(value['data']) == 1, 'model list differs')
         model = value['data'][0]
+        require_model_backend(model, backend, replay_root=root)
         require(model.get('id') == MODEL_ID and model.get('loaded') is loaded, 'model residency differs')
         equal(model.get('execution_limits', {}).get('max_evaluated_tokens'), 2048 if backend == 'hag' else None,
               'model capacity differs')

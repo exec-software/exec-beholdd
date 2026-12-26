@@ -1,9 +1,10 @@
 //! Correctness-first execution shared by dense Qwen3 and routed Qwen3-MoE blocks.
 //!
 //! This is the M1 path: a [`WeightSource`] supplies exact encoded tensor slices and every
-//! arithmetic operation goes through [`Device`]. Full forwards remain the correctness
-//! reference; greedy decoding retains post-RoPE keys and values in explicit per-layer
-//! caches while leaving weight residency and scheduling behind the source seam.
+//! ordinary arithmetic operation goes through [`Device`]. The optional Qwen3-VL
+//! development paths can stream every packed projection through [`PreparedText`]
+//! or project only the final normalized row through [`PreparedHead`].
+//! Greedy decoding retains post-RoPE keys and values in per-layer caches.
 
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,11 @@ use beholdd_core::ggml_block_geometry;
 use beholdd_format::GgmlType;
 use beholdd_memory::{ResidentWeight, WeightAccess, WeightRequest, WeightSource};
 
-use super::{Bound, FeedForward, Layer, Qwen3Moe, QwenModel};
+use super::{
+    vision::VisualPrompt, Bound, FeedForward, Layer, Qwen3Moe, QwenArchitecture, QwenModel,
+};
+use crate::qwen3vl_body::{BodySession, LayerRun, Matrix, PreparedText};
+use crate::{qwen3vl_head::PreparedHead, qwen3vl_vision::encoder::VisionFeatures};
 
 /// Observable results from one transformer block.
 ///
@@ -247,20 +252,32 @@ impl LayerKvCache {
 }
 
 #[derive(Debug)]
-struct DecodeCache {
+struct DecodeCache<'a> {
+    // The mapping outlives prefill. Cached text still uses the compressed
+    // rotary positions, while the physical KV indices always advance by one.
+    visual: Option<VisualPrompt<'a>>,
     layers: Vec<LayerKvCache>,
     n_positions: usize,
 }
 
-impl DecodeCache {
+impl DecodeCache<'_> {
     fn new(n_layers: usize) -> Result<Self> {
         let mut layers = reserved_vec(n_layers, "decode layer caches")?;
         layers.extend((0..n_layers).map(|_| LayerKvCache::default()));
         Ok(Self {
             layers,
+            visual: None,
             n_positions: 0,
         })
     }
+}
+
+// Only controlled generation can supply an external head. The same control
+// callback must run at layer boundaries and inside the projection.
+struct StepControl<'a, 'device> {
+    poll: &'a mut dyn FnMut() -> Result<()>,
+    head: Option<&'a mut PreparedHead<'device>>,
+    body: Option<&'a mut BodySession<'device>>,
 }
 
 struct ResidentTensor {
@@ -281,7 +298,35 @@ impl ResidentTensor {
     }
 }
 
+// Keep single-position execution on the original device path, including
+// the last position of a prompt whose length is one beyond a full tile.
+fn project_tile(
+    device: &dyn Device,
+    output: &mut [f32],
+    input: &[f32],
+    weight: &Weight<'_>,
+    count: usize,
+) -> Result<()> {
+    if count == 1 {
+        device.matvec(output, input, weight)?;
+    } else {
+        device.matvec_batch(output, input, weight, count)?;
+    }
+    Ok(())
+}
+
 impl Qwen3Moe {
+    fn prefill_width(&self, device: &dyn Device, kind: GgmlType, positions: usize) -> usize {
+        if self.architecture == QwenArchitecture::Qwen3VlText && positions > 1 {
+            device
+                .matvec_batch_width(kind)
+                .clamp(1, beholdd_backend::MAX_MATVEC_BATCH)
+                .min(positions)
+        } else {
+            1
+        }
+    }
+
     /// Check every checkpoint tensor against a device before executing any arithmetic.
     ///
     /// `Qwen3Moe::load` binds checkpoint shapes without choosing a backend. This is the
@@ -392,7 +437,7 @@ impl Qwen3Moe {
     ) -> Result<BlockOutput> {
         Self::with_prefetch_cleanup(weights, || {
             self.validate_execution(device, weights, tokens, "a block forward")?;
-            let mut hidden = self.embed_tokens(device, weights, tokens)?;
+            let mut hidden = self.embed_tokens(device, weights, tokens, None)?;
             let routes =
                 self.forward_layer(device, weights, layer_index, tokens.len(), &mut hidden)?;
             Ok(BlockOutput {
@@ -418,12 +463,12 @@ impl Qwen3Moe {
         Self::with_prefetch_cleanup(weights, || {
             self.validate_execution(device, weights, tokens, "a full forward")?;
             let n_positions = tokens.len();
-            let mut hidden = self.embed_tokens(device, weights, tokens)?;
+            let mut hidden = self.embed_tokens(device, weights, tokens, None)?;
             for layer_index in 0..self.layers.len() {
                 self.forward_layer(device, weights, layer_index, n_positions, &mut hidden)
                     .with_context(|| format!("executing transformer layer {layer_index}"))?;
             }
-            let logits = self.project_logits(device, weights, n_positions, &hidden)?;
+            let logits = self.project_logits(device, weights, n_positions, &hidden, None)?;
             Ok(ForwardOutput {
                 n_positions,
                 dim: self.cfg.dim,
@@ -459,6 +504,7 @@ impl Qwen3Moe {
                 device,
                 weights,
                 prompt,
+                None,
                 max_new_tokens,
                 None,
                 None,
@@ -484,6 +530,7 @@ impl Qwen3Moe {
                 device,
                 weights,
                 prompt,
+                None,
                 max_new_tokens,
                 Some(&mut route_trace),
                 None,
@@ -517,6 +564,7 @@ impl Qwen3Moe {
                 device,
                 weights,
                 prompt,
+                None,
                 max_new_tokens,
                 None,
                 Some(&mut step_durations),
@@ -584,9 +632,13 @@ impl Qwen3Moe {
                 device,
                 weights,
                 prompt,
+                None,
                 max_new_tokens,
                 stop_tokens,
                 near_miss_prefetch,
+                None,
+                None,
+                None,
                 &mut control,
                 &mut emit_token,
             )
@@ -594,21 +646,31 @@ impl Qwen3Moe {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn generate_greedy_inner(
+    fn generate_greedy_inner<'device>(
         &self,
         device: &dyn Device,
         weights: &dyn WeightSource,
         prompt: &[u32],
+        visual: Option<VisualPrompt<'_>>,
         max_new_tokens: usize,
         stop_tokens: &[u32],
         near_miss_prefetch: bool,
+        mut head: Option<&mut PreparedHead<'device>>,
+        mut body: Option<&mut BodySession<'device>>,
+        mut observe: Option<&mut dyn FnMut(&[f32]) -> Result<()>>,
         control: &mut dyn FnMut() -> Result<()>,
         emit_token: &mut dyn FnMut(u32) -> Result<()>,
     ) -> Result<GenerateOutput> {
         if prompt.is_empty() {
             bail!("greedy generation requires at least one prompt token");
         }
-        self.validate_execution(device, weights, prompt, "greedy generation")?;
+        self.validate_prompt(
+            device,
+            weights,
+            prompt,
+            "greedy generation",
+            visual.as_ref(),
+        )?;
         let final_len = prompt
             .len()
             .checked_add(max_new_tokens)
@@ -635,6 +697,7 @@ impl Qwen3Moe {
 
         control().context("checking generation control before prefill")?;
         let mut cache = DecodeCache::new(self.layers.len())?;
+        cache.visual = visual;
         let mut output = self
             .forward_cached_chunk(
                 device,
@@ -643,7 +706,11 @@ impl Qwen3Moe {
                 &mut cache,
                 None,
                 near_miss_prefetch,
-                Some(control),
+                Some(StepControl {
+                    poll: control,
+                    head: head.as_deref_mut(),
+                    body: body.as_deref_mut(),
+                }),
             )
             .context("prefilling greedy-generation KV cache")?;
         for step in 0..max_new_tokens {
@@ -652,6 +719,14 @@ impl Qwen3Moe {
                 .context("cached forward did not produce a final logits row")?;
             let token = greedy_token(logits)
                 .with_context(|| format!("selecting greedy token at step {step}"))?;
+            self.validate_text_tokens(&[token])?;
+            if let Some(observer) = observe.as_mut() {
+                control()?;
+                observer(logits)?;
+            }
+            // The final projection can take seconds on CPU. Honour cancellation
+            // that arrived during it, including when the next token ends the turn.
+            control().context("checking generation control after output projection")?;
             if stop_tokens.contains(&token) {
                 return Ok(GenerateOutput {
                     generated,
@@ -670,7 +745,11 @@ impl Qwen3Moe {
                         &mut cache,
                         None,
                         near_miss_prefetch,
-                        Some(control),
+                        Some(StepControl {
+                            poll: control,
+                            head: head.as_deref_mut(),
+                            body: body.as_deref_mut(),
+                        }),
                     )
                     .with_context(|| {
                         format!("running cached greedy generation step {}", step + 1)
@@ -691,6 +770,7 @@ impl Qwen3Moe {
         device: &dyn Device,
         weights: &dyn WeightSource,
         prompt: &[u32],
+        visual: Option<VisualPrompt<'_>>,
         max_new_tokens: usize,
         mut route_trace: Option<&mut Vec<Vec<StepRoute>>>,
         mut step_durations: Option<&mut Vec<Duration>>,
@@ -699,7 +779,7 @@ impl Qwen3Moe {
         if prompt.is_empty() {
             bail!("greedy decode requires at least one prompt token");
         }
-        self.validate_execution(device, weights, prompt, "greedy decode")?;
+        self.validate_prompt(device, weights, prompt, "greedy decode", visual.as_ref())?;
         let final_len = prompt
             .len()
             .checked_add(max_new_tokens)
@@ -732,6 +812,7 @@ impl Qwen3Moe {
         }
 
         let mut cache = DecodeCache::new(self.layers.len())?;
+        cache.visual = visual;
         let mut pending_trace = route_trace.is_some().then(Vec::new);
         let prefill_started = Instant::now();
         let mut output = self
@@ -754,6 +835,7 @@ impl Qwen3Moe {
                 .context("cached forward did not produce a final logits row")?;
             let token = greedy_token(logits)
                 .with_context(|| format!("selecting greedy token at step {step}"))?;
+            self.validate_text_tokens(&[token])?;
             step_logits.extend_from_slice(logits);
             generated.push(token);
             tokens.push(token);
@@ -789,7 +871,7 @@ impl Qwen3Moe {
         })
     }
 
-    fn with_prefetch_cleanup<T>(
+    pub(crate) fn with_prefetch_cleanup<T>(
         weights: &dyn WeightSource,
         operation: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
@@ -813,12 +895,14 @@ impl Qwen3Moe {
         device: &dyn Device,
         weights: &dyn WeightSource,
         tokens: &[u32],
-        cache: &mut DecodeCache,
+        cache: &mut DecodeCache<'_>,
         mut trace: Option<&mut Vec<StepRoute>>,
         near_miss_prefetch: bool,
-        mut control: Option<&mut dyn FnMut() -> Result<()>>,
+        mut step: Option<StepControl<'_, '_>>,
     ) -> Result<ForwardOutput> {
-        self.validate_execution(device, weights, tokens, "a cached forward")?;
+        let visual = cache.visual.as_ref();
+        let prefill = visual.filter(|_| cache.n_positions == 0);
+        self.validate_prompt(device, weights, tokens, "a cached forward", prefill)?;
         if cache.layers.len() != self.layers.len() {
             bail!(
                 "decode cache has {} layers, model has {}",
@@ -849,30 +933,58 @@ impl Qwen3Moe {
 
         let checkpoint_len = checked_product(position_start, kv_width, "KV cache checkpoint")?;
         let top_k = self.cfg.n_experts_used;
-        let near_miss_len = NEAR_MISS_WINDOW.min(self.cfg.n_experts.saturating_sub(top_k));
+        let near_miss_len = near_miss_count(self.cfg.n_experts, top_k);
         let result = (|| {
             let n_positions = tokens.len();
-            let mut hidden = self.embed_tokens(device, weights, tokens)?;
+            let mut hidden = if let Some(StepControl {
+                body: Some(body),
+                poll,
+                ..
+            }) = step.as_mut()
+            {
+                if visual.is_some() {
+                    bail!("streamed language projections accept text only");
+                }
+                let len = checked_product(tokens.len(), self.cfg.dim, "streamed embeddings")?;
+                let mut hidden = zeroed_f32(len, "streamed embeddings")?;
+                body.embed(tokens, &mut hidden, *poll)?;
+                hidden
+            } else {
+                self.embed_tokens(device, weights, tokens, prefill)?
+            };
             for (layer_index, layer_cache) in cache.layers.iter_mut().enumerate() {
-                if let Some(control) = control.as_deref_mut() {
-                    control().with_context(|| {
+                if let Some(step) = &mut step {
+                    (step.poll)().with_context(|| {
                         format!(
                             "checking generation control before cached transformer layer {layer_index}"
                         )
                     })?;
                 }
+                let streamed = match step.as_mut() {
+                    Some(StepControl {
+                        body: Some(body),
+                        poll,
+                        ..
+                    }) => Some(body.layer(layer_index, *poll)?),
+                    _ => None,
+                };
                 let routes = self
-                    .forward_layer_cached(
+                    .forward_layer_at(
                         device,
                         weights,
                         layer_index,
                         n_positions,
                         position_start,
                         &mut hidden,
-                        layer_cache,
+                        Some(layer_cache),
                         near_miss_prefetch,
+                        visual,
+                        streamed,
                     )
                     .with_context(|| format!("executing cached transformer layer {layer_index}"))?;
+                if let Some(image) = prefill {
+                    image.after_layer(layer_index, &mut hidden)?;
+                }
                 if let Some(trace) = trace.as_mut() {
                     let last = (n_positions - 1) * top_k;
                     let nm_last = (n_positions - 1) * near_miss_len;
@@ -885,10 +997,10 @@ impl Qwen3Moe {
                     });
                 }
             }
-            if let Some(control) = control.as_deref_mut() {
-                control().context("checking generation control before output projection")?;
+            if let Some(step) = &mut step {
+                (step.poll)().context("checking generation control before output projection")?;
             }
-            let logits = self.project_logits(device, weights, n_positions, &hidden)?;
+            let logits = self.project_logits(device, weights, n_positions, &hidden, step)?;
             Ok(ForwardOutput {
                 n_positions,
                 dim: self.cfg.dim,
@@ -921,12 +1033,27 @@ impl Qwen3Moe {
         tokens: &[u32],
         operation: &str,
     ) -> Result<()> {
+        self.validate_prompt(device, weights, tokens, operation, None)
+    }
+
+    fn validate_prompt(
+        &self,
+        device: &dyn Device,
+        weights: &dyn WeightSource,
+        tokens: &[u32],
+        operation: &str,
+        // Only constructed by image_prompt after validating the complete span.
+        prefill: Option<&VisualPrompt<'_>>,
+    ) -> Result<()> {
         if weights.checkpoint_id() != self.checkpoint_id {
             bail!(
                 "Qwen model was bound to checkpoint {:?}, but weight source is checkpoint {:?}",
                 self.checkpoint_id,
                 weights.checkpoint_id()
             );
+        }
+        if prefill.is_none() {
+            self.validate_text_tokens(tokens)?;
         }
         self.validate_device(device)?;
         if tokens.is_empty() {
@@ -956,17 +1083,24 @@ impl Qwen3Moe {
         device: &dyn Device,
         weights: &dyn WeightSource,
         tokens: &[u32],
+        image: Option<&VisualPrompt<'_>>,
     ) -> Result<Vec<f32>> {
         let hidden_len = checked_product(tokens.len(), self.cfg.dim, "embedded hidden state")?;
         let mut hidden = zeroed_f32(hidden_len, "embedded hidden state")?;
-        self.prefetch_embeddings(weights, tokens)?;
+        self.prefetch_embeddings(weights, tokens, image)?;
         for (position, &token) in tokens.iter().enumerate() {
+            if image.is_some_and(|span| span.contains(position)) {
+                continue;
+            }
             let token = usize::try_from(token).context("token ID does not fit usize")?;
             let embedding = self.load_row(weights, &self.embed, token, "token embedding")?;
             let out = &mut hidden[position * self.cfg.dim..(position + 1) * self.cfg.dim];
             device
                 .dequantize(out, &embedding.weight())
                 .with_context(|| format!("decoding embedding row for token {token}"))?;
+        }
+        if let Some(image) = image {
+            image.embed(&mut hidden)?;
         }
         Ok(hidden)
     }
@@ -991,30 +1125,8 @@ impl Qwen3Moe {
             hidden,
             None,
             false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn forward_layer_cached(
-        &self,
-        device: &dyn Device,
-        weights: &dyn WeightSource,
-        layer_index: usize,
-        n_positions: usize,
-        position_start: usize,
-        hidden: &mut [f32],
-        cache: &mut LayerKvCache,
-        near_miss_prefetch: bool,
-    ) -> Result<LayerOutput> {
-        self.forward_layer_at(
-            device,
-            weights,
-            layer_index,
-            n_positions,
-            position_start,
-            hidden,
-            Some(cache),
-            near_miss_prefetch,
+            None,
+            None,
         )
     }
 
@@ -1029,6 +1141,8 @@ impl Qwen3Moe {
         hidden: &mut [f32],
         cache: Option<&mut LayerKvCache>,
         near_miss_prefetch: bool,
+        visual: Option<&VisualPrompt<'_>>,
+        mut streamed: Option<LayerRun<'_>>,
     ) -> Result<LayerOutput> {
         let layer = self.layers.get(layer_index).with_context(|| {
             format!(
@@ -1066,7 +1180,11 @@ impl Qwen3Moe {
         }
         let q_len = checked_product(n_positions, q_width, "projected queries")?;
         let kv_len = checked_product(n_positions, kv_width, "projected keys/values")?;
-        self.prefetch_layer_weights(weights, layer)?;
+        // A streamed layer owns the seven projection reads. Do not enqueue
+        // whole matrices speculatively on the CPU side.
+        if streamed.is_none() {
+            self.prefetch_layer_weights(weights, layer)?;
+        }
 
         let attn_norm = self.decode_bound(device, weights, &layer.attn_norm, "attention norm")?;
         let q_norm = self.decode_bound(device, weights, &layer.q_norm, "query norm")?;
@@ -1086,43 +1204,48 @@ impl Qwen3Moe {
         let mut q = zeroed_f32(q_len, "queries")?;
         let mut k = zeroed_f32(kv_len, "keys")?;
         let mut v = zeroed_f32(kv_len, "values")?;
-        {
-            let wq = self.load_bound(weights, &layer.wq, "query projection")?;
-            for position in 0..n_positions {
-                let input = &normalised[position * dim..(position + 1) * dim];
-                device
-                    .matvec(
-                        &mut q[position * q_width..(position + 1) * q_width],
-                        input,
-                        &wq.weight(),
-                    )
-                    .context("projecting queries")?;
+        // Keep at most one packed projection alive. The three destinations
+        // are already position-major, so the tiles need no extra activation copy.
+        for (role, bound, label, context, output) in [
+            (
+                Matrix::Query,
+                &layer.wq,
+                "query projection",
+                "projecting queries",
+                &mut q,
+            ),
+            (
+                Matrix::Key,
+                &layer.wk,
+                "key projection",
+                "projecting keys",
+                &mut k,
+            ),
+            (
+                Matrix::Value,
+                &layer.wv,
+                "value projection",
+                "projecting values",
+                &mut v,
+            ),
+        ] {
+            if let Some(run) = &mut streamed {
+                run.project(role, &normalised, output).context(context)?;
+                continue;
             }
-        }
-        {
-            let wk = self.load_bound(weights, &layer.wk, "key projection")?;
-            for position in 0..n_positions {
-                let input = &normalised[position * dim..(position + 1) * dim];
-                device
-                    .matvec(
-                        &mut k[position * kv_width..(position + 1) * kv_width],
-                        input,
-                        &wk.weight(),
-                    )
-                    .context("projecting keys")?;
-            }
-        }
-        {
-            let wv = self.load_bound(weights, &layer.wv, "value projection")?;
-            for position in 0..n_positions {
-                let input = &normalised[position * dim..(position + 1) * dim];
-                device
-                    .matvec(
-                        &mut v[position * kv_width..(position + 1) * kv_width],
-                        input,
-                        &wv.weight(),
-                    )
-                    .context("projecting values")?;
+            let storage = self.load_bound(weights, bound, label)?;
+            let weight = storage.weight();
+            let tile = self.prefill_width(device, weight.kind, n_positions);
+            for first in (0..n_positions).step_by(tile) {
+                let end = first + tile.min(n_positions - first);
+                project_tile(
+                    device,
+                    &mut output[first * weight.rows..end * weight.rows],
+                    &normalised[first * dim..end * dim],
+                    &weight,
+                    end - first,
+                )
+                .context(context)?;
             }
         }
         drop(normalised);
@@ -1165,7 +1288,11 @@ impl Qwen3Moe {
             let absolute_position = position_start
                 .checked_add(position)
                 .context("RoPE position overflows")?;
-            rope_at(&frequencies, absolute_position, &mut cos, &mut sin)?;
+            if let Some(image) = visual {
+                image.rope_at(&frequencies, absolute_position, &mut cos, &mut sin)?;
+            } else {
+                rope_at(&frequencies, absolute_position, &mut cos, &mut sin)?;
+            }
             for head in 0..self.cfg.n_heads {
                 let start = (position * self.cfg.n_heads + head) * self.cfg.head_dim;
                 device.rope(
@@ -1233,25 +1360,46 @@ impl Qwen3Moe {
         drop(k);
         drop(v);
 
-        let mut projected = zeroed_f32(dim, "attention projection scratch")?;
         {
-            let wo = self.load_bound(weights, &layer.wo, "attention output projection")?;
-            for position in 0..n_positions {
-                device
-                    .matvec(
-                        &mut projected,
-                        &attended[position * q_width..(position + 1) * q_width],
-                        &wo.weight(),
+            let tile = match streamed.as_ref() {
+                Some(run) => run.width(n_positions),
+                None => self.prefill_width(device, layer.wo.tensor.kind(), n_positions),
+            };
+            let len = checked_product(tile, dim, "attention projection tile")?;
+            let mut projected = zeroed_f32(len, "attention projection scratch")?;
+            let wo = if streamed.is_none() {
+                Some(self.load_bound(weights, &layer.wo, "attention output projection")?)
+            } else {
+                None
+            };
+            for first in (0..n_positions).step_by(tile) {
+                let count = tile.min(n_positions - first);
+                let end = first + count;
+                let projected = &mut projected[..count * dim];
+                let input = &attended[first * q_width..end * q_width];
+                if let Some(run) = &mut streamed {
+                    run.project(Matrix::Output, input, projected)
+                } else {
+                    project_tile(
+                        device,
+                        projected,
+                        input,
+                        &wo.as_ref().context("missing attention output")?.weight(),
+                        count,
                     )
-                    .context("projecting attention output")?;
-                let row = &mut hidden[position * dim..(position + 1) * dim];
-                device
-                    .add_in_place(row, &projected)
-                    .context("adding attention residual")?;
+                }
+                .context("projecting attention output")?;
+                for (row, result) in hidden[first * dim..end * dim]
+                    .chunks_exact_mut(dim)
+                    .zip(projected.chunks_exact(dim))
+                {
+                    device
+                        .add_in_place(row, result)
+                        .context("adding attention residual")?;
+                }
             }
         }
         drop(attended);
-        drop(projected);
 
         let ffn_norm = self.decode_bound(device, weights, &layer.ffn_norm, "FFN norm")?;
         let mut ffn_input = zeroed_f32(hidden_len, "normalised FFN input")?;
@@ -1267,32 +1415,70 @@ impl Qwen3Moe {
         drop(ffn_norm);
 
         let (ffn_output, experts, expert_weights, near_miss_experts) = match &layer.ffn {
+            FeedForward::Dense { .. } if streamed.as_ref().is_some_and(LayerRun::device_ffn) => {
+                // Keep both wide activations on the selected device. Only the
+                // down result crosses back for the host residual connection.
+                let mut output = zeroed_f32(hidden_len, "device FFN output")?;
+                streamed
+                    .as_mut()
+                    .context("missing streamed FFN layer")?
+                    .feed_forward(&ffn_input, &mut output)
+                    .context("executing device FFN")?;
+                (output, Vec::new(), Vec::new(), Vec::new())
+            }
             FeedForward::Dense { gate, up, down } => {
                 let mut output = zeroed_f32(hidden_len, "dense FFN output")?;
-                let mut gate_values = zeroed_f32(self.cfg.expert_ff, "dense gate scratch")?;
-                let mut up_values = zeroed_f32(self.cfg.expert_ff, "dense up scratch")?;
-                // Keep each full matrix resident across the position loop. A streaming
-                // source may satisfy `load_range` with real I/O, so loading here rather
-                // than per position is part of the execution contract for prefill.
-                let gate_weight = self.load_bound(weights, gate, "dense FFN gate")?;
-                let up_weight = self.load_bound(weights, up, "dense FFN up")?;
-                let down_weight = self.load_bound(weights, down, "dense FFN down")?;
-                for position in 0..n_positions {
-                    let input = &ffn_input[position * dim..(position + 1) * dim];
-                    device
-                        .matvec(&mut gate_values, input, &gate_weight.weight())
-                        .context("running dense FFN gate")?;
-                    device
-                        .matvec(&mut up_values, input, &up_weight.weight())
-                        .context("running dense FFN up projection")?;
-                    device.swiglu(&mut gate_values, &up_values, 0.0)?;
-                    device
-                        .matvec(
-                            &mut output[position * dim..(position + 1) * dim],
-                            &gate_values,
-                            &down_weight.weight(),
-                        )
-                        .context("running dense FFN down projection")?;
+                let ff = self.cfg.expert_ff;
+                let tile = match streamed.as_ref() {
+                    Some(run) => run.width(n_positions),
+                    None => [gate, up, down]
+                        .into_iter()
+                        .map(|bound| self.prefill_width(device, bound.tensor.kind(), n_positions))
+                        .min()
+                        .unwrap(),
+                };
+                let scratch = checked_product(tile, ff, "dense FFN tile")?;
+                let mut gate_values = zeroed_f32(scratch, "dense gate scratch")?;
+                let mut up_values = zeroed_f32(scratch, "dense up scratch")?;
+                // Only ordinary execution keeps a CPU cohort across prefill.
+                let cpu = if streamed.is_none() {
+                    Some((
+                        self.load_bound(weights, gate, "dense FFN gate")?,
+                        self.load_bound(weights, up, "dense FFN up")?,
+                        self.load_bound(weights, down, "dense FFN down")?,
+                    ))
+                } else {
+                    None
+                };
+                for first in (0..n_positions).step_by(tile) {
+                    let count = tile.min(n_positions - first);
+                    let end = first + count;
+                    let input = &ffn_input[first * dim..end * dim];
+                    let gate = &mut gate_values[..count * ff];
+                    let up = &mut up_values[..count * ff];
+                    if let Some(run) = &mut streamed {
+                        run.project(Matrix::Gate, input, gate)
+                            .context("streaming dense FFN gate")?;
+                        run.project(Matrix::Up, input, up)
+                            .context("streaming dense FFN up")?;
+                    } else {
+                        let (g, u, _) = cpu.as_ref().context("missing CPU FFN weights")?;
+                        project_tile(device, gate, input, &g.weight(), count)
+                            .context("running dense FFN gate")?;
+                        project_tile(device, up, input, &u.weight(), count)
+                            .context("running dense FFN up projection")?;
+                    }
+                    for (g, u) in gate.chunks_exact_mut(ff).zip(up.chunks_exact(ff)) {
+                        device.swiglu(g, u, 0.0)?;
+                    }
+                    let out = &mut output[first * dim..end * dim];
+                    if let Some(run) = &mut streamed {
+                        run.project(Matrix::Down, gate, out)
+                    } else {
+                        let (_, _, down) = cpu.as_ref().context("missing CPU FFN weights")?;
+                        project_tile(device, out, gate, &down.weight(), count)
+                    }
+                    .context("running dense FFN down projection")?;
                 }
                 (output, Vec::new(), Vec::new(), Vec::new())
             }
@@ -1310,8 +1496,8 @@ impl Qwen3Moe {
                     self.cfg.n_experts_used,
                     "selected expert routes",
                 )?;
-                let near_miss_per_position = NEAR_MISS_WINDOW
-                    .min(self.cfg.n_experts.saturating_sub(self.cfg.n_experts_used));
+                let near_miss_per_position =
+                    near_miss_count(self.cfg.n_experts, self.cfg.n_experts_used);
                 let near_miss_len = checked_product(
                     n_positions,
                     near_miss_per_position,
@@ -1419,6 +1605,7 @@ impl Qwen3Moe {
         weights: &dyn WeightSource,
         n_positions: usize,
         hidden: &[f32],
+        step: Option<StepControl<'_, '_>>,
     ) -> Result<Vec<f32>> {
         let hidden_len = checked_product(n_positions, self.cfg.dim, "final hidden state")?;
         if hidden.len() != hidden_len {
@@ -1427,7 +1614,8 @@ impl Qwen3Moe {
                 hidden.len()
             );
         }
-        self.prefetch_output(weights)?;
+        let external = step.as_ref().is_some_and(|s| s.head.is_some());
+        self.prefetch_output(weights, !external)?;
         let out_norm = self.decode_bound(device, weights, &self.out_norm, "output norm")?;
         let position = n_positions
             .checked_sub(1)
@@ -1446,6 +1634,18 @@ impl Qwen3Moe {
             )
             .context("applying final RMSNorm")?;
         drop(out_norm);
+        if let Some(StepControl {
+            head: Some(head),
+            poll,
+            ..
+        }) = step
+        {
+            // Keep this inside the cached chunk's rollback transaction. Never
+            // issue a default projection after a device failure or cancellation.
+            return head
+                .project(&normalised, poll)
+                .context("projecting prepared output head");
+        }
         let output = self.load_bound(weights, &self.output, "language-model head")?;
         let mut logits = zeroed_f32(self.cfg.vocab, "model logits")?;
         device
@@ -1454,9 +1654,17 @@ impl Qwen3Moe {
         Ok(logits)
     }
 
-    fn prefetch_embeddings(&self, source: &dyn WeightSource, tokens: &[u32]) -> Result<()> {
+    fn prefetch_embeddings(
+        &self,
+        source: &dyn WeightSource,
+        tokens: &[u32],
+        image: Option<&VisualPrompt<'_>>,
+    ) -> Result<()> {
         let mut requests = reserved_vec(tokens.len(), "embedding prefetch requests")?;
-        for &token in tokens {
+        for (position, &token) in tokens.iter().enumerate() {
+            if image.is_some_and(|span| span.contains(position)) {
+                continue;
+            }
             let row = usize::try_from(token).context("token ID does not fit usize")?;
             requests.push(self.row_request(&self.embed, row, "token embedding")?);
         }
@@ -1551,13 +1759,16 @@ impl Qwen3Moe {
             .context("submitting near-miss expert prefetch phase")
     }
 
-    fn prefetch_output(&self, source: &dyn WeightSource) -> Result<()> {
-        let requests = [
-            self.bound_request(&self.out_norm, "output norm")?,
-            self.bound_request(&self.output, "language-model head")?,
-        ];
+    fn prefetch_output(&self, source: &dyn WeightSource, include_head: bool) -> Result<()> {
+        let norm = self.bound_request(&self.out_norm, "output norm")?;
+        if !include_head {
+            return source
+                .prefetch_phase(&[norm])
+                .context("prefetching output norm");
+        }
+        let head = self.bound_request(&self.output, "language-model head")?;
         source
-            .prefetch_phase(&requests)
+            .prefetch_phase(&[norm, head])
             .context("submitting output-weight prefetch phase")
     }
 
@@ -1690,7 +1901,188 @@ impl Qwen3Moe {
     }
 }
 
+impl PreparedHead<'_> {
+    /// Development-only greedy text generation with a CPU transformer and
+    /// this explicitly prepared output head. The plan, model and body source
+    /// must use the same open GGUF. The device is reused for every projected
+    /// row and across requests. Each call owns a fresh, private CPU KV cache.
+    ///
+    /// Set `working_limit_bytes` using [the host forecast](crate::qwen3vl_head::HeadPlan::text_working_bytes).
+    /// Head preparation, backend and source cache budgets are separate. Supply the
+    /// tokenizer's EOS ID and any additional terminators in `stop_tokens`.
+    /// Matched stops are withheld. Cancellation or device failure aborts
+    /// generation without emitting the affected token or falling back.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_text_greedy_controlled(
+        &mut self,
+        model: &QwenModel,
+        weights: &dyn WeightSource,
+        prompt: &[u32],
+        max_new_tokens: usize,
+        stop_tokens: &[u32],
+        working_limit_bytes: u64,
+        mut control: impl FnMut() -> Result<()>,
+        mut emit_token: impl FnMut(u32) -> Result<()>,
+    ) -> Result<GenerateOutput> {
+        Qwen3Moe::with_prefetch_cleanup(weights, || {
+            let required = self
+                .plan()
+                .text_working_bytes(model, prompt.len(), max_new_tokens)?;
+            if required > working_limit_bytes {
+                bail!("CPU text generation needs {required} bytes, limit is {working_limit_bytes}");
+            }
+            model.validate_text_tokens(stop_tokens)?;
+            if stop_tokens
+                .iter()
+                .any(|&id| id as usize >= model.config().vocab())
+            {
+                bail!("text stop token is outside the vocabulary");
+            }
+            model.core.generate_greedy_inner(
+                &beholdd_backend::cpu::Cpu::new(),
+                weights,
+                prompt,
+                None,
+                max_new_tokens,
+                stop_tokens,
+                false,
+                Some(self),
+                None,
+                None,
+                &mut control,
+                &mut emit_token,
+            )
+        })
+    }
+}
+
+impl PreparedText<'_> {
+    /// Generate with all packed language matrices on the explicitly selected
+    /// device. Observe every full vocabulary row before emitting its chosen
+    /// token, including the row selecting a withheld stop. Neither callback
+    /// may retain borrowed buffers. A failed callback ends this sequence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_scores(
+        &mut self,
+        model: &QwenModel,
+        prompt: &[u32],
+        max_new_tokens: usize,
+        stop_tokens: &[u32],
+        working_limit_bytes: u64,
+        mut control: impl FnMut() -> Result<()>,
+        mut emit_token: impl FnMut(u32) -> Result<()>,
+        mut scores: impl FnMut(&[f32]) -> Result<()>,
+    ) -> Result<GenerateOutput> {
+        let source = self.body.source;
+        Qwen3Moe::with_prefetch_cleanup(source, || {
+            let needed = self
+                .body
+                .plan
+                .working_bytes(model, prompt.len(), max_new_tokens)?;
+            if needed > working_limit_bytes {
+                bail!("streamed generation needs {needed} bytes, limit is {working_limit_bytes}");
+            }
+            model.validate_text_tokens(stop_tokens)?;
+            if stop_tokens
+                .iter()
+                .any(|&id| id as usize >= model.config().vocab())
+            {
+                bail!("text stop token is outside the vocabulary");
+            }
+            model.core.generate_greedy_inner(
+                &beholdd_backend::cpu::Cpu::new(),
+                source,
+                prompt,
+                None,
+                max_new_tokens,
+                stop_tokens,
+                false,
+                Some(&mut self.head),
+                Some(&mut self.body),
+                Some(&mut scores),
+                &mut control,
+                &mut emit_token,
+            )
+        })
+    }
+}
+
 impl QwenModel {
+    pub(crate) fn validate_image_checkpoint(&self, id: beholdd_format::CheckpointId) -> Result<()> {
+        if self.architecture() != QwenArchitecture::Qwen3VlText || id != self.checkpoint_id() {
+            bail!("visual features require the paired Qwen3-VL language checkpoint");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn image_prompt<'a>(
+        &self,
+        prompt: &[u32],
+        features: &'a VisionFeatures,
+    ) -> Result<VisualPrompt<'a>> {
+        self.validate_image_checkpoint(features.text_checkpoint_id())?;
+        VisualPrompt::new(prompt, features, self.config().dim())
+    }
+
+    /// Capture all greedy token scores using one validated still image. The
+    /// prompt must contain a single delimited span with one pad per merged cell.
+    /// As with greedy_decode, this diagnostic API has no EOS policy.
+    pub fn greedy_decode_image(
+        &self,
+        device: &beholdd_backend::cpu::Cpu,
+        weights: &dyn WeightSource,
+        prompt: &[u32],
+        features: &VisionFeatures,
+        max_new_tokens: usize,
+    ) -> Result<DecodeOutput> {
+        Qwen3Moe::with_prefetch_cleanup(weights, || {
+            let image = self.image_prompt(prompt, features)?;
+            self.core.greedy_decode_inner(
+                device,
+                weights,
+                prompt,
+                Some(image),
+                max_new_tokens,
+                None,
+                None,
+                false,
+            )
+        })
+    }
+
+    /// Generate from one still. Only the validated image span consumes visual
+    /// features. Generated visual markers are refused before the callback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_image_greedy_controlled(
+        &self,
+        device: &beholdd_backend::cpu::Cpu,
+        weights: &dyn WeightSource,
+        prompt: &[u32],
+        features: &VisionFeatures,
+        max_new_tokens: usize,
+        stop_tokens: &[u32],
+        mut control: impl FnMut() -> Result<()>,
+        mut emit_token: impl FnMut(u32) -> Result<()>,
+    ) -> Result<GenerateOutput> {
+        Qwen3Moe::with_prefetch_cleanup(weights, || {
+            let image = self.image_prompt(prompt, features)?;
+            self.core.generate_greedy_inner(
+                device,
+                weights,
+                prompt,
+                Some(image),
+                max_new_tokens,
+                stop_tokens,
+                false,
+                None,
+                None,
+                None,
+                &mut control,
+                &mut emit_token,
+            )
+        })
+    }
+
     /// Check every bound tensor against a device before executing arithmetic.
     pub fn validate_device(&self, device: &dyn Device) -> Result<()> {
         self.core.validate_device(device)
@@ -1819,7 +2211,7 @@ fn copy_slice<T: Copy>(values: &[T], label: &str) -> Result<Vec<T>> {
     Ok(copy)
 }
 
-fn greedy_token(logits: &[f32]) -> Result<u32> {
+pub(crate) fn greedy_token(logits: &[f32]) -> Result<u32> {
     let (&first, rest) = logits
         .split_first()
         .context("cannot select a token from empty logits")?;
@@ -1841,7 +2233,7 @@ fn greedy_token(logits: &[f32]) -> Result<u32> {
     u32::try_from(best_index).context("selected token ID does not fit u32")
 }
 
-fn rope_frequencies(theta: f64, dim: usize) -> Result<Vec<f64>> {
+pub(crate) fn rope_frequencies(theta: f64, dim: usize) -> Result<Vec<f64>> {
     let half = dim / 2;
     let mut frequencies = reserved_vec(half, "RoPE frequencies")?;
     for index in 0..half {
@@ -1850,7 +2242,12 @@ fn rope_frequencies(theta: f64, dim: usize) -> Result<Vec<f64>> {
     Ok(frequencies)
 }
 
-fn rope_at(frequencies: &[f64], position: usize, cos: &mut [f32], sin: &mut [f32]) -> Result<()> {
+pub(crate) fn rope_at(
+    frequencies: &[f64],
+    position: usize,
+    cos: &mut [f32],
+    sin: &mut [f32],
+) -> Result<()> {
     if cos.len() != frequencies.len() || sin.len() != frequencies.len() {
         bail!(
             "RoPE table shape mismatch: {} frequencies, {} cosine values, {} sine values",
@@ -1872,6 +2269,10 @@ fn rope_at(frequencies: &[f64], position: usize, cos: &mut [f32], sin: &mut [f32
 /// renormalised, only how much of the router's own already-computed sort is kept instead
 /// of discarded at the cutoff.
 const NEAR_MISS_WINDOW: usize = 8;
+
+pub(super) fn near_miss_count(n_experts: usize, top_k: usize) -> usize {
+    NEAR_MISS_WINDOW.min(n_experts.saturating_sub(top_k))
+}
 
 /// Near-miss prefetch is only submitted for the last this-many layers of the model, not
 /// every layer. Probe constant, see the comment at its call site in `forward_layer_at`.
@@ -1904,7 +2305,7 @@ fn stable_top_k(probabilities: &[f32], k: usize) -> Result<(Vec<usize>, Vec<f32>
             .total_cmp(&probabilities[*left])
             .then_with(|| left.cmp(right))
     });
-    let near_miss_len = NEAR_MISS_WINDOW.min(indices.len().saturating_sub(k));
+    let near_miss_len = near_miss_count(indices.len(), k);
     let near_miss = indices[k..k + near_miss_len].to_vec();
     indices.truncate(k);
     let sum: f64 = indices
@@ -2054,13 +2455,14 @@ mod tests {
         }
     }
 
-    struct BlockingCpu {
+    struct ProbeCpu {
         inner: Cpu,
         gate: Arc<OverlapGate>,
         blocked_first_dequantize: AtomicBool,
+        batches: Mutex<Vec<usize>>,
     }
 
-    impl Device for BlockingCpu {
+    impl Device for ProbeCpu {
         fn name(&self) -> &'static str {
             self.inner.name()
         }
@@ -2078,6 +2480,23 @@ mod tests {
 
         fn matvec(&self, y: &mut [f32], x: &[f32], weight: &Weight<'_>) -> Result<(), DeviceError> {
             self.inner.matvec(y, x, weight)
+        }
+
+        // Advertise batch support for the tiny f32 fixture so that the
+        // model's scheduling can be exercised without a large packed GGUF.
+        fn matvec_batch_width(&self, _kind: GgmlType) -> usize {
+            beholdd_backend::MAX_MATVEC_BATCH
+        }
+
+        fn matvec_batch(
+            &self,
+            y: &mut [f32],
+            x: &[f32],
+            weight: &Weight<'_>,
+            count: usize,
+        ) -> Result<(), DeviceError> {
+            self.batches.lock().unwrap().push(count);
+            self.inner.matvec_batch(y, x, weight, count)
         }
 
         fn matvec_add(
@@ -2510,10 +2929,19 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the local 0.6B dense Qwen3 Q8_0 checkpoint"]
+    #[ignore = "requires BEHOLDD_QWEN3_DENSE_MODEL pointing to Qwen3-0.6B-Q8_0.gguf"]
     fn real_dense_qwen3_binds_and_has_a_stable_coherent_decode() -> Result<()> {
-        const MODEL: &str = "/home/nathan/Desktop/exec-extra/exairt/local/huggingface/hub/models--unsloth--Qwen3-0.6B-GGUF/snapshots/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q8_0.gguf";
-        let checkpoint = Gguf::open(MODEL)?;
+        let model_path = std::path::PathBuf::from(
+            std::env::var_os("BEHOLDD_QWEN3_DENSE_MODEL")
+                .context("set BEHOLDD_QWEN3_DENSE_MODEL to the Qwen3-0.6B-Q8_0.gguf checkpoint")?,
+        );
+        if !model_path.is_file() {
+            bail!(
+                "BEHOLDD_QWEN3_DENSE_MODEL is not a checkpoint file: {}",
+                model_path.display()
+            );
+        }
+        let checkpoint = Gguf::open(&model_path)?;
         let tokenizer = crate::Qwen2Tokenizer::from_gguf(&checkpoint)?;
         let model = QwenModel::load(&checkpoint)?;
         let device = Cpu::new();
@@ -2707,10 +3135,11 @@ mod tests {
             .with_prefetch(32, 2, 1)
             .unwrap();
         let source = Arc::new(StreamingSource::new(reader.clone(), config).unwrap());
-        let device = BlockingCpu {
+        let device = ProbeCpu {
             inner: Cpu::new(),
             gate: gate.clone(),
             blocked_first_dequantize: AtomicBool::new(false),
+            batches: Mutex::default(),
         };
         let _release = ReleaseBackendOnDrop(gate.clone());
         let running_model = model.clone();
@@ -3164,6 +3593,45 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_after_projection_prevents_delivery_and_stop_success() {
+        let dir = tempdir("generation-post-projection");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint_layers(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let model = Qwen3Moe::load(&checkpoint).unwrap();
+        let all_tokens = (0..model.cfg.vocab as u32).collect::<Vec<_>>();
+        for stops in [&[][..], all_tokens.as_slice()] {
+            let source = RecordingSource::new(&checkpoint, None);
+            let mut polls = 0;
+            let error = model
+                .generate_greedy_controlled(
+                    &Cpu::new(),
+                    &source,
+                    &[0, 1],
+                    1,
+                    stops,
+                    false,
+                    || {
+                        polls += 1;
+                        // Prefill, each layer, then before and after projection.
+                        if polls == model.layers.len() + 3 {
+                            bail!("late cancellation");
+                        }
+                        Ok(())
+                    },
+                    |_| panic!("token escaped after cancellation"),
+                )
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("late cancellation"),
+                "{error:#}"
+            );
+            assert_eq!(source.cancellations.load(Ordering::Relaxed), 1);
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn incremental_generation_control_cancels_between_prefill_layers_without_text() {
         let dir = tempdir("generation-control-cancellation");
         let path = dir.join("tiny-qwen3moe.gguf");
@@ -3451,6 +3919,76 @@ mod tests {
     }
 
     #[test]
+    fn vl_cached_prefill_matches_scalar_through_partial_tiles_and_single_token_decode() {
+        let dir = tempdir("vl-prefill-remainder");
+        let path = dir.join("tiny-qwen3.gguf");
+        write_tiny_dense_checkpoint(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let mut model = QwenModel::load(&checkpoint).unwrap().core;
+        let source = ResidentSource::new(&checkpoint);
+        let probe = ProbeCpu {
+            inner: Cpu::new(),
+            gate: Arc::default(),
+            blocked_first_dequantize: AtomicBool::new(true),
+            batches: Mutex::default(),
+        };
+        let tokens = [0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 1];
+        for count in [9, 11] {
+            model.architecture = QwenArchitecture::Qwen3;
+            let scalar = model
+                .greedy_decode(&probe, &source, &tokens[..count], 3, false)
+                .unwrap();
+            assert!(probe.batches.lock().unwrap().is_empty());
+            model.architecture = QwenArchitecture::Qwen3VlText;
+            let batched = model
+                .greedy_decode(&probe, &source, &tokens[..count], 3, false)
+                .unwrap();
+            assert_eq!(scalar, batched);
+            // Q/K/V, attention output, gate/up/down per layer. A one-row
+            // remainder and later generation steps always use matvec.
+            let mut widths = std::mem::take(&mut *probe.batches.lock().unwrap());
+            widths.sort_unstable();
+            let mut expected = vec![8; 7 * model.layers.len()];
+            if count == 11 {
+                expected.splice(..0, vec![3; 7 * model.layers.len()]);
+            }
+            assert_eq!(widths, expected);
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn only_vl_prefill_uses_bounded_projection_and_dense_ffn_tiles() {
+        let dir = tempdir("vl-prefill-tile");
+        let path = dir.join("tiny-qwen3.gguf");
+        write_tiny_dense_checkpoint(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let mut model = QwenModel::load(&checkpoint).unwrap().core;
+        let cpu = Cpu::new();
+        // Keep the tiny geometry fixed and vary only the architecture for
+        // scheduling and memory planning. No VL checkpoint is needed here.
+        for positions in [1, 2, 7, 8, 9, 16] {
+            model.architecture = QwenArchitecture::Qwen3;
+            assert_eq!(model.prefill_width(&cpu, GgmlType(14), positions), 1);
+            let plain = model.greedy_decode_buffer_bytes(positions, 1).unwrap();
+
+            model.architecture = QwenArchitecture::Qwen3VlText;
+            let tile = positions.min(beholdd_backend::MAX_MATVEC_BATCH);
+            assert_eq!(model.prefill_width(&cpu, GgmlType(14), positions), tile);
+            assert_eq!(model.prefill_width(&cpu, GgmlType(0), positions), 1);
+            let vl = model.greedy_decode_buffer_bytes(positions, 1).unwrap();
+            let extra = (tile - 1) * (model.cfg.dim + 2 * model.cfg.expert_ff) * 4;
+            let sums = if tile > 1 {
+                Cpu::BATCH_ACCUMULATOR_BYTES
+            } else {
+                0
+            };
+            assert_eq!(vl - plain, extra as u64 + sums);
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn decode_buffer_bound_grows_with_context_and_refuses_impossible_runs() {
         let dir = tempdir("decode-memory");
         let path = dir.join("tiny-qwen3moe.gguf");
@@ -3466,6 +4004,40 @@ mod tests {
         assert!(model
             .greedy_decode_buffer_bytes(1, model.cfg.context + 1)
             .is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn decode_and_generation_budget_near_miss_ids_for_the_chunk_and_one_row() {
+        let dir = tempdir("near-miss-memory");
+        let path = dir.join("tiny-qwen3moe.gguf");
+        write_tiny_checkpoint_layers(&path, true, 2);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let mut model = Qwen3Moe::load(&checkpoint).unwrap();
+
+        // Vary only the router width for planning. Selecting every expert gives
+        // a baseline with no near misses and the same selected-ID storage.
+        let top_k = model.cfg.n_experts_used;
+        let id_bytes = std::mem::size_of::<usize>();
+        for chunk in [1, 4] {
+            model.cfg.n_experts = top_k;
+            let decode = model.greedy_decode_buffer_bytes(chunk, 1).unwrap();
+            let generate = model.greedy_generate_buffer_bytes(chunk, 1).unwrap();
+            for (extra, kept) in [(1, 1), (NEAR_MISS_WINDOW + 2, NEAR_MISS_WINDOW)] {
+                model.cfg.n_experts = top_k + extra;
+                let router = extra * (chunk * std::mem::size_of::<f32>() + id_bytes);
+                let near_misses = (chunk + 1) * kept * id_bytes;
+                let growth = (router + near_misses) as u64;
+                assert_eq!(
+                    model.greedy_decode_buffer_bytes(chunk, 1).unwrap(),
+                    decode + growth
+                );
+                assert_eq!(
+                    model.greedy_generate_buffer_bytes(chunk, 1).unwrap(),
+                    generate + growth
+                );
+            }
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 

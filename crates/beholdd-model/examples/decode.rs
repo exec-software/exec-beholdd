@@ -198,10 +198,7 @@ fn main() -> Result<()> {
     model.validate_device(&device)?;
     let weight_memory = model.weight_memory()?;
     let decode_buffer_bytes = model.greedy_decode_buffer_bytes(prompt.len(), max_new_tokens)?;
-    let cpu_scratch_bytes = weight_memory
-        .largest_matvec_elements()
-        .checked_mul(std::mem::size_of::<f32>() as u64)
-        .context("CPU dequantized-weight scratch bytes overflow")?;
+    let cpu_scratch_bytes = Cpu::MATVEC_SCRATCH_BYTES;
     let streaming_weight_bytes = weight_memory.largest_request_bytes();
     let runtime_headroom_bytes = runtime_headroom_bytes.unwrap_or(DEFAULT_RUNTIME_HEADROOM_BYTES);
     let always_resident_bytes = runtime_headroom_bytes

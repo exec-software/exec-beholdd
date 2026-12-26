@@ -25,11 +25,24 @@ import urllib.request
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
+CONTAINER_SOURCE = Path('/source')
 MEMORY = 3 * 1024**3
 RESERVE = 8 * 1024**3
 PIDS = 1152
 TIMEOUT = 900
 FEATURES = 'beholdd-cli/hag-openmythos,beholdd-memory/test-fault-injection'
+# The Linux x86_64 executables and HAG shared library use the GNU system
+# runtime. Inspect loader entries, never arbitrary strings in checkpoint code.
+SYSTEM_LIBRARIES = frozenset({
+    'ld-linux-x86-64.so.2', 'libc.so.6', 'libdl.so.2', 'libgcc_s.so.1',
+    'libm.so.6', 'libpthread.so.0', 'librt.so.1', 'libutil.so.1',
+})
+INFERENCE_BINDING = re.compile(
+    r'^(?:llama$|(?:(?:lib)?(?:llama[-_.]?cpp|ggml)|libllama|llama[-_](?:sys|rs))(?:[-_\d]|$))',
+    re.IGNORECASE,
+)
+# Exact comment block through the last line of the MIT notice, including LF.
+IQ_NOTICE_SHA256 = '3e02d9939fb077b70addc6d15345193f6b666d45fcc5f89003dce318e74adbc8'
 HAG_UPSTREAM_SOURCES = ('src/linux/probe_packets.rs', 'src/linux/compute/packets.rs',
                         'src/linux/uapi.rs', 'src/linux/submission_uapi.rs')
 REMAP = '\x1f'.join('--remap-path-prefix=' + item for item in (
@@ -91,17 +104,58 @@ def verify_binary(path, versions):
     return required
 
 
+def linked_libraries(path):
+    """Audit direct dynamic dependencies without loading the artifact."""
+    dynamic = subprocess.check_output(['readelf', '--dynamic', '--wide', str(path)],
+                                      text=True, env={**os.environ, 'LC_ALL': 'C'})
+    needed = []
+    for line in dynamic.splitlines():
+        if re.search(r'\((RPATH|RUNPATH|FILTER|AUXILIARY|AUDIT|DEPAUDIT)\)', line):
+            raise ValueError(f'unexpected loader directive: {line.strip()}')
+        if '(NEEDED)' in line:
+            match = re.search(r'\(NEEDED\)\s+Shared library: \[([^\]]+)\]\s*$', line)
+            if not match or match[1] not in SYSTEM_LIBRARIES:
+                raise ValueError(f'unexpected dynamic dependency: {line.strip()}')
+            needed.append(match[1])
+    if 'libc.so.6' not in needed:
+        raise ValueError('missing Linux dynamic dependency evidence')
+    return sorted(needed)
+
+
+def verify_standalone_imports(path):
+    """Reject process launchers left in a native CLI, including absolute-path workers."""
+    table = subprocess.check_output(['readelf', '--dyn-syms', '--wide', str(path)],
+                                    text=True, env={**os.environ, 'LC_ALL': 'C'})
+    imports = set()
+    for line in table.splitlines():
+        fields = line.split()
+        if len(fields) >= 8 and fields[6] == 'UND':
+            imports.add(fields[7].partition('@')[0])
+    if '__libc_start_main' not in imports:
+        raise ValueError('missing dynamic import evidence for standalone CLI')
+    launchers = imports.intersection({
+        'execv', 'execve', 'execveat', 'execvp', 'execvpe', 'execl', 'execle', 'execlp',
+        'fexecve', 'fork', 'vfork', 'posix_spawn', 'posix_spawnp', 'popen', 'system',
+    })
+    if launchers:
+        raise ValueError(f'unexpected process launch imports: {sorted(launchers)}')
+
+
 def smoke(path):
     """Exercise the actual packaged executable without registering a model."""
     with tempfile.TemporaryDirectory() as temporary:
         config = Path(temporary) / 'empty.yaml'
         config.write_text('models: []\nruntime_headroom_bytes: 16777216\n')
+        empty = Path(temporary) / 'empty-bin'
+        empty.mkdir()
         with socket.socket() as probe:
             probe.bind(('127.0.0.1', 0))
             port = probe.getsockname()[1]
         with (Path(temporary) / 'server.log').open('w+') as log:
-            process = subprocess.Popen([str(path), 'serve', '--config', str(config),
+            process = subprocess.Popen([str(path.resolve()), 'serve', '--config', str(config),
                                         '--host', '127.0.0.1', '--port', str(port)],
+                                       cwd=temporary, env={'HOME': temporary, 'BEHOLDD_HOME': temporary,
+                                                           'PATH': str(empty)},
                                        stdout=log, stderr=log)
             try:
                 deadline = time.monotonic() + 10
@@ -135,8 +189,8 @@ def smoke(path):
                 raise ValueError('server smoke did not shut down cleanly')
 
 
-def license_inventory(metadata, output):
-    """Retain normal/build dependency notices for the exact CLI feature graph."""
+def release_packages(metadata):
+    """Inspect actual package identities through normal/build edges, excluding dev fixtures."""
     packages = {package['id']: package for package in metadata['packages']}
     nodes = {node['id']: node for node in metadata['resolve']['nodes']}
     pending = [metadata['resolve']['root']]
@@ -148,11 +202,39 @@ def license_inventory(metadata, output):
         visited.add(identifier)
         pending.extend(dep['pkg'] for dep in nodes[identifier]['deps']
                        if any(kind['kind'] in (None, 'build') for kind in dep['dep_kinds']))
-    records = []
+    selected = []
     for identifier in sorted(visited):
         package = packages[identifier]
+        if (package.get('name', '').startswith('beholdd-')
+                and 'managed-workers' in nodes[identifier].get('features', [])):
+            raise ValueError(f'managed workers in standalone release graph: {package["name"]}')
+        for name in (package.get('name'), package.get('links')):
+            if name and INFERENCE_BINDING.match(name):
+                raise ValueError(f'external inference dependency in release graph: {name}')
+        selected.append((package, nodes[identifier]))
+    return selected
+
+
+def collect_iq_notice(directory, target):
+    """Carry the complete attribution for the IQ tables into each CLI distribution."""
+    source = directory / 'src/iquant_tables.rs'
+    if source.is_symlink() or not source.is_file() or not source.resolve().is_relative_to(directory.resolve()):
+        raise ValueError('missing or invalid IQ table source')
+    header = source.read_bytes().partition(b'\n\n')[0] + b'\n'
+    if hashlib.sha256(header).hexdigest() != IQ_NOTICE_SHA256:
+        raise ValueError('IQ table provenance or MIT license changed; review the complete notice')
+    destination = target / 'IQ-TABLES-MIT.txt'
+    destination.write_bytes(b''.join(line[2:].removeprefix(b' ') for line in header.splitlines(keepends=True)))
+    return {'file': f'{target.name}/{destination.name}', 'sha256': digest(destination),
+            'license': 'MIT', 'source': 'crates/beholdd-kernel/src/iquant_tables.rs'}
+
+
+def license_inventory(metadata, output):
+    """Retain normal/build dependency notices for the exact component feature graph."""
+    records = []
+    for package, node in release_packages(metadata):
         directory = Path(package['manifest_path']).parent
-        if not (directory.is_relative_to('/source') or directory.is_relative_to('/work/cargo/registry/src')):
+        if not (directory.is_relative_to(CONTAINER_SOURCE) or directory.is_relative_to('/work/cargo/registry/src')):
             raise ValueError('dependency source is outside the reviewed source/registry roots')
         files = sorted(path for path in directory.iterdir()
                        if path.is_file() and re.match(r'^(LICENSE|LICENCE|COPYING|NOTICE|UNLICENSE)', path.name, re.I))
@@ -165,8 +247,8 @@ def license_inventory(metadata, output):
                 raise ValueError('declared dependency license escapes its package')
             if declared not in files:
                 files.append(declared)
-        if not files and package['source'] is None and directory.is_relative_to('/source/crates'):
-            files = [Path('/source/LICENSE')]
+        if not files and package['source'] is None and directory.is_relative_to(CONTAINER_SOURCE / 'crates'):
+            files = [CONTAINER_SOURCE / 'LICENSE']
         if not files or not package.get('license'):
             raise ValueError(f'missing license text or SPDX declaration for {package["name"]}')
         relative = f'{package["name"]}-{package["version"]}'
@@ -181,8 +263,10 @@ def license_inventory(metadata, output):
                 raise ValueError('duplicate license filename')
             shutil.copyfile(source, destination)
             notices.append({'file': f'{relative}/{source.name}', 'sha256': digest(destination)})
+        if package['name'] == 'beholdd-kernel' and package['source'] is None:
+            notices.append(collect_iq_notice(directory, target))
         records.append({'name': package['name'], 'version': package['version'],
-                        'license': package['license'], 'features': nodes[identifier]['features'],
+                        'license': package['license'], 'features': node['features'],
                         'source': package['source'] or 'workspace', 'notices': notices})
     (output / 'inventory.json').write_text(json.dumps(records, indent=2) + '\n')
 
@@ -309,7 +393,8 @@ def inside(arguments):
         binary.chmod(0o755)
         versions = subprocess.check_output(['readelf', '--version-info', '--wide', str(binary)], text=True)
         required = verify_binary(binary, versions)
-        smoke(binary)
+        needed = linked_libraries(binary)
+        verify_standalone_imports(binary)
         command = ['cargo', 'metadata', '--locked', '--offline', '--format-version', '1',
                    '--filter-platform', 'x86_64-unknown-linux-gnu', '--manifest-path',
                    '/source/crates/beholdd-cli/Cargo.toml', '--no-default-features']
@@ -319,6 +404,7 @@ def inside(arguments):
         licenses = output / 'licenses'
         licenses.mkdir()
         license_inventory(metadata, licenses)
+        smoke(binary)
         shutil.copytree('/work/rust-runtime-notices', licenses / 'rust-standard-library')
         (licenses / 'chat-templates').mkdir()
         shutil.copyfile('/source/crates/beholdd-server/src/templates/README.md', licenses / 'chat-templates/README.md')
@@ -327,7 +413,9 @@ def inside(arguments):
             collect_hag_upstream(Path('/source/vendor/exec-hag'), licenses / 'hag-upstream')
         receipt = {'cargoFeatures': ['hag-native'] if component == 'hag' else [],
                    'binary': {'path': f'{component}/bin/beholdd', 'sha256': digest(binary), 'bytes': binary.stat().st_size},
-                   'requiredGlibcVersions': required, 'emptyRegistryHttpSmoke': 'passed'}
+                   'requiredGlibcVersions': required, 'neededLibraries': needed,
+                   'managedWorkers': False, 'processLaunchImportCheck': 'passed',
+                   'emptyRegistryHttpSmoke': 'passed'}
         (output / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
     elif action == 'hag-library':
         source = Path('/source/vendor/exec-hag')
@@ -352,6 +440,7 @@ def inside(arguments):
             shutil.copyfile(source / name, output / name)
         versions = subprocess.check_output(['readelf', '--version-info', '--wide', str(output / 'lib/libexec_hag.so')], text=True)
         required = verify_binary(output / 'lib/libexec_hag.so', versions)
+        needed = linked_libraries(output / 'lib/libexec_hag.so')
         with tempfile.TemporaryDirectory() as temporary:
             code = Path(temporary) / 'smoke.c'
             code.write_text('#include "exec_hag.h"\n#include <string.h>\nint main(void) {\n'
@@ -375,7 +464,8 @@ def inside(arguments):
         receipt = {'source': provenance['source'], 'version': (source / 'VERSION').read_text().strip(),
                    'cargoFeatures': ['capi'], 'cargoLockSha256': digest(source / 'Cargo.lock'),
                    'files': files, 'headerSha256': digest(output / 'include/exec_hag.h'),
-                   'requiredGlibcVersions': required, 'cDynamicAndStaticLinkSmoke': 'passed',
+                   'requiredGlibcVersions': required, 'neededLibraries': needed,
+                   'cDynamicAndStaticLinkSmoke': 'passed',
                    'scope': 'No GPU device opened; library calls in smoke query constants only.'}
         (output / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
     else:
@@ -484,8 +574,11 @@ def main():
                                       '--manifest-path', '/source/vendor/exec-hag/Cargo.toml'], network=True)
     builder.stage('rust-tests', ['run', 'cargo', 'test', '--workspace', '--locked', '--offline'])
     builder.stage('feature-tests', ['run', 'cargo', 'test', '--workspace', '--locked', '--offline', '--features', FEATURES])
+    builder.stage('standalone-tests', ['run', 'cargo', 'test', '--workspace', '--locked', '--offline',
+                                         '--no-default-features', '--features', 'beholdd-cli/hag-native'])
     for component in ['cpu', 'hag']:
-        command = ['run', 'cargo', 'build', '--release', '--locked', '--offline', '-p', 'beholdd-cli']
+        command = ['run', 'cargo', 'build', '--release', '--locked', '--offline', '-p', 'beholdd-cli',
+                   '--no-default-features']
         if component == 'hag':
             command += ['--features', 'hag-native']
         builder.stage('build-' + component, command)
@@ -498,7 +591,8 @@ def main():
     bundle = work / 'work/bundle'
     shutil.copytree(builder.source / 'docs', bundle / 'docs')
     for name in ['README.md', 'LICENSE', 'Cargo.lock', 'VERSION', 'config.example.yaml',
-                 'config.dev.example.yaml', 'config.hag.example.yaml']:
+                 'config.dev.example.yaml', 'config.embedding.example.yaml',
+                 'config.qwen3vl-text.example.yaml', 'config.demiurge.example.yaml', 'config.hag.example.yaml']:
         shutil.copyfile(builder.source / name, bundle / name)
     records = {str(path.relative_to(builder.source)): {'sha256': digest(path), 'bytes': path.stat().st_size,
                'executable': bool(path.stat().st_mode & 0o111)} for path in sorted(builder.source.rglob('*')) if path.is_file()}

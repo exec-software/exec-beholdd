@@ -104,31 +104,39 @@ eight-token decode. An independent f64 transcription agrees with beholdd's first
 top three logits/order. llama.cpp's activation-requantized Q8_0 CPU path selects a
 different first token; this is recorded as numerically different quantized execution,
 not an architecture failure, and this extension makes no llama-identical token claim.
-`qwen3next`, `qwen35`, and `qwen35moe` remain rejected. See
+The dense profile rejects `qwen3next`, `qwen35` and `qwen35moe`. See
 [`docs/research/native-qwen3-dense.md`](docs/research/native-qwen3-dense.md).
 
-### Next native architecture — `nemotron_h_moe` — OPEN
+### Experimental text profiles — OPEN
 
-NVIDIA Nemotron 3 Super 120B A12B is the next native architecture target. It is not a
-Qwen alias and is not supported today: its 88-block GGUF interleaves 40 recurrent SSM
-blocks, 8 full-attention blocks, and 40 latent-MoE blocks with 512 experts, top-22 routing,
-and a separate shared expert. The strict dispatcher must continue to reject
-`nemotron_h_moe` until the staged gates pass.
+The [six opt-in CPU entries](docs/serving.md#experimental-text-profiles) cover
+the two Phi-4 14B exports, Phi-4 Mini, Nemotron 3 Nano 4B, Qwen3.6-35B-A3B
+and both pinned quantizations of Qwen3-Coder-Next. Each needs independent
+tokenizer and score comparisons and a [serving lifecycle check](docs/development.md#experimental-text-qualification).
+Check Mini on both sides of the LongRoPE transition and Coder-Next on both
+shard layouts. These profiles do not change the default registry.
+
+### Nemotron 3 Super qualification — OPEN
+
+The [offline CPU graph](docs/research/native-nemotron-super.md) binds and
+composes 88 blocks for NVIDIA Nemotron 3 Super 120B A12B. It interleaves 40
+recurrent SSM blocks, eight full-attention blocks and 40 latent-MoE blocks
+with 512 experts, top-22 routing and a separate shared expert. The serving
+dispatcher continues to reject `nemotron_h_moe` until the staged gates pass.
 
 The parity fixture is the three-shard Q4_K_M conversion from
 `lmstudio-community/NVIDIA-Nemotron-3-Super-120B-A12B-GGUF`, pinned at revision
 `16410500b9bdc62081c34cc2dff52471e001f970` and totaling `86,051,079,584` bytes. Its
-current copy is on a read-only CIFS weights share; that is a source to stage and hash, not
-a reason to bypass beholdd's unsafe-storage refusal. The implementation order is:
+current copy is on a read-only CIFS weights share. Stage it on local solid-state
+storage with enough capacity for all three files before using the verifier.
 
-1. verify all three pinned shard hashes after staging to local solid-state storage;
-2. add a strict, separate metadata/tensor binder with adversarial refusal tests;
-3. gate SSM, sparse full-attention, and latent/shared MoE sublayers independently;
-4. compose mixed-block prefill/decode with explicit SSM and KV-state ownership;
-5. compare captured states, complete logits, and greedy tokens against a pinned oracle;
-6. qualify resident/streaming execution and the existing embedded/HTTP/SSE surface.
+1. Verify all three pinned shard hashes on local storage.
+2. Exercise the strict binder on real and malformed layouts.
+3. Check SSM, sparse full-attention and latent/shared MoE sublayers independently.
+4. Compare mixed-block prefill and cached decode with fresh prefixes.
+5. Compare captured states, routed IDs, complete logits and greedy tokens against a pinned oracle.
+6. Qualify resident and streaming execution, then the embedded, HTTP and SSE surfaces.
 
-No implemented-architecture list or model capability changes before those gates pass.
 Exact Q4_K_M, historical Q8_0, upstream BF16, architecture, and license provenance is in
 [`docs/research/native-nemotron-h-moe.md`](docs/research/native-nemotron-h-moe.md).
 
@@ -414,21 +422,36 @@ open, and gets the same tokens as the server.
 
 ### Native multimodal follow-up — OPEN
 
-The model-list contract now reports explicit, binding-derived per-model compatibility and
-capabilities. A lazy configured path is `unverified` with no capabilities; only a model
-successfully bound and published by the runtime reports `"completion"`. The current
-capability type is deliberately completion-only. OpenAI text content parts are normalized
-before prompt rendering; `image_url` is recognized and rejected with a stable unsupported-
-content error. This is protocol groundwork, not native vision support.
+A lazy model advertises no capabilities. The [paired CPU route](docs/serving.md#image-chat)
+loads both GGUF files and validates the memory plan before publishing completion
+and vision. An unpaired text model still rejects images. HTTP accepts one inline
+PNG or JPEG. The [offline command](docs/serving.md#offline-image-questions)
+also accepts local BMP and PPM. The [8B comparison](docs/development.md#qwen3-vl-image-conditioned-decoding)
+checks two generated tokens against independent full-prefix passes.
 
-Removing Antimatter's working llama.cpp vision path requires native `qwen35moe` text
-parity, its hybrid Gated DeltaNet/full-attention execution, the separate 27-layer vision
-encoder and Qwen3-VL merger, matching preprocessing and multimodal RoPE/injection,
-structured media requests, two-file fit accounting, bounded HTTP image inputs, and
-end-to-end parity/product gates. The exact prerequisites and decision line are in the
-[native Qwen3.6 vision replacement plan](docs/research/native-qwen36-vision.md). Until
-those gates pass, beholdd must not advertise `"vision"` and the compatibility path must
-remain available.
+The experimental Qwen3.6 path combines a 40-layer hybrid decoder with its
+own BF16 projector. [Product replacement](docs/research/native-qwen36-vision.md)
+still needs independent reference and end-to-end evidence for that exact pair
+before changing Antimatter. The [GPU migration](docs/qwen3vl-hag-coverage.md)
+covers the isolated head and a streamed schedule for all 254 packed
+language matrices, with one-, two- and four-token prefill chunks.
+The optional device FFN keeps intermediate activations on the queue
+and uses status-only finite checks. The resident text schedule adds
+device attention, KV, residuals, normalization and rotary transforms.
+The [single-image development path](docs/qwen3vl-hag-coverage.md#single-image-hag-path)
+runs the 27-block F16 encoder and all four mergers. The
+[unified queue](docs/qwen3vl-hag-coverage.md#unified-image-queue) keeps
+these outputs on the device through decoding. The split path still reads
+them back for comparison. The [packed weight cache](docs/qwen3vl-hag-coverage.md#packed-weight-cache)
+can retain a fixed prefix of the decoder projections and output head.
+The host streams the remaining tiles and reads score rows for sampling.
+The [row batching option](docs/qwen3vl-hag-coverage.md#sharing-fences-across-independent-rows)
+groups independent prefill and encoder projections in one HAG command
+buffer. Compare its fence counts, scores and latency against the serial
+schedule on the same device before considering a default change.
+Numerical and hardware qualification, weight-placement benchmarks, wide-grid
+performance measurements and serving integration remain open.
+Qwen3-VL serving stays on CPU.
 
 ---
 

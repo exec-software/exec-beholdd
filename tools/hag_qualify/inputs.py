@@ -60,7 +60,7 @@ def profile_contract(profile='list-c128', stream_client='python-http', *, runtim
     contract = {
         **spec,
         'stream_client': stream_client,
-        'status': 'approved_before_execution',
+        'status': 'approved_before_execution', 'require_model_execution_backend': True,
         'scope': (('CPU/HAG output parity and EOS for the declared finite fixtures; '
                    'semantic outcomes are recorded without semantic-quality qualification. '
                    'Descriptive integer-list request timing.')

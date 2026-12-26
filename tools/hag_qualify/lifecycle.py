@@ -6,7 +6,7 @@ length responses deliberately do not pass through complete-answer validators.
 import base64
 import re
 
-from gate_common import (read_json, regular_reader, strict_json, digest, approved_contract,
+from gate_common import (require_model_backend, read_json, regular_reader, strict_json, digest, approved_contract,
                          EXPECTED_LIMITS, STOP_CGROUP_BYTES, clean_memory, require_process_headroom,
                          private_cgroup_attestation)
 from profiles import LIFECYCLE_PROFILE, profile_spec, _typed_equal
@@ -183,11 +183,12 @@ def stream_artifact(root, stem, reference, cancel=False):
     return state
 
 
-def model_artifact(root, stem, loaded, backend):
+def model_artifact(root, stem, loaded, backend, *, live=False):
     value = http_artifact(root, stem, 'GET', '/v1/models', None)
     require(type(value) is dict and type(value.get('data')) is list and len(value['data']) == 1,
             'model list differs')
     model = value['data'][0]
+    require_model_backend(model, backend, replay_root=None if live else root)
     require(model.get('id') == MODEL_ID and model.get('loaded') is loaded, 'model residency differs')
     limit = model.get('execution_limits', {}).get('max_evaluated_tokens')
     equal(limit, 2048 if backend == 'hag' else None, 'model capacity differs')

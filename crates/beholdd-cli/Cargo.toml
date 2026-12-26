@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["managed-workers"]
+managed-workers = ["beholdd-runtime/managed-workers", "beholdd-server/managed-workers"]
+hag-openmythos = ["hag-native", "beholdd-runtime/hag-openmythos", "beholdd-server/hag-openmythos"]
+hag-native = ["beholdd-runtime/hag-native", "beholdd-server/hag-native"]
+
 [[bin]]
 name = "beholdd"
 path = "src/main.rs"
@@ -12,6 +18,6 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 thiserror.workspace = true
-beholdd-runtime = { path = "../beholdd-runtime" }
-beholdd-server = { path = "../beholdd-server" }
-tokio = { version = "=1.52.3", features = ["macros", "net", "rt-multi-thread", "signal"] }
+beholdd-runtime = { path = "../beholdd-runtime", default-features = false }
+beholdd-server = { path = "../beholdd-server", default-features = false }
+tokio = { version = "=1.52.3", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }

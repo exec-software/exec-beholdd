@@ -25,6 +25,20 @@ jobs:
       - name: Test the workspace
         run: cargo test --workspace --locked
 
+      # Compile the serving stack together so a merge cannot strand a backend
+      # behind an unconnected feature or an outdated runtime adapter.
+      - name: Check native dependency and release guards
+        run: python3 tools/test_build_public_release.py
+
+      - name: Verify the checked-in HAG snapshot
+        run: python3 tools/test_sync_hag.py
+
+      - name: Test standalone CPU and HAG without managed workers
+        run: cargo test --workspace --locked --no-default-features --features beholdd-cli/hag-native
+
+      - name: Test native HAG serving without hardware
+        run: cargo test --workspace --locked --features beholdd-cli/hag-openmythos,beholdd-embed/hag-native,beholdd-runtime/test-fault-injection
+
       # The vulkan feature's build script compiles every compute shader with
       # glslc, so the toolchain has to be present even though no GPU is.
       - name: Install the shader compiler

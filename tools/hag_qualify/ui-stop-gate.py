@@ -342,6 +342,11 @@ class AdmissionHandler(_shared.AdmissionHandler):
                 reason = 'eof'
                 try:
                     first = self.connection.recv(1, socket.MSG_PEEK)
+                except TimeoutError:
+                    # An idle connection is incomplete. The finally block
+                    # records exactly one rejection and closes admission.
+                    self.close_connection = True
+                    return
                 except (ConnectionResetError, ConnectionAbortedError):
                     first, reason = b'', 'reset'
                 if first == b'':

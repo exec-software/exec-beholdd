@@ -1,0 +1,27 @@
+{
+  "prompt": "book hello\n\nread everything from nil.std.core\n",
+  "models": [
+    {
+      "id": "demiurge",
+      "display_name": "Demiurge",
+      "sha256": "397ffbac96c2ddd85189ac954b992b5918859bffead683937133b7479ff23ce7",
+      "short": ", there ",
+      "matrix": "\n!!! A simple st",
+      "rollover": " l"
+    },
+    {
+      "id": "demiurge-matrix-dose",
+      "display_name": "Demiurge (Matrix dose)",
+      "sha256": "19bcb7845ecff52c16003ccf59d2fe5c33e8c8a41c01f2746288b4294b996711",
+      "short": ", there ",
+      "matrix": "\nclass None\n  No"
+    },
+    {
+      "id": "demiurge-raw-matrix-2k",
+      "display_name": "Demiurge (+2k raw Matrix)",
+      "sha256": "9e732db848c298ac12d2b5d5b2252e5b54a0579ba7d5337391a4cbf091d8f8cb",
+      "short": ", there ",
+      "matrix": "\n!!! A string is"
+    }
+  ]
+}

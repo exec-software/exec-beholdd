@@ -19,6 +19,7 @@ struct FakeOwner {
     position: usize,
     failed_reset: Option<usize>,
     panic_reset: Option<usize>,
+    quarantine_after_reset: Option<Arc<AtomicBool>>,
     operator_failure: bool,
     cancel_in_evaluate: bool,
 }
@@ -55,6 +56,11 @@ impl TokenOwner for FakeOwner {
         );
         self.position = 0;
         control()?;
+        if self.resets == 2 {
+            if let Some(healthy) = &self.quarantine_after_reset {
+                healthy.store(false, Ordering::Release);
+            }
+        }
         Ok(())
     }
     fn evaluate(
@@ -474,6 +480,38 @@ fn cancellation_inside_partial_evaluation_resets_without_publishing_a_token() {
 }
 
 #[test]
+fn quarantine_during_the_delivery_poll_withholds_the_selected_token() {
+    let mut owner = FakeOwner {
+        outputs: VecDeque::from([7]),
+        ..Default::default()
+    };
+    let health = AtomicBool::new(true);
+    let mut controls = 0;
+    let error = run(
+        &mut owner,
+        &[1],
+        2,
+        &health,
+        &mut || {
+            controls += 1;
+            // Entry, two reset polls, before and after prefill, then delivery.
+            if controls == 6 {
+                health.store(false, Ordering::Release);
+            }
+            Ok(())
+        },
+        |_| panic!("quarantined request emitted a token"),
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("health failed during generation"));
+    assert_eq!(controls, 6);
+    assert_eq!(owner.evaluated, [(1, true)]);
+    // Cleanup's independent health guard refuses to touch a quarantined owner.
+    assert_eq!((owner.resets, owner.position), (1, 1));
+    assert!(!health.load(Ordering::Acquire));
+}
+
+#[test]
 fn cancellation_at_final_publication_keeps_completed_reset_but_refuses_success() {
     let mut owner = FakeOwner {
         outputs: VecDeque::from([7]),
@@ -498,6 +536,73 @@ fn cancellation_at_final_publication_keeps_completed_reset_but_refuses_success()
     assert_eq!(controls, 8);
     assert_eq!((owner.resets, owner.position), (2, 0));
     assert!(health.load(Ordering::Acquire));
+}
+
+#[test]
+fn quarantine_after_last_reset_poll_fails_cleanup_before_publication() {
+    let health = Arc::new(AtomicBool::new(true));
+    let mut owner = FakeOwner {
+        outputs: VecDeque::from([7]),
+        quarantine_after_reset: Some(Arc::clone(&health)),
+        ..Default::default()
+    };
+    let error = run(
+        &mut owner,
+        &[1],
+        1,
+        &health,
+        &mut || {
+            assert!(
+                health.load(Ordering::Acquire),
+                "publication after failed reset"
+            );
+            Ok(())
+        },
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("health is latched failed"));
+    assert_eq!((owner.resets, owner.position), (2, 0));
+    assert!(!health.load(Ordering::Acquire));
+}
+
+#[test]
+fn publication_panic_or_shared_quarantine_prevents_success_without_repeating_reset() {
+    for panic_at_publication in [false, true] {
+        let health = AtomicBool::new(true);
+        let mut owner = FakeOwner::default();
+        let phases = Recorder::new(false);
+        let output = GenerateOutput {
+            generated: vec![7],
+            stop_token: None,
+            finish_reason: GenerationFinishReason::MaxNewTokens,
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let session = Session {
+                owner: &mut owner,
+                healthy: &health,
+                cleanup_timeout: Duration::from_secs(1),
+                active: true,
+                phases: &phases,
+            };
+            session.finish(Ok(output), || {
+                assert!(!panic_at_publication, "publication control panic");
+                health.store(false, Ordering::Release);
+                Ok(())
+            })
+        }));
+        if panic_at_publication {
+            assert!(outcome.is_err());
+        } else {
+            assert!(outcome
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("health failed"));
+        }
+        assert!(!health.load(Ordering::Acquire));
+        assert_eq!(owner.resets, 1);
+    }
 }
 
 #[test]
@@ -667,7 +772,7 @@ fn registration_listing_limits_and_idempotent_unload_never_open_missing_checkpoi
     .unwrap();
     assert_eq!(
         runtime.descriptor().architectures,
-        ["qwen3", "qwen3moe", "qwen35"]
+        ["qwen3", "qwen3moe", "qwen3vl", "qwen35"]
     );
     assert_eq!(runtime.descriptor().execution_backends, ["cpu", "hag"]);
     let models = runtime.models().unwrap();

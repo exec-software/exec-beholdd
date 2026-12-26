@@ -193,22 +193,58 @@ pub struct Gguf {
     meta: BTreeMap<String, Value>,
     files: Vec<File>,
     shard_lens: Vec<u64>,
+    headers: Vec<(u32, u64, usize)>,
     tensors: BTreeMap<String, GgufTensor>,
     checkpoint_id: CheckpointId,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShardPolicy {
+    Discover,
+    Single,
 }
 
 impl Gguf {
     /// Open a `.gguf` file. If it is the first shard of a split, siblings are found and
     /// opened automatically.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let shards = discover_shards(path)?;
+        Self::open_checked(path, |_, _, _| Ok(()))
+    }
+
+    /// Open a checkpoint with a caller-provided check on each retained file.
+    /// The callback receives its zero-based split index, path and open-handle
+    /// metadata before any header bytes are parsed. This lets a verifier
+    /// reject a file substituted between hashing and loading.
+    pub fn open_checked(
+        path: impl AsRef<Path>,
+        check: impl FnMut(usize, &Path, &std::fs::Metadata) -> Result<()>,
+    ) -> Result<Self> {
+        Self::open_with_policy(path.as_ref(), ShardPolicy::Discover, check)
+    }
+
+    /// Open exactly one regular GGUF file. Refuse multi-shard filenames before
+    /// allocating a shard list or probing siblings, and check the header for
+    /// split metadata even if a shard was renamed.
+    pub fn open_single(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_policy(path.as_ref(), ShardPolicy::Single, |_, _, _| Ok(()))
+    }
+
+    fn open_with_policy(
+        path: &Path,
+        policy: ShardPolicy,
+        mut check: impl FnMut(usize, &Path, &std::fs::Metadata) -> Result<()>,
+    ) -> Result<Self> {
+        let shards = discover_shards(path, policy)?;
         let checkpoint_id = CheckpointId::fresh()?;
 
         let mut files = Vec::new();
         files
             .try_reserve_exact(shards.len())
             .map_err(|error| anyhow::anyhow!("cannot allocate GGUF file table: {error}"))?;
+        let mut headers = Vec::new();
+        headers
+            .try_reserve_exact(shards.len())
+            .context("reserving GGUF shard headers")?;
         let mut shard_lens = Vec::new();
         shard_lens
             .try_reserve_exact(shards.len())
@@ -219,12 +255,18 @@ impl Gguf {
         let shard_count = u64::try_from(shards.len()).context("shard count does not fit u64")?;
 
         for (idx, sp) in shards.iter().enumerate() {
-            let file = File::open(sp).with_context(|| format!("opening {}", sp.display()))?;
+            let file =
+                open_regular_file(sp).with_context(|| format!("opening {}", sp.display()))?;
+            check(idx, sp, &file.metadata()?)
+                .with_context(|| format!("checking GGUF shard {}", sp.display()))?;
             let Parsed {
                 meta: shard_meta,
                 tensors: shard_tensors,
-            } = parse_header(&file)
+                version,
+                header_bytes,
+            } = parse_header(&file, policy)
                 .with_context(|| format!("parsing GGUF header of {}", sp.display()))?;
+            headers.push((version, header_bytes, shard_meta.len()));
             validate_split_metadata(
                 &shard_meta,
                 idx,
@@ -267,6 +309,7 @@ impl Gguf {
             meta,
             files,
             shard_lens,
+            headers,
             tensors,
             checkpoint_id,
         })
@@ -280,6 +323,22 @@ impl Gguf {
     /// Shard paths in split order.
     pub fn shards(&self) -> &[PathBuf] {
         &self.shards
+    }
+
+    /// Format version, unpadded header byte length and metadata key count
+    /// for a zero-based shard. No file is reopened or read.
+    pub fn shard_header(&self, shard: usize) -> Option<(u32, u64, usize)> {
+        self.headers.get(shard).copied()
+    }
+
+    /// Current filesystem metadata of the retained handle used for positional reads.
+    /// This does not reopen the shard path, which may now name a different file.
+    pub fn shard_metadata(&self, shard: usize) -> Result<std::fs::Metadata> {
+        self.files
+            .get(shard)
+            .with_context(|| format!("GGUF shard {shard} does not exist"))?
+            .metadata()
+            .with_context(|| format!("reading GGUF shard {shard} file metadata"))
     }
 
     /// Immutable checkpoint metadata from the first shard.
@@ -452,6 +511,37 @@ impl RangeReader for Gguf {
     }
 }
 
+/// Open a regular file for reading, allowing symlinks to regular files.
+/// Check the target before opening and verify its identity on the retained
+/// handle. On Linux x86-64 and AArch64, a raced FIFO cannot block the open.
+pub fn open_regular_file(path: &Path) -> Result<File> {
+    use std::os::unix::fs::MetadataExt;
+
+    let before = path.metadata()?;
+    if !before.is_file() {
+        bail!("expected a regular file");
+    }
+    let mut options = File::options();
+    options.read(true);
+    // A FIFO substituted after stat must not block open. Use the Linux
+    // open(2) flag only on architectures with this ABI.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NONBLOCK: i32 = 0x800;
+        options.custom_flags(O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() || (before.dev(), before.ino()) != (opened.dev(), opened.ino()) {
+        bail!("regular file changed while opening");
+    }
+    Ok(file)
+}
+
 fn validate_split_metadata(
     meta: &BTreeMap<String, Value>,
     shard_index: usize,
@@ -508,7 +598,7 @@ fn validate_split_metadata(
 /// The convention is `name-00001-of-00003.gguf`. Only the FIRST shard carries the
 /// metadata, so opening shard 2 directly and finding no architecture is a real failure
 /// mode worth naming rather than a puzzle to debug.
-fn discover_shards(path: &Path) -> Result<Vec<PathBuf>> {
+fn discover_shards(path: &Path, policy: ShardPolicy) -> Result<Vec<PathBuf>> {
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -540,6 +630,12 @@ fn discover_shards(path: &Path) -> Result<Vec<PathBuf>> {
     if index == 0 || index > total {
         bail!("GGUF shard index {index} is outside 1..={total}");
     }
+    if policy == ShardPolicy::Single {
+        if total > 1 {
+            bail!("expected a single-file GGUF, {name} names a {total}-shard split");
+        }
+        return Ok(vec![path.to_path_buf()]);
+    }
     let dir = path.parent().unwrap_or(Path::new("."));
     let width = index_text.len();
     let mut out = Vec::new();
@@ -560,6 +656,8 @@ fn discover_shards(path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 struct Parsed {
+    version: u32,
+    header_bytes: u64,
     meta: BTreeMap<String, Value>,
     tensors: Vec<(String, RawGgufTensor)>,
 }
@@ -664,7 +762,7 @@ impl<R: Read> Cursor<R> {
     }
 }
 
-fn parse_header(file: &File) -> Result<Parsed> {
+fn parse_header(file: &File, policy: ShardPolicy) -> Result<Parsed> {
     // Buffered: a header can hold a 150k-entry tokenizer vocabulary, and reading that
     // eight bytes at a time through raw syscalls is the difference between 0.1 s and
     // minutes.
@@ -711,6 +809,17 @@ fn parse_header(file: &File) -> Result<Parsed> {
         }
     }
 
+    if policy == ShardPolicy::Single {
+        for (key, expected) in [
+            ("split.no", 0),
+            ("split.count", 1),
+            ("split.tensors.count", n_tensors),
+        ] {
+            if meta.get(key).is_some_and(|v| v.as_u64() != Some(expected)) {
+                bail!("a single-file GGUF requires {key}={expected}");
+            }
+        }
+    }
     if n_tensors > 16 * 1024 * 1024 {
         bail!("implausible tensor count {n_tensors}");
     }
@@ -857,7 +966,12 @@ fn parse_header(file: &File) -> Result<Parsed> {
             },
         ));
     }
-    Ok(Parsed { meta, tensors })
+    Ok(Parsed {
+        meta,
+        tensors,
+        version,
+        header_bytes: c.pos,
+    })
 }
 
 #[cfg(test)]
@@ -923,6 +1037,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn shard_metadata_observes_the_open_handle_after_path_replacement() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tmpdir("shard-metadata");
+        let path = dir.join("model.gguf");
+        write_fixture(&path, None);
+        let checkpoint = Gguf::open(&path).unwrap();
+        let original = checkpoint.shard_metadata(0).unwrap();
+        assert!(checkpoint.shard_metadata(1).is_err());
+        std::fs::rename(&path, dir.join("old.gguf")).unwrap();
+        write_fixture(&path, None);
+        let current = checkpoint.shard_metadata(0).unwrap();
+        assert_eq!(current.ino(), original.ino());
+        assert_ne!(current.ino(), std::fs::metadata(&path).unwrap().ino());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1480,6 +1612,103 @@ mod tests {
     }
 
     #[test]
+    fn open_single_reads_one_regular_file_through_a_symlink() {
+        let d = tmpdir("single-regular");
+        let target = d.join("weights.gguf");
+        let link = d.join("model.gguf");
+        write_fixture(&target, None);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let checkpoint = Gguf::open_single(&link).unwrap();
+        assert_eq!(checkpoint.shards(), [link]);
+        let mut bytes = [0; 4];
+        checkpoint
+            .read_tensor_slice_into(checkpoint.get("a").unwrap(), 0..4, &mut bytes)
+            .unwrap();
+        assert_eq!(bytes, [0, 1, 2, 3]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn open_single_rejects_split_names_before_discovery() {
+        let d = tmpdir("single-split-name");
+        // No shards exist. Discovery would try to allocate a million paths
+        // and report a missing sibling instead of the single-file error.
+        for name in ["m-0000001-of-1048576.gguf", "m-00002-of-00003.gguf"] {
+            let error = Gguf::open_single(d.join(name)).unwrap_err().to_string();
+            assert!(
+                error.contains("expected a single-file GGUF"),
+                "got: {error}"
+            );
+        }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn open_single_checks_split_metadata_before_allocating_the_tensor_index() {
+        let d = tmpdir("single-split-metadata");
+        let path = d.join("renamed.gguf");
+        write_empty_split_shard(&path, 0, 2);
+        // An invalid tensor count must not mask the split declaration.
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .write_all_at(&u64::MAX.to_le_bytes(), 8)
+            .unwrap();
+        let error = format!("{:#}", Gguf::open_single(&path).unwrap_err());
+        assert!(error.contains("requires split.count=1"), "got: {error}");
+
+        write_empty_split_shard(&path, 1, 1);
+        let error = format!("{:#}", Gguf::open_single(&path).unwrap_err());
+        assert!(error.contains("requires split.no=0"), "got: {error}");
+        write_empty_split_shard(&path, 0, 1);
+        assert!(Gguf::open_single(&path).unwrap().is_empty());
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .write_all_at(&1u64.to_le_bytes(), 8)
+            .unwrap();
+        let error = format!("{:#}", Gguf::open_single(&path).unwrap_err());
+        assert!(
+            error.contains("requires split.tensors.count=1"),
+            "got: {error}"
+        );
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn open_single_rejects_directories_before_parsing() {
+        let d = tmpdir("single-directory");
+        let error = format!("{:#}", Gguf::open_single(&d).unwrap_err());
+        assert!(error.contains("expected a regular file"), "got: {error}");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_single_rejects_a_pipe_without_waiting_for_a_writer() {
+        use std::os::fd::AsRawFd;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(writer);
+        let path = format!("/proc/self/fd/{}", reader.as_raw_fd());
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = Gguf::open_single(path);
+            let _ = send.send(result);
+        });
+        let result = receive
+            .recv_timeout(Duration::from_secs(5))
+            .expect("opening a pipe blocked");
+        worker.join().unwrap();
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("expected a regular file"), "got: {error}");
+    }
+
+    #[test]
     fn split_suffix_and_metadata_are_validated_together() {
         let d = tmpdir("split-metadata");
         let first = d.join("Lord-of-Rings-00001-of-00002.gguf");
@@ -1489,6 +1718,24 @@ mod tests {
 
         let checkpoint = Gguf::open(&second).unwrap();
         assert_eq!(checkpoint.shards(), [first.clone(), second.clone()]);
+        for (i, shard) in checkpoint.shards().iter().enumerate() {
+            assert_eq!(
+                checkpoint.shard_header(i),
+                Some((3, shard.metadata().unwrap().len(), 4))
+            );
+        }
+        assert_eq!(checkpoint.shard_header(2), None);
+        let mut checked = Vec::new();
+        let refused = Gguf::open_checked(&first, |i, path, _| {
+            checked.push(path.to_owned());
+            if i == 1 {
+                bail!("wrong file identity");
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(format!("{refused:#}").contains("wrong file identity"));
+        assert_eq!(checked, [first.clone(), second.clone()]);
         assert!(checkpoint.is_empty());
 
         write_empty_split_shard(&second, 0, 2);

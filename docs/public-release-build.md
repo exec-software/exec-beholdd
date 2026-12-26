@@ -14,6 +14,11 @@ are maintained by [Rust](https://github.com/rust-lang/docker-rust),
 [Python](https://github.com/docker-library/python) and
 [Node.js](https://github.com/nodejs/docker-node).
 
+The CPU and HAG CLIs are built with `--no-default-features`. They contain
+native GGUF inference and a restricted CPU decoder for [Demiurge](demiurge.md). To run the optional Python-backed tasks, build
+from source with the default `managed-workers` feature. Those tasks have
+separate installation, checkpoint and resource requirements.
+
 ## Resource and execution boundary
 
 Every Cargo/test/smoke stage requires at least 11 GiB of host `MemAvailable` before
@@ -32,7 +37,8 @@ Executable temporary compiler/test files use the bounded writable work mount;
 the separate `/tmp` mount remains non-executable.
 
 The build runs the default Rust workspace suite and an expanded suite with HAG,
-OpenMythos and memory-failure test features. The separate Vulkan prototype needs
+OpenMythos and memory-failure test features. It also runs the standalone
+workspace tests with `hag-native` and default features disabled. The separate Vulkan prototype needs
 `glslc` and is not part of this CPU/HAG build or its test matrix. Ignored live tests stay ignored.
 Python and JavaScript tool suites run with the pinned interpreter versions. Each
 synthetic numerical reference uses NumPy 2.4.6 from its exact CPython 3.12 Linux
@@ -40,8 +46,13 @@ wheel, installed offline after size/hash verification. The wheel pin is in
 [`python-wheel.json`](../tools/release/python-wheel.json); its version and hash are
 recorded in the build manifest. BLAS/OpenMP/MKL thread counts are clamped to one.
 Python/JavaScript checks run before Rust compilation so missing test dependencies
-fail early. Each
-actual executable then serves an empty model registry on isolated loopback;
+fail early. The package checks follow normal and build dependencies by package
+identity, reject llama.cpp or GGML bindings, and reject a transitive
+`managed-workers` feature. Each server ELF is checked for unexpected dynamic
+libraries, loader overrides and imports of known process launch functions. The
+import check is a regression test and does not create an OS sandbox.
+Each actual executable then serves an empty model registry on isolated loopback
+with an empty executable search path and its own temporary home directory. Its
 health, native identity, empty model listing and graceful SIGTERM are checked.
 These checks do not qualify model output, GPU execution, performance or hardware.
 
@@ -62,6 +73,7 @@ directory and contains:
   copyright notice and license files with hashes. If that image provides only a
   broader distribution copyright notice, its receipt records that broader scope.
   CPU/HAG server artifacts include chat-template provenance and Apache-2.0 text.
+  The kernel notices retain the origin and MIT license for GGUF IQ lookup tables.
 - HAG-bearing artifacts retain the four adapted Linux packet/UAPI source files
   with their complete upstream notices under `licenses/hag-upstream/src/linux/`.
   Adjacent `thirdparty.md` and the unchanged canonical snapshot `provenance.json`
