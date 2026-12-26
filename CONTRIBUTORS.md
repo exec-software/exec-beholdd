@@ -1,3 +1,6 @@
+<!-- Copyright (C) 2008 - 2026 Execute Software.  All rights reserved.
+SPDX-License-Identifier: Apache-2.0 -->
+
 # Contributors
 
 Execute Software is a **family-owned and operated company**.
