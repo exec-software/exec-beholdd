@@ -2755,8 +2755,26 @@ mod profile_tests {
         .unwrap();
         let before = device.stats().unwrap();
         assert!(device.record(&list).is_err());
-        assert!(device.prepare_finite_check().is_err());
         assert_eq!(device.stats().unwrap(), before);
+
+        // The rejected gate must leave the VL finite-status shader usable.
+        let spec = device.finite_check_spec().unwrap();
+        let check = device.prepare_finite_check().unwrap();
+        let live = before.tensor_live_bytes + spec.resident_tensor_bytes;
+        assert_eq!(
+            device.stats().unwrap(),
+            NativeExecutionStats {
+                tensor_live_bytes: live,
+                tensor_peak_bytes: before.tensor_peak_bytes.max(live),
+                host_write_bytes: before.host_write_bytes + spec.initialization_write_bytes,
+                ..before
+            }
+        );
+        drop(check);
+        assert_eq!(
+            device.stats().unwrap().tensor_live_bytes,
+            before.tensor_live_bytes
+        );
     }
 
     #[test]
