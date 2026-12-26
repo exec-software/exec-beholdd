@@ -1,8 +1,13 @@
-//! Qwen2's GPT-2 byte-level BPE tokenizer as stored in GGUF metadata.
+//! Native GPT-2 byte-level BPE tokenizers as stored in GGUF metadata.
+//!
+//! `qwen2` and `qwen35` use distinct pretokenizers. Qwen3.5 joins Unicode combining
+//! marks to letter runs. Phi-4 Mini uses the ordered GPT-4o case and mark rules.
 //!
 //! Token pieces are bytes, not independently valid UTF-8 strings. In particular, one
 //! Unicode scalar may be split across several tokens. Use [`Qwen2Tokenizer::decode_bytes`]
 //! while streaming, and validate UTF-8 only after complete pieces have been joined.
+
+mod gpt4o;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -42,13 +47,27 @@ struct SpecialToken {
     kind: TokenKind,
 }
 
-/// A Qwen2-compatible GPT-2 byte-level BPE tokenizer loaded from GGUF metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreTokenizer {
+    Qwen2,
+    Qwen35,
+    Dbrx,
+    Gpt4o,
+    Pixtral,
+}
+
+/// A GPT-2 byte-level BPE tokenizer loaded from GGUF metadata.
+///
+/// The historical type name is retained; the exact word splitting profile
+/// is selected by metadata. No Unicode normalization is introduced: the pinned
+/// llama.cpp GGUF BPE path splits the original text, unlike some HF JSON tokenizers.
 ///
 /// `encode` obeys the checkpoint's `add_bos_token` and `add_eos_token` flags. The
 /// Qwen3-Coder checkpoint used by beholdd sets `add_bos_token = false`, has no usable
 /// BOS ID, and declares `<|im_end|>` (151645) as EOS.
 #[derive(Debug)]
 pub struct Qwen2Tokenizer {
+    pretokenizer: PreTokenizer,
     tokens: Vec<Token>,
     token_to_id: HashMap<String, u32>,
     merge_ranks: HashMap<(u32, u32), usize>,
@@ -70,9 +89,22 @@ impl Qwen2Tokenizer {
             bail!("unsupported tokenizer.ggml.model {model:?}; expected \"gpt2\"");
         }
         let pre = required_str(meta, "tokenizer.ggml.pre")?;
-        if pre != "qwen2" {
-            bail!("unsupported tokenizer.ggml.pre {pre:?}; expected \"qwen2\"");
-        }
+        let pretokenizer = match pre {
+            "qwen2" => PreTokenizer::Qwen2,
+            "qwen35" => PreTokenizer::Qwen35,
+            "dbrx" if gguf.arch() == Some("phi3") => PreTokenizer::Dbrx,
+            "gpt-4o"
+                if gguf.arch() == Some("phi3")
+                    && meta.get("general.name").and_then(Value::as_str)
+                        == Some("Phi 4 Mini Instruct") =>
+            {
+                PreTokenizer::Gpt4o
+            }
+            "pixtral" if matches!(gguf.arch(), Some("nemotron_h" | "nemotron_h_moe")) => {
+                PreTokenizer::Pixtral
+            }
+            _ => bail!("unsupported tokenizer.ggml.pre {pre:?} for this architecture"),
+        };
 
         let token_values = required_array(meta, "tokenizer.ggml.tokens")?;
         let type_values = required_array(meta, "tokenizer.ggml.token_type")?;
@@ -149,6 +181,28 @@ impl Qwen2Tokenizer {
                 .then_with(|| left.id.cmp(&right.id))
         });
 
+        // This exact export marks U+FFFD as control 5809, while seven BPE
+        // entries still reference its reversible GPT-2 byte spelling. Give
+        // those entries the same ID, including when 5809 is an intermediate
+        // merge. Preserve strict missing-symbol rejection everywhere else.
+        if pretokenizer == PreTokenizer::Dbrx
+            && gguf.metadata().get("general.name").and_then(Value::as_str)
+                == Some("Phi 4 Reasoning Plus")
+            && meta
+                .get("tokenizer.ggml.unknown_token_id")
+                .and_then(Value::as_u64)
+                == Some(5809)
+            && matches!(tokens.get(5809), Some(token) if token.text == "\u{fffd}" && matches!(token.kind, TokenKind::Control))
+        {
+            let spelling = "\u{fffd}"
+                .bytes()
+                .map(|b| byte_to_unicode()[b as usize])
+                .collect();
+            anyhow::ensure!(
+                token_to_id.insert(spelling, 5809).is_none(),
+                "ambiguous byte spelling for Phi-4 replacement token"
+            );
+        }
         let merge_values = required_array(meta, "tokenizer.ggml.merges")?;
         let mut merge_ranks = HashMap::new();
         merge_ranks
@@ -197,6 +251,7 @@ impl Qwen2Tokenizer {
             .transpose()?;
 
         Ok(Self {
+            pretokenizer,
             tokens,
             token_to_id,
             merge_ranks,
@@ -294,6 +349,17 @@ impl Qwen2Tokenizer {
         self.tokens.len()
     }
 
+    /// Exact GGUF pretokenizer profile, useful when reporting tokenizer provenance.
+    pub fn pretokenizer(&self) -> &'static str {
+        match self.pretokenizer {
+            PreTokenizer::Qwen2 => "qwen2",
+            PreTokenizer::Qwen35 => "qwen35",
+            PreTokenizer::Dbrx => "dbrx",
+            PreTokenizer::Gpt4o => "gpt-4o",
+            PreTokenizer::Pixtral => "pixtral",
+        }
+    }
+
     /// Optional BOS token ID declared by the checkpoint.
     pub fn bos_token_id(&self) -> Option<u32> {
         self.bos_token_id
@@ -357,8 +423,19 @@ impl Qwen2Tokenizer {
     }
 
     fn encode_plain(&self, text: &str, output: &mut Vec<u32>) -> Result<()> {
-        for word in qwen2_words(text) {
+        for word in bpe_words(text, self.pretokenizer) {
             let byte_map = byte_to_unicode();
+            // Pixtral prefers the whole byte-encoded pretoken when present,
+            // even if its merge ranks would choose a different decomposition.
+            if self.pretokenizer == PreTokenizer::Pixtral {
+                let encoded: String = word.bytes().map(|b| byte_map[usize::from(b)]).collect();
+                if let Some(&id) = self.token_to_id.get(&encoded) {
+                    if matches!(self.tokens[id as usize].kind, TokenKind::Normal) {
+                        output.push(id);
+                        continue;
+                    }
+                }
+            }
             let mut symbols = Vec::new();
             symbols
                 .try_reserve(word.len())
@@ -545,7 +622,23 @@ fn is_number(character: char) -> bool {
     character.general_category_group() == GeneralCategoryGroup::Number
 }
 
-fn qwen2_words(text: &str) -> Vec<&str> {
+/// Qwen, DBRX and Pixtral follow llama.cpp b11223 (4da633776). Qwen35
+/// includes marks in words and excludes them from punctuation. Its optional
+/// prefix still excludes only CR, LF, L and N. Contractions are ASCII case
+/// insensitive. The common rules keep Qwen's single-digit segmentation and
+/// DBRX/Pixtral's groups of up to three digits. GPT-4o changes the letter
+/// alternatives, attaches contractions, and accepts slash after a newline.
+fn bpe_words(text: &str, profile: PreTokenizer) -> Vec<&str> {
+    let include_marks = profile == PreTokenizer::Qwen35;
+    let gpt4o = profile == PreTokenizer::Gpt4o;
+    let number_limit = match profile {
+        PreTokenizer::Qwen2 | PreTokenizer::Qwen35 => 1,
+        PreTokenizer::Dbrx | PreTokenizer::Pixtral | PreTokenizer::Gpt4o => 3,
+    };
+    let is_word = |character: char| {
+        is_letter(character)
+            || (include_marks && character.general_category_group() == GeneralCategoryGroup::Mark)
+    };
     let characters: Vec<(usize, char)> = text.char_indices().collect();
     let mut ranges = Vec::new();
     let mut start = 0usize;
@@ -564,7 +657,13 @@ fn qwen2_words(text: &str) -> Vec<&str> {
     while position < characters.len() {
         let current = characters[position].1;
 
-        if current == '\'' {
+        if gpt4o {
+            if let Some(len) = gpt4o::word_len(&characters[position..]) {
+                position += len;
+                push(position, &mut start, &mut ranges);
+                continue;
+            }
+        } else if current == '\'' {
             if let Some(next) = character(position + 1).map(|value| value.to_ascii_lowercase()) {
                 if matches!(next, 's' | 't' | 'm' | 'd') {
                     position += 2;
@@ -582,13 +681,14 @@ fn qwen2_words(text: &str) -> Vec<&str> {
             }
         }
 
-        if current != '\r'
+        if !gpt4o
+            && current != '\r'
             && current != '\n'
             && !is_number(current)
-            && (is_letter(current) || character(position + 1).is_some_and(is_letter))
+            && (is_word(current) || character(position + 1).is_some_and(is_word))
         {
             position += 1;
-            while character(position).is_some_and(is_letter) {
+            while character(position).is_some_and(is_word) {
                 position += 1;
             }
             push(position, &mut start, &mut ranges);
@@ -596,7 +696,11 @@ fn qwen2_words(text: &str) -> Vec<&str> {
         }
 
         if is_number(current) {
+            let first = position;
             position += 1;
+            while position - first < number_limit && character(position).is_some_and(is_number) {
+                position += 1;
+            }
             push(position, &mut start, &mut ranges);
             continue;
         }
@@ -607,17 +711,19 @@ fn qwen2_words(text: &str) -> Vec<&str> {
             Some(current)
         };
         if first_non_space
-            .is_some_and(|value| !value.is_whitespace() && !is_letter(value) && !is_number(value))
+            .is_some_and(|value| !value.is_whitespace() && !is_word(value) && !is_number(value))
         {
             if current == ' ' {
                 position += 1;
             }
-            while character(position).is_some_and(|value| {
-                !value.is_whitespace() && !is_letter(value) && !is_number(value)
-            }) {
+            while character(position)
+                .is_some_and(|value| !value.is_whitespace() && !is_word(value) && !is_number(value))
+            {
                 position += 1;
             }
-            while matches!(character(position), Some('\r' | '\n')) {
+            while matches!(character(position), Some('\r' | '\n'))
+                || (gpt4o && character(position) == Some('/'))
+            {
                 position += 1;
             }
             push(position, &mut start, &mut ranges);
@@ -663,6 +769,14 @@ fn qwen2_words(text: &str) -> Vec<&str> {
 mod tests {
     use super::*;
 
+    fn qwen2_words(text: &str) -> Vec<&str> {
+        bpe_words(text, PreTokenizer::Qwen2)
+    }
+
+    fn qwen35_words(text: &str) -> Vec<&str> {
+        bpe_words(text, PreTokenizer::Qwen35)
+    }
+
     struct TokenizerFixture {
         path: std::path::PathBuf,
     }
@@ -675,6 +789,18 @@ mod tests {
 
     impl TokenizerFixture {
         fn build() -> Result<Self> {
+            Self::with_profile("qwen2", &[])
+        }
+
+        fn with_profile(pre: &str, extra_merges: &[(String, String)]) -> Result<Self> {
+            Self::with_identity(pre, extra_merges, None)
+        }
+
+        fn with_identity(
+            pre: &str,
+            extra_merges: &[(String, String)],
+            identity: Option<(&str, &str)>,
+        ) -> Result<Self> {
             static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
             let mut tokens = byte_to_unicode()
@@ -682,6 +808,11 @@ mod tests {
                 .map(char::to_string)
                 .collect::<Vec<_>>();
             tokens.push("ab".to_owned());
+            let mut merges = vec!["a b".to_owned()];
+            for (left, right) in extra_merges {
+                tokens.push(format!("{left}{right}"));
+                merges.push(format!("{left} {right}"));
+            }
             tokens.push("<eos>".to_owned());
             let mut token_types = vec![u32::try_from(TOKEN_NORMAL)?; tokens.len()];
             *token_types
@@ -693,12 +824,17 @@ mod tests {
             bytes.extend_from_slice(b"GGUF");
             bytes.extend_from_slice(&3u32.to_le_bytes());
             bytes.extend_from_slice(&0u64.to_le_bytes());
-            bytes.extend_from_slice(&10u64.to_le_bytes());
+            let fields = if identity.is_some() { 12_u64 } else { 10 };
+            bytes.extend_from_slice(&fields.to_le_bytes());
+            if let Some((arch, name)) = identity {
+                push_string_metadata(&mut bytes, "general.architecture", arch);
+                push_string_metadata(&mut bytes, "general.name", name);
+            }
             push_string_metadata(&mut bytes, "tokenizer.ggml.model", "gpt2");
-            push_string_metadata(&mut bytes, "tokenizer.ggml.pre", "qwen2");
+            push_string_metadata(&mut bytes, "tokenizer.ggml.pre", pre);
             push_string_array_metadata(&mut bytes, "tokenizer.ggml.tokens", &tokens);
             push_u32_array_metadata(&mut bytes, "tokenizer.ggml.token_type", &token_types);
-            push_string_array_metadata(&mut bytes, "tokenizer.ggml.merges", &["a b".to_owned()]);
+            push_string_array_metadata(&mut bytes, "tokenizer.ggml.merges", &merges);
             push_u32_metadata(&mut bytes, "tokenizer.ggml.eos_token_id", eos);
             push_u32_metadata(&mut bytes, "tokenizer.ggml.padding_token_id", eos);
             push_bool_metadata(&mut bytes, "tokenizer.ggml.add_bos_token", false);
@@ -773,6 +909,71 @@ mod tests {
     }
 
     #[test]
+    fn dbrx_and_pixtral_numeric_groups_are_three_unicode_scalars() {
+        assert_eq!(
+            bpe_words("1234567890 ١٢٣٤𝟜", PreTokenizer::Dbrx),
+            ["123", "456", "789", "0", " ", "١٢٣", "٤𝟜"]
+        );
+        assert_eq!(
+            bpe_words("I'm e\u{301}x!\r\n", PreTokenizer::Dbrx),
+            ["I", "'m", " e", "\u{301}x", "!\r\n"]
+        );
+        assert_eq!(qwen2_words("1234"), ["1", "2", "3", "4"]);
+    }
+
+    #[test]
+    fn pixtral_can_choose_a_whole_pretoken_before_applying_merge_ranks() -> Result<()> {
+        let file = TokenizerFixture::build()?;
+        let mut tokenizer = Qwen2Tokenizer::from_gguf(&Gguf::open(&file.path)?)?;
+        tokenizer.merge_ranks.clear();
+        tokenizer.pretokenizer = PreTokenizer::Pixtral;
+        assert_eq!(tokenizer.encode("ab", false)?, [256, 257]);
+        tokenizer.pretokenizer = PreTokenizer::Dbrx;
+        assert_eq!(tokenizer.encode("ab", false)?, [97, 98, 257]);
+        Ok(())
+    }
+
+    #[test]
+    fn mini_profile_keeps_strict_gguf_merges_and_special_handling() -> Result<()> {
+        let mini = Some(("phi3", "Phi 4 Mini Instruct"));
+        let merges = [
+            ("'".to_string(), "s".to_string()),
+            ("ab".to_string(), "'s".to_string()),
+            ("ab".to_string(), "C".to_string()),
+            ("1".to_string(), "2".to_string()),
+            ("12".to_string(), "3".to_string()),
+            ("123".to_string(), "4".to_string()),
+        ];
+        let file = TokenizerFixture::with_identity("gpt-4o", &merges, mini)?;
+        let t = Qwen2Tokenizer::from_gguf(&Gguf::open(&file.path)?)?;
+        assert_eq!(t.pretokenizer(), "gpt-4o");
+        // This synthetic vocabulary appends <eos> automatically.
+        let eos = t.eos_token_id();
+        assert_eq!(t.encode("ab's", false)?, [258, eos]);
+        assert_eq!(t.encode("abC", false)?, [256, 67, eos]);
+        assert_eq!(t.encode("1234", false)?, [261, 52, eos]);
+        assert_eq!(t.encode("ab<eos>ab", true)?, [256, eos, 256, eos]);
+        let text = "ab's <eos> e\u{301} 甲🙂\n";
+        let ids = t.encode(text, false)?;
+        assert_eq!(t.decode(&ids, false)?, text);
+        assert_eq!(t.decode(&[eos], true)?, "<eos>");
+        let bad = [("missing".to_owned(), "s".to_owned())];
+        let file = TokenizerFixture::with_identity("gpt-4o", &bad, mini)?;
+        let err = Qwen2Tokenizer::from_gguf(&Gguf::open(&file.path)?).unwrap_err();
+        assert!(err.to_string().contains("unknown left token"));
+        for identity in [
+            None,
+            Some(("phi3", "Phi 4")),
+            Some(("qwen2", "Phi 4 Mini Instruct")),
+        ] {
+            let file = TokenizerFixture::with_identity("gpt-4o", &[], identity)?;
+            let err = Qwen2Tokenizer::from_gguf(&Gguf::open(&file.path)?).unwrap_err();
+            assert!(err.to_string().contains("unsupported tokenizer.ggml.pre"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn qwen2_pretokenizer_matches_reference_boundaries() {
         assert_eq!(
             qwen2_words("I'm can't won't we're I'd you've shouldn't've"),
@@ -800,9 +1001,111 @@ mod tests {
         );
     }
 
+    /// Goldens were generated by an independent regex engine from the pinned llama.cpp
+    /// expressions, not by this scanner. Includes Mn/Mc/Me marks and decomposed input.
+    #[test]
+    fn both_pretokenizers_match_independent_unicode_boundary_goldens() -> Result<()> {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("tokenizer_fixtures/qwen35_oracle.json"))?;
+        for case in fixture["cases"].as_array().context("oracle cases")? {
+            let text = case["text"].as_str().context("oracle text")?;
+            for (key, actual) in [
+                ("qwen2Words", qwen2_words(text)),
+                ("qwen35Words", qwen35_words(text)),
+            ] {
+                let expected: Vec<&str> = case[key]
+                    .as_array()
+                    .context("oracle words")?
+                    .iter()
+                    .map(|v| v.as_str().expect("oracle string"))
+                    .collect();
+                assert_eq!(actual, expected, "{key}: {text:?}");
+                assert_eq!(
+                    actual.concat(),
+                    text,
+                    "segmentation must preserve all input bytes"
+                );
+            }
+        }
+        assert_eq!(qwen2_words("a\u{301}b"), ["a", "\u{301}b"]);
+        assert_eq!(qwen35_words("a\u{301}b"), ["a\u{301}b"]);
+        Ok(())
+    }
+
+    #[test]
+    fn qwen35_bpe_can_merge_across_marks_without_changing_qwen2_or_normalizing() -> Result<()> {
+        let first = byte_to_unicode()[0xcc].to_string();
+        let second = byte_to_unicode()[0x81].to_string();
+        let merges = [
+            ("e".to_owned(), first.clone()),
+            (format!("e{first}"), second),
+        ];
+        for pre in ["qwen2", "qwen35"] {
+            let file = TokenizerFixture::with_profile(pre, &merges)?;
+            let tokenizer = Qwen2Tokenizer::from_gguf(&Gguf::open(&file.path)?)?;
+            assert_eq!(tokenizer.pretokenizer(), pre);
+            let expected = if pre == "qwen35" {
+                vec![258, 259]
+            } else {
+                vec![101, 204, 129, 259]
+            };
+            assert_eq!(tokenizer.encode("e\u{301}", false)?, expected);
+            assert_eq!(tokenizer.decode(&expected, false)?, "e\u{301}");
+            assert_eq!(tokenizer.encode("é", false)?, [195, 169, 259]);
+            assert_eq!(tokenizer.encode("<eos>", true)?, [259, 259]);
+            assert_ne!(tokenizer.encode("<eos>", false)?, [259, 259]);
+        }
+        let file = TokenizerFixture::with_profile("qwen35-unknown", &[])?;
+        assert!(Qwen2Tokenizer::from_gguf(&Gguf::open(&file.path)?)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported tokenizer.ggml.pre"));
+        Ok(())
+    }
+
+    /// Uses only tokenizer metadata from the GGUF. Expected IDs come from the independent
+    /// regex/BPE oracle script, which never reads weights or creates an inference context.
+    #[test]
+    #[ignore = "requires BEHOLDD_QWEN35_MODEL; reads only tokenizer metadata"]
+    fn real_qwen35_matches_independent_gguf_token_id_goldens() -> Result<()> {
+        let path = std::path::PathBuf::from(
+            std::env::var_os("BEHOLDD_QWEN35_MODEL").context("set BEHOLDD_QWEN35_MODEL")?,
+        );
+        let tokenizer = Qwen2Tokenizer::from_gguf(&Gguf::open(path)?)?;
+        assert_eq!(tokenizer.pretokenizer(), "qwen35");
+        assert_eq!(tokenizer.vocab_len(), 248_320);
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("tokenizer_fixtures/qwen35_oracle.json"))?;
+        for case in fixture["cases"].as_array().context("oracle cases")? {
+            let text = case["text"].as_str().context("oracle text")?;
+            for (key, parse_special) in [("specialIds", true), ("literalIds", false)] {
+                let expected: Vec<u32> = case[key]
+                    .as_array()
+                    .context("oracle IDs")?
+                    .iter()
+                    .map(|id| {
+                        u32::try_from(id.as_u64().expect("oracle integer")).expect("oracle u32")
+                    })
+                    .collect();
+                assert_eq!(
+                    tokenizer.encode(text, parse_special)?,
+                    expected,
+                    "{key}: {text:?}"
+                );
+                assert_eq!(tokenizer.decode(&expected, true)?, text);
+            }
+        }
+        assert_ne!(
+            tokenizer.encode("é", false)?,
+            tokenizer.encode("e\u{301}", false)?
+        );
+        Ok(())
+    }
+
     #[test]
     fn byte_pieces_are_joined_before_utf8_validation() {
         let tokenizer = Qwen2Tokenizer {
+            pretokenizer: PreTokenizer::Qwen2,
             tokens: vec![
                 Token {
                     text: [0xf0u8, 0x90, 0x8d]
@@ -833,6 +1136,7 @@ mod tests {
     #[test]
     fn token_kinds_follow_gguf_decode_semantics() {
         let tokenizer = Qwen2Tokenizer {
+            pretokenizer: PreTokenizer::Qwen2,
             tokens: vec![
                 Token {
                     text: "<unk>".into(),
@@ -898,16 +1202,23 @@ mod tests {
         Ok(())
     }
 
-    /// Real-checkpoint oracle probe. Kept out of the ordinary unit suite because the
-    /// checkpoint may live on a removable or network-backed mount.
+    /// Real-checkpoint probe against frozen oracle values; no llama.cpp runtime is used.
+    /// Kept out of the ordinary suite because the checkpoint may be on a remote mount.
     #[test]
-    #[ignore = "requires the local 32 GB Qwen3-Coder checkpoint"]
-    fn real_qwen3_coder_matches_llama_cpp_oracle_when_available() -> Result<()> {
-        const MODEL: &str = "/mnt/weights/lmstudio-community/Qwen3-Coder-30B-A3B-Instruct-GGUF/Qwen3-Coder-30B-A3B-Instruct-Q8_0.gguf";
-        if !std::path::Path::new(MODEL).is_file() {
-            return Ok(());
+    #[ignore = "requires BEHOLDD_QWEN3_CODER_MODEL pointing to Qwen3-Coder-30B-A3B-Instruct-Q8_0.gguf"]
+    fn real_qwen3_coder_matches_recorded_llama_cpp_oracle() -> Result<()> {
+        let model_path = std::path::PathBuf::from(
+            std::env::var_os("BEHOLDD_QWEN3_CODER_MODEL").context(
+                "set BEHOLDD_QWEN3_CODER_MODEL to the Qwen3-Coder-30B-A3B-Instruct-Q8_0.gguf checkpoint",
+            )?,
+        );
+        if !model_path.is_file() {
+            bail!(
+                "BEHOLDD_QWEN3_CODER_MODEL is not a checkpoint file: {}",
+                model_path.display()
+            );
         }
-        let gguf = Gguf::open(MODEL)?;
+        let gguf = Gguf::open(&model_path)?;
         let tokenizer = Qwen2Tokenizer::from_gguf(&gguf)?;
 
         assert_eq!(tokenizer.vocab_len(), 151_936);

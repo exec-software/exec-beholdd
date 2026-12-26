@@ -5,6 +5,9 @@
 //! complete token and resets healthy state. Device uncertainty fails closed across
 //! every runtime in this process, including after unload, until process restart.
 
+#[path = "native_checkpoint.rs"]
+pub(super) mod checkpoint;
+
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
@@ -28,6 +31,7 @@ use beholdd_model::qwen3moe::{
 };
 use beholdd_model::QwenModel;
 
+use self::checkpoint::{FileStamp, HASH_CHUNK};
 use super::native_phase::{session_reset, Phase, Recorder};
 use crate::{ExecutionLimits, ModelConfig};
 
@@ -40,6 +44,13 @@ const VOCAB: usize = 151_936;
 const LAYERS: u64 = 28;
 const PACKED_BYTES: u64 = 633_233_408;
 const SOURCE_BYTES: u64 = 633_495_552;
+// Pin the complete qualification artifact, including GGUF metadata and padding.
+// SOURCE_BYTES above measures only tensor payloads consumed by preparation.
+const CHECKPOINT_BYTES: u64 = 639_447_744;
+const CHECKPOINT_SHA256: [u8; 32] = [
+    0xe1, 0x50, 0xed, 0x54, 0x4d, 0xfe, 0x60, 0x16, 0x93, 0x0c, 0x02, 0x6a, 0x93, 0x91, 0x3a, 0x5e,
+    0x31, 0x84, 0x18, 0x1e, 0xbf, 0xe6, 0xab, 0x22, 0x23, 0xae, 0x01, 0xdd, 0x04, 0x91, 0x78, 0x4c,
+];
 const STAGING_BYTES: u64 = 4_456_448;
 const PREPARATION_READS: u64 = 347;
 const LOGIT_BYTES: u64 = VOCAB as u64 * 4;
@@ -61,6 +72,21 @@ pub(crate) fn require_process_healthy() -> Result<()> {
     ensure!(
         process_health().load(Ordering::Acquire),
         "HAG cleanup/execution is uncertain; restart the process"
+    );
+    Ok(())
+}
+
+/// A different runtime can quarantine HAG even while the caller is polling.
+/// Preserve caller errors and check the latch before continuing work or
+/// delivering a token. Cleanup and final publication have their own guards.
+pub(super) fn poll_request_control(
+    healthy: &AtomicBool,
+    control: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    control()?;
+    ensure!(
+        healthy.load(Ordering::Acquire),
+        "HAG health failed during generation; restart the process"
     );
     Ok(())
 }
@@ -112,7 +138,10 @@ fn preparation_staging_bytes(capacity: usize) -> Result<u64> {
     let coefficients = u64::try_from(capacity)?
         .checked_mul(128 * 6)
         .context("HAG coefficient upload staging overflows")?;
-    Ok(model_staging_bytes(capacity)?.max(coefficients))
+    // The checkpoint hash buffer is released before preparation starts.
+    Ok(model_staging_bytes(capacity)?
+        .max(coefficients)
+        .max(HASH_CHUNK as u64))
 }
 
 fn attention_recording_bytes(visible: usize) -> Result<u64> {
@@ -175,18 +204,25 @@ fn verify_token_accounting(
     before: NativeExecutionStats,
     after: NativeExecutionStats,
     visible: usize,
+    with_logits: bool,
 ) -> Result<()> {
     ensure!(
         visible <= capacity,
         "HAG visible positions exceed resident capacity"
     );
     let peak = before.auxiliary_peak_bytes.max(auxiliary_bytes(visible)?);
+    // A lookup and one attention/FFN pair per layer are always fenced. The
+    // persistent head adds two weighted RMSNorm dispatches and 38 output tiles
+    // in one submission. Skipping it changes neither recording nor residency.
+    let dispatches = 1 + LAYERS * (127 + 7) + if with_logits { 40 } else { 0 };
+    let submissions = 1 + LAYERS * 2 + u64::from(with_logits);
     ensure!(
         !before.poisoned
             && !after.poisoned
-            && before.dispatch_count.checked_add(3793) == Some(after.dispatch_count)
-            && before.dispatch_attempts.checked_add(3793) == Some(after.dispatch_attempts)
-            && before.logical_submissions.checked_add(58) == Some(after.logical_submissions)
+            && before.dispatch_count.checked_add(dispatches) == Some(after.dispatch_count)
+            && before.dispatch_attempts.checked_add(dispatches) == Some(after.dispatch_attempts)
+            && before.logical_submissions.checked_add(submissions)
+                == Some(after.logical_submissions)
             && before
                 .host_write_bytes
                 .checked_add(recording_write_bytes(visible)?)
@@ -500,17 +536,30 @@ pub(super) fn admit_memory(required: u64, budget: u64, checkpoint_bytes: u64) ->
     )
 }
 
+fn verify_dense_pin(
+    stamp: FileStamp,
+    checkpoint: &Gguf,
+    control: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        stamp.digest(checkpoint, control)? == CHECKPOINT_SHA256,
+        "dense HAG requires the qualified Qwen3-0.6B Q8_0 checkpoint SHA-256"
+    );
+    Ok(())
+}
+
 /// A private direct-read source polls serving control between sequential reads.
 /// Neither successful reads nor cancellation create a checkpoint payload cache.
 struct ControlledSource<'a, 'b> {
-    source: ResidentSource<'a>,
+    checkpoint: &'a Gguf,
+    stamp: FileStamp,
     control: Mutex<&'b mut (dyn FnMut() -> Result<()> + Send)>,
     reads: AtomicU64,
     bytes: AtomicU64,
 }
 impl WeightSource for ControlledSource<'_, '_> {
     fn checkpoint_id(&self) -> CheckpointId {
-        self.source.checkpoint_id()
+        self.checkpoint.checkpoint_id()
     }
     fn load_range(&self, range: &WeightRange, access: WeightAccess) -> Result<ResidentWeight> {
         let mut control = self
@@ -518,8 +567,10 @@ impl WeightSource for ControlledSource<'_, '_> {
             .lock()
             .map_err(|_| anyhow::anyhow!("HAG load control is poisoned"))?;
         control().context("checking HAG control before reading a weight")?;
-        let loaded = self.source.load_range(range, access)?;
+        self.stamp.check_source(self.checkpoint)?;
+        let loaded = ResidentSource::new(self.checkpoint).load_range(range, access)?;
         control().context("checking HAG control after reading a weight")?;
+        self.stamp.check_source(self.checkpoint)?;
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.bytes.fetch_add(range.nbytes(), Ordering::Relaxed);
         Ok(loaded)
@@ -623,24 +674,25 @@ impl HagExecution {
             "HAG queue requires {allocation} bytes, exceeding the configured HAG budget {}",
             hag.memory_budget_bytes
         );
-        let checkpoint_bytes = checkpoint.shards().iter().try_fold(0u64, |sum, path| {
-            let bytes = std::fs::metadata(path)
-                .with_context(|| format!("checking HAG checkpoint file size {}", path.display()))?
-                .len();
-            sum.checked_add(bytes)
-                .context("HAG checkpoint file total overflows")
-        })?;
+        let stamp = FileStamp::single(checkpoint, CHECKPOINT_BYTES)
+            .context("checking the qualified dense Qwen3-0.6B Q8_0 checkpoint")?;
         let required = host_and_device_forecast(
             capacity,
-            checkpoint_bytes,
+            CHECKPOINT_BYTES,
             allocation,
             runtime_headroom_bytes,
             retained_attention_metadata,
         )?;
         phases.emit(Phase::MemoryAdmissionStart);
-        admit_memory(required, memory_budget_bytes, checkpoint_bytes)?;
+        admit_memory(required, memory_budget_bytes, CHECKPOINT_BYTES)?;
         phases.emit(Phase::MemoryAdmissionEnd);
+        // No payload I/O until the full file and device fit. Hash the retained
+        // GGUF handle, then re-sample headroom after the potentially long read.
+        verify_dense_pin(stamp, checkpoint, control)?;
         control().context("checking HAG control before device opening")?;
+        admit_memory(required, memory_budget_bytes, CHECKPOINT_BYTES)?;
+        stamp.check_source(checkpoint)?;
+        require_process_healthy()?;
         let budget = MemoryBudget::new(hag.memory_budget_bytes);
         let mut cleanup = PreparationCleanup {
             budget: &budget,
@@ -653,7 +705,8 @@ impl HagExecution {
             let result: Result<(ResidentDenseModel, Vec<f32>)> = (|| {
                 control().context("checking HAG control before preparation")?;
                 let source = ControlledSource {
-                    source: ResidentSource::new(checkpoint.as_ref()),
+                    checkpoint,
+                    stamp,
                     control: Mutex::new(&mut *control),
                     reads: AtomicU64::new(0),
                     bytes: AtomicU64::new(0),
@@ -722,6 +775,7 @@ impl HagExecution {
         // Cancellation here drops the complete unpublished owner in the explicit
         // model/device order, with the same retained-budget check as normal unload.
         control().context("checking HAG control after preparation")?;
+        stamp.check_source(checkpoint)?;
         phases.emit(Phase::PreparationEnd);
         Ok(owner)
     }
@@ -758,7 +812,7 @@ impl HagExecution {
             self.healthy.store(false, Ordering::Release);
             bail!("HAG model/device is poisoned; restart the process");
         }
-        let mut session = RequestSession::new(resident, &self.healthy, phases)?;
+        let session = RequestSession::new(&self.healthy, phases, || resident.reset())?;
         let audit_sequence = (std::env::var_os("HAG_SERVING_AUDIT").as_deref()
             == Some(std::ffi::OsStr::new("1")))
         .then(|| AUDIT_SEQUENCE.fetch_add(1, Ordering::Relaxed));
@@ -780,12 +834,16 @@ impl HagExecution {
             prompt,
             max_new_tokens,
             eos,
-            &mut observed_control,
+            &mut || poll_request_control(session.healthy, &mut observed_control),
             observed_sink,
             |token, select| {
                 let result = (|| {
                     let before = device.stats()?;
-                    session.resident.step(device, token)?;
+                    if select {
+                        resident.step(device, token)?;
+                    } else {
+                        resident.advance(device, token)?;
+                    }
                     evaluated_positions += 1;
                     phases.position_fenced(evaluated_positions);
                     let after = device.stats()?;
@@ -793,10 +851,11 @@ impl HagExecution {
                         capacity,
                         before,
                         after,
-                        session.resident.visible_positions(),
+                        resident.visible_positions(),
+                        select,
                     )?;
                     if select {
-                        session.resident.read_logits(device, logits)?;
+                        resident.read_logits(device, logits)?;
                         Ok(Some(greedy_token(logits)?))
                     } else {
                         Ok(None)
@@ -809,30 +868,22 @@ impl HagExecution {
             },
             |phase| phases.emit(phase),
         );
-        let cleanup = session.finish();
+        let (result, reset_ok) = session.finish(result, || resident.reset(), observed_control);
         if let Some(request_sequence) = audit_sequence {
-            let poisoned =
-                session.resident.is_poisoned() || !session.healthy.load(Ordering::Acquire);
+            let poisoned = resident.is_poisoned() || !self.healthy.load(Ordering::Acquire);
             let event = RequestAudit::new(
                 request_sequence,
                 evaluated_positions,
                 result.is_ok(),
                 callback_failed.get(),
-                cleanup.is_ok(),
+                reset_ok,
                 poisoned,
             );
             // Explicit qualification telemetry contains only lifecycle counters;
             // it never changes cancellation boundaries or emits prompt/token data.
             eprintln!("HAG_SERVING_AUDIT {event}");
         }
-        match (result, cleanup) {
-            (Ok(output), Ok(())) => Ok(output),
-            (Err(error), Ok(())) => Err(error),
-            (Ok(_), Err(error)) => Err(error),
-            (Err(error), Err(cleanup)) => {
-                Err(error.context(format!("HAG request cleanup also failed: {cleanup:#}")))
-            }
-        }
+        result
     }
 }
 
@@ -900,43 +951,74 @@ impl Drop for HagExecution {
     }
 }
 
+/// A different runtime may quarantine the process while this request resets
+/// or checks its deadline. Sample the shared latch after the final callback,
+/// while the session's unwind guard is still armed.
+pub(super) fn publish_after_cleanup<T>(
+    healthy: &AtomicBool,
+    output: T,
+    control: impl FnOnce() -> Result<()>,
+) -> Result<T> {
+    control().context("checking HAG control after request cleanup")?;
+    ensure!(
+        healthy.load(Ordering::Acquire),
+        "HAG health failed before request publication; restart the process"
+    );
+    Ok(output)
+}
+
 struct RequestSession<'a> {
-    resident: &'a mut ResidentDenseModel,
     healthy: &'a AtomicBool,
     active: bool,
     phases: &'a Recorder,
 }
 impl<'a> RequestSession<'a> {
     fn new(
-        resident: &'a mut ResidentDenseModel,
         healthy: &'a AtomicBool,
         phases: &'a Recorder,
+        reset: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
-        if let Err(error) = session_reset(true, || resident.reset(), |phase| phases.emit(phase)) {
-            healthy.store(false, Ordering::Release);
-            return Err(error);
-        }
-        Ok(Self {
-            resident,
+        // Arm before touching the initial cache state, including on unwind.
+        let session = Self {
             healthy,
             active: true,
             phases,
-        })
+        };
+        session_reset(true, reset, |phase| phases.emit(phase))?;
+        Ok(session)
     }
-    fn finish(&mut self) -> Result<()> {
-        self.active = false;
-        let phases = self.phases;
-        let result = session_reset(false, || self.resident.reset(), |phase| phases.emit(phase));
-        if result.is_err() {
+
+    fn finish<T>(
+        mut self,
+        result: Result<T>,
+        reset: impl FnOnce() -> Result<()>,
+        control: impl FnOnce() -> Result<()>,
+    ) -> (Result<T>, bool) {
+        // Run cleanup independently of request cancellation. The final sink or
+        // reset may have consumed the remaining deadline. Check before reporting
+        // success to either the caller or the audit stream.
+        let cleanup = session_reset(false, reset, |phase| self.phases.emit(phase));
+        let reset_ok = cleanup.is_ok();
+        if !reset_ok {
             self.healthy.store(false, Ordering::Release);
         }
-        result
+        let result = match (result, cleanup) {
+            (Ok(output), Ok(())) => publish_after_cleanup(self.healthy, output, control),
+            (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+            (Err(error), Err(cleanup)) => {
+                Err(error.context(format!("HAG request cleanup also failed: {cleanup:#}")))
+            }
+        };
+        self.active = false;
+        (result, reset_ok)
     }
 }
 impl Drop for RequestSession<'_> {
     fn drop(&mut self) {
         if self.active {
-            let _ = self.finish();
+            // A panic in either reset, execution or a callback leaves state
+            // uncertified. Avoid issuing a second reset during unwinding.
+            self.healthy.store(false, Ordering::Release);
         }
     }
 }
@@ -1015,6 +1097,128 @@ fn greedy_token(logits: &[f32]) -> Result<u32> {
         }
     }
     u32::try_from(best.0).context("HAG selected token does not fit u32")
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    struct Fixture(PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_file(&self.0).ok();
+        }
+    }
+
+    impl Fixture {
+        fn new() -> Result<(Self, Gguf, Vec<u8>)> {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "beholdd-hag-pin-{}-{}.gguf",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut file = std::fs::File::create_new(&path)?;
+            let fixture = Self(path);
+            let mut bytes = b"GGUF".to_vec();
+            bytes.extend(3u32.to_le_bytes());
+            bytes.extend(1u64.to_le_bytes()); // One tensor.
+            bytes.extend(0u64.to_le_bytes()); // No metadata.
+            bytes.extend(1u64.to_le_bytes());
+            bytes.push(b'x');
+            bytes.extend(1u32.to_le_bytes()); // One dimension.
+            bytes.extend(((HASH_CHUNK / 2 + 1) as u64).to_le_bytes());
+            bytes.extend(0u32.to_le_bytes()); // F32.
+            bytes.extend(0u64.to_le_bytes());
+            bytes.resize(64, 0);
+            bytes.resize(64 + 2 * HASH_CHUNK + 4, 7);
+            file.write_all(&bytes)?;
+            drop(file);
+            let checkpoint = Gguf::open(&fixture.0)?;
+            Ok((fixture, checkpoint, bytes))
+        }
+    }
+
+    #[test]
+    fn dense_pin_hashes_the_complete_file_and_stops_on_cancellation() -> Result<()> {
+        let (_fixture, checkpoint, bytes) = Fixture::new()?;
+        assert!(FileStamp::single(&checkpoint, CHECKPOINT_BYTES).is_err());
+        let stamp = FileStamp::single(&checkpoint, bytes.len() as u64)?;
+        let expected: [u8; 32] = Sha256::digest(&bytes).into();
+        assert_eq!(stamp.digest(&checkpoint, &mut || Ok(()))?, expected);
+        let error = verify_dense_pin(stamp, &checkpoint, &mut || Ok(())).unwrap_err();
+        assert!(error.to_string().contains("SHA-256"));
+        let mut polls = 0;
+        let error = stamp
+            .digest(&checkpoint, &mut || {
+                polls += 1;
+                ensure!(polls < 2, "cancelled after first read");
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(polls, 2);
+        assert_eq!(error.to_string(), "cancelled after first read");
+        Ok(())
+    }
+
+    #[test]
+    fn identical_path_replacement_cannot_substitute_an_open_checkpoint() -> Result<()> {
+        let (first, checkpoint, bytes) = Fixture::new()?;
+        let (substitute, _, _) = Fixture::new()?;
+        let stamp = FileStamp::single(&checkpoint, bytes.len() as u64)?;
+        stamp.digest(&checkpoint, &mut || Ok(()))?;
+        std::fs::rename(&substitute.0, &first.0)?;
+        assert!(stamp.check_source(&checkpoint).is_err());
+        assert!(FileStamp::single(&checkpoint, bytes.len() as u64).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn changes_after_a_weight_read_are_refused_before_upload() -> Result<()> {
+        let (fixture, checkpoint, bytes) = Fixture::new()?;
+        let stamp = FileStamp::single(&checkpoint, bytes.len() as u64)?;
+        stamp.digest(&checkpoint, &mut || Ok(()))?;
+        let range = checkpoint.get("x").unwrap().locator().whole_range();
+        let mut polls = 0;
+        let mut control = || -> Result<()> {
+            polls += 1;
+            if polls == 2 {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&fixture.0)?
+                    .set_len(64)?;
+            }
+            Ok(())
+        };
+        let source = ControlledSource {
+            checkpoint: &checkpoint,
+            stamp,
+            control: Mutex::new(&mut control),
+            reads: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+        };
+        let Err(error) = source.load_range(&range, WeightAccess::Cyclic) else {
+            panic!("changed checkpoint supplied an upload");
+        };
+        assert!(error.to_string().contains("changed during preparation"));
+        assert_eq!(source.reads.load(Ordering::Relaxed), 0);
+        assert_eq!(source.bytes.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires BEHOLDD_QWEN3_DENSE_MODEL, reads the full checkpoint without opening DRM"]
+    fn real_dense_qwen3_checkpoint_matches_hag_pin() -> Result<()> {
+        let path = std::env::var_os("BEHOLDD_QWEN3_DENSE_MODEL")
+            .context("set BEHOLDD_QWEN3_DENSE_MODEL to the qualified checkpoint")?;
+        let checkpoint = Gguf::open(PathBuf::from(path))?;
+        let stamp = FileStamp::single(&checkpoint, CHECKPOINT_BYTES)?;
+        verify_dense_pin(stamp, &checkpoint, &mut || Ok(()))
+    }
 }
 
 #[cfg(test)]
@@ -1554,19 +1758,19 @@ mod tests {
                 auxiliary_peak_bytes: peak,
                 ..before
             };
-            verify_token_accounting(capacity, before, after, capacity).unwrap();
-            assert!(verify_token_accounting(CAPACITY, before, after, capacity).is_err());
+            verify_token_accounting(capacity, before, after, capacity, true).unwrap();
+            assert!(verify_token_accounting(CAPACITY, before, after, capacity, true).is_err());
 
             // Reset changes logical visibility, but counters and allocation peaks
             // persist. The next first-position recording writes only its scratch.
             let replay = NativeExecutionStats {
-                dispatch_count: after.dispatch_count + 3793,
-                dispatch_attempts: after.dispatch_attempts + 3793,
-                logical_submissions: after.logical_submissions + 58,
+                dispatch_count: after.dispatch_count + 3753,
+                dispatch_attempts: after.dispatch_attempts + 3753,
+                logical_submissions: after.logical_submissions + 57,
                 host_write_bytes: after.host_write_bytes + 115_028,
                 ..after
             };
-            verify_token_accounting(capacity, after, replay, 1).unwrap();
+            verify_token_accounting(capacity, after, replay, 1, false).unwrap();
             assert!(verify_token_accounting(
                 capacity,
                 after,
@@ -1575,6 +1779,7 @@ mod tests {
                     ..replay
                 },
                 1,
+                false,
             )
             .is_err());
         }
@@ -1614,51 +1819,66 @@ mod tests {
             (2048, 688_580, 143_716),
         ] {
             assert_eq!(recording_write_bytes(visible).unwrap(), writes);
-            let after = after_for(visible, peak);
-            verify_token_accounting(CAPACITY, before, after, visible).unwrap();
-            for bad in [
-                NativeExecutionStats {
-                    host_write_bytes: after.host_write_bytes + 4,
-                    ..after
-                },
-                NativeExecutionStats {
-                    host_read_bytes: 4,
-                    ..after
-                },
-                NativeExecutionStats {
-                    auxiliary_live_bytes: PERSISTENT_AUXILIARY_BYTES + 4,
-                    ..after
-                },
-                NativeExecutionStats {
-                    auxiliary_peak_bytes: peak + 4,
-                    ..after
-                },
-                NativeExecutionStats {
-                    dispatch_count: 3792,
-                    ..after
-                },
-                NativeExecutionStats {
-                    dispatch_attempts: 3794,
-                    ..after
-                },
-                NativeExecutionStats {
-                    logical_submissions: 57,
-                    ..after
-                },
-                NativeExecutionStats {
-                    allocation_bytes: after.allocation_bytes + 4096,
-                    ..after
-                },
-                NativeExecutionStats {
-                    uploaded_weight_bytes: PACKED_BYTES + 4,
-                    ..after
-                },
-                NativeExecutionStats {
-                    poisoned: true,
-                    ..after
-                },
-            ] {
-                assert!(verify_token_accounting(CAPACITY, before, bad, visible).is_err());
+            let full = after_for(visible, peak);
+            let advance = NativeExecutionStats {
+                dispatch_count: 3753,
+                dispatch_attempts: 3753,
+                logical_submissions: 57,
+                ..full
+            };
+            for (with_logits, after) in [(false, advance), (true, full)] {
+                verify_token_accounting(CAPACITY, before, after, visible, with_logits).unwrap();
+                assert!(
+                    verify_token_accounting(CAPACITY, before, after, visible, !with_logits)
+                        .is_err()
+                );
+                for bad in [
+                    NativeExecutionStats {
+                        host_write_bytes: after.host_write_bytes + 4,
+                        ..after
+                    },
+                    NativeExecutionStats {
+                        host_read_bytes: 4,
+                        ..after
+                    },
+                    NativeExecutionStats {
+                        auxiliary_live_bytes: PERSISTENT_AUXILIARY_BYTES + 4,
+                        ..after
+                    },
+                    NativeExecutionStats {
+                        auxiliary_peak_bytes: peak + 4,
+                        ..after
+                    },
+                    NativeExecutionStats {
+                        dispatch_count: after.dispatch_count - 1,
+                        ..after
+                    },
+                    NativeExecutionStats {
+                        dispatch_attempts: after.dispatch_attempts + 1,
+                        ..after
+                    },
+                    NativeExecutionStats {
+                        logical_submissions: after.logical_submissions - 1,
+                        ..after
+                    },
+                    NativeExecutionStats {
+                        allocation_bytes: after.allocation_bytes + 4096,
+                        ..after
+                    },
+                    NativeExecutionStats {
+                        uploaded_weight_bytes: PACKED_BYTES + 4,
+                        ..after
+                    },
+                    NativeExecutionStats {
+                        poisoned: true,
+                        ..after
+                    },
+                ] {
+                    assert!(
+                        verify_token_accounting(CAPACITY, before, bad, visible, with_logits)
+                            .is_err()
+                    );
+                }
             }
         }
         let prior_request = NativeExecutionStats {
@@ -1666,13 +1886,14 @@ mod tests {
             ..before
         };
         let replay = after_for(1, 143_716);
-        verify_token_accounting(CAPACITY, prior_request, replay, 1).unwrap();
+        verify_token_accounting(CAPACITY, prior_request, replay, 1, true).unwrap();
         assert!(
-            verify_token_accounting(CAPACITY, prior_request, after_for(1, 123_232), 1).is_err()
+            verify_token_accounting(CAPACITY, prior_request, after_for(1, 123_232), 1, true)
+                .is_err()
         );
-        assert!(verify_token_accounting(CAPACITY, before, replay, 1).is_err());
-        assert!(verify_token_accounting(CAPACITY, before, replay, 0).is_err());
-        assert!(verify_token_accounting(CAPACITY, before, replay, 2049).is_err());
+        assert!(verify_token_accounting(CAPACITY, before, replay, 1, true).is_err());
+        assert!(verify_token_accounting(CAPACITY, before, replay, 0, true).is_err());
+        assert!(verify_token_accounting(CAPACITY, before, replay, 2049, true).is_err());
         assert!(verify_token_accounting(
             CAPACITY,
             NativeExecutionStats {
@@ -1681,8 +1902,128 @@ mod tests {
             },
             replay,
             1,
+            true,
         )
         .is_err());
+    }
+
+    #[test]
+    fn cancellation_during_final_reset_prevents_success_but_allows_reuse() {
+        let healthy = AtomicBool::new(true);
+        let phases = Recorder::new(false);
+        let cancelled = std::cell::Cell::new(false);
+        let callback_failed = std::cell::Cell::new(false);
+        let session = RequestSession::new(&healthy, &phases, || Ok(())).unwrap();
+        let (result, reset_ok) = session.finish(
+            Ok(42),
+            || {
+                cancelled.set(true);
+                Ok(())
+            },
+            || {
+                callback_failed.set(cancelled.get());
+                ensure!(!cancelled.get(), "deadline expired during reset");
+                Ok(())
+            },
+        );
+        assert!(format!("{:#}", result.as_ref().unwrap_err()).contains("deadline expired"));
+        let audit = RequestAudit::new(
+            1,
+            5,
+            result.is_ok(),
+            callback_failed.get(),
+            reset_ok,
+            !healthy.load(Ordering::Acquire),
+        );
+        assert_eq!(audit.outcome, "cancelled");
+        assert!(audit.reset_ok && !audit.poisoned);
+        assert_eq!(audit.evaluated_positions, 5);
+
+        let retry = RequestSession::new(&healthy, &phases, || Ok(())).unwrap();
+        let (result, reset_ok) = retry.finish(Ok(7), || Ok(()), || Ok(()));
+        assert_eq!(result.unwrap(), 7);
+        assert!(reset_ok && healthy.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn dense_session_does_not_publish_after_late_process_quarantine() {
+        let healthy = AtomicBool::new(true);
+        let phases = Recorder::new(false);
+        let session = RequestSession::new(&healthy, &phases, || Ok(())).unwrap();
+        let (result, reset_ok) = session.finish(
+            Ok(42),
+            || Ok(()),
+            || {
+                // Simulate a second runtime reporting an uncertain retirement.
+                healthy.store(false, Ordering::Release);
+                Ok(())
+            },
+        );
+        assert!(reset_ok);
+        assert!(result.unwrap_err().to_string().contains("health failed"));
+        assert!(!healthy.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn dense_session_preserves_earlier_errors_and_quarantines_failed_resets() {
+        let phases = Recorder::new(false);
+        let healthy = AtomicBool::new(true);
+        assert!(RequestSession::new(&healthy, &phases, || bail!("initial reset")).is_err());
+        assert!(!healthy.load(Ordering::Acquire));
+
+        for reset_fails in [false, true] {
+            let healthy = AtomicBool::new(true);
+            let session = RequestSession::new(&healthy, &phases, || Ok(())).unwrap();
+            let (result, reset_ok) = session.finish(
+                Err::<(), _>(anyhow::anyhow!("cancelled by sink")),
+                || {
+                    ensure!(!reset_fails, "final reset");
+                    Ok(())
+                },
+                || panic!("failed generation must not re-enter request control"),
+            );
+            let message = format!("{:#}", result.unwrap_err());
+            assert!(message.contains("cancelled by sink"));
+            assert_eq!(message.contains("final reset"), reset_fails);
+            assert_eq!(reset_ok, !reset_fails);
+            assert_eq!(healthy.load(Ordering::Acquire), reset_ok);
+        }
+    }
+
+    #[test]
+    fn dense_session_unwind_quarantines_without_retrying_reset() {
+        for fail_at in ["initial", "sink", "final", "publication"] {
+            let healthy = AtomicBool::new(true);
+            let phases = Recorder::new(false);
+            let resets = std::cell::Cell::new(0);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let reset = |stage| {
+                    resets.set(resets.get() + 1);
+                    assert_ne!(fail_at, stage, "reset panic");
+                    Ok(())
+                };
+                let session = RequestSession::new(&healthy, &phases, || reset("initial")).unwrap();
+                assert_ne!(fail_at, "sink", "sink panic");
+                let _ = session.finish(
+                    Ok(()),
+                    || reset("final"),
+                    || {
+                        assert_ne!(fail_at, "publication", "control panic");
+                        Ok(())
+                    },
+                );
+            }));
+            assert!(outcome.is_err());
+            assert!(!healthy.load(Ordering::Acquire));
+            assert_eq!(
+                resets.get(),
+                if matches!(fail_at, "initial" | "sink") {
+                    1
+                } else {
+                    2
+                }
+            );
+        }
     }
 
     #[test]
@@ -1765,6 +2106,51 @@ mod tests {
         assert_eq!(result.stop_token, Some(7));
         assert_eq!(result.finish_reason, GenerationFinishReason::StopToken);
         assert_eq!(phases, [Phase::PrefillStart, Phase::PrefillEnd]);
+    }
+
+    #[test]
+    fn dense_quarantine_stops_delivery_or_the_next_evaluation() {
+        for quarantine_in_sink in [false, true] {
+            let healthy = AtomicBool::new(true);
+            let mut emitted = Vec::new();
+            let mut evaluated = Vec::new();
+            let error = generate_tokens(
+                CAPACITY,
+                &[1],
+                2,
+                99,
+                &mut || poll_request_control(&healthy, &mut || Ok(())),
+                |token| {
+                    emitted.push(token);
+                    healthy.store(false, Ordering::Release);
+                    Ok(())
+                },
+                |token, _| {
+                    evaluated.push(token);
+                    if !quarantine_in_sink {
+                        healthy.store(false, Ordering::Release);
+                    }
+                    Ok(Some(7))
+                },
+                |_| {},
+            )
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("health failed during generation"));
+            assert_eq!(evaluated, [1]);
+            assert_eq!(emitted, if quarantine_in_sink { vec![7] } else { vec![] });
+        }
+    }
+
+    #[test]
+    fn in_flight_quarantine_preserves_a_simultaneous_control_error() {
+        let healthy = AtomicBool::new(true);
+        let error = poll_request_control(&healthy, &mut || {
+            healthy.store(false, Ordering::Release);
+            bail!("caller deadline")
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "caller deadline");
+        assert!(!healthy.load(Ordering::Acquire));
     }
 
     #[test]

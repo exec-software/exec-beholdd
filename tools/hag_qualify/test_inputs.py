@@ -482,13 +482,20 @@ class PrepareTests(unittest.TestCase):
                     {'qualification_kind': ('backend_parity' if original['require_semantic_match']
                                             else 'semantic_and_backend_parity')},
                     {'qualification_kind': None},
+                    {'no_new_privileges': False}, {'cpu_before_native': False},
+                    {'host_start_headroom_bytes': common.START_HEADROOM - 1},
+                    {'host_stop_headroom_bytes': common.STOP_HEADROOM - 1},
+                    {'thermal_poll_seconds': 1.0}, {'thermal_cutoff_c': 95},
+                    {'hag_budget_bytes': 2 * common.GIB},
                 )
                 for change in changes:
                     with self.subTest(change=change):
                         path.write_text(json.dumps({**original, **change}))
                         with self.assertRaisesRegex(ValueError, 'preregistered answer contract differs'):
                             common.approved_contract(directory)
-                for missing in ('qualification_kind', 'require_semantic_match'):
+                for missing in ('qualification_kind', 'require_semantic_match', 'no_new_privileges',
+                                'host_start_headroom_bytes', 'host_stop_headroom_bytes', 'thermal_poll_seconds',
+                                'hag_budget_bytes', 'cpu_before_native'):
                     document = dict(original)
                     del document[missing]
                     path.write_text(json.dumps(document))

@@ -1,0 +1,115 @@
+//! GFX1151 visual encoder programs. The emitter adds the same 64 fetch
+//! padding words as the assembly sources. Reassemble with
+//! `python3 tools/verify_hag_vision_ops.py` to check the embedded words.
+//!
+//! LayerNorm takes one F32 row, concatenated scale and bias, and a separate
+//! output. It uses one wave per row, population variance and 1e-6f32 epsilon.
+//! In-place GELUs use only descriptor two and ceil(elements / 64) groups.
+//! All three kernels require disjoint descriptors and scalars [1..4608, 1].
+
+pub(crate) fn program_bytes() -> [Vec<u8>; 3] {
+    [LAYER_NORM, TANH_GELU, GAUSSIAN_GELU].map(super::padded_shader)
+}
+
+#[rustfmt::skip]
+const LAYER_NORM: &[u32] = &[
+    0xb0802006, 0xbf06800e, 0xbfa10075, 0xbf06800c, 0xbfa20073, 0xbf08ff0c, 0x00001200,
+    0xbfa20070, 0xbf06810d, 0xbfa1006e, 0x8410820c, 0x360000ff, 0x000003ff, 0xbf800007,
+    0x30000082, 0xbf800007, 0x7c980010, 0xbf800007, 0x8bfe6a7e, 0xbf800007, 0xbfa50063,
+    0x7e040280, 0x7e060280, 0xbe8f0080, 0xe0500000, 0x0f000600, 0xbf8903f7, 0x7e0c2106,
+    0xbf800007, 0xd7270002, 0x00020d02, 0xbf800007, 0x800f840f, 0xbf0a100f, 0xbfa2fff5,
+    0x7e082c0c, 0xbf800007, 0x7e0c5f04, 0xbf800007, 0xd7280006, 0x00020d02, 0xbf800007,
+    0xd6140002, 0x240a0906, 0xbf800007, 0x7e085f04, 0xbf800007, 0xd6140002, 0x041a0902,
+    0xbf800007, 0x7e080280, 0x7e0a0280, 0xbe8f0080, 0xe0500000, 0x0f000600, 0xbf8903f7,
+    0x7e0c2106, 0xbf800007, 0xd7270006, 0x40020506, 0xbf800007, 0xd7280006, 0x00020d06,
+    0xbf800007, 0xd7270004, 0x00020d04, 0xbf800007, 0x800f840f, 0xbf0a100f, 0xbfa2ffef,
+    0x7e0c2c0c, 0xbf800007, 0x7e0c5f06, 0xbf800007, 0xd7280004, 0x00020d04, 0xbf800007,
+    0x7e0c02ff, 0x358637bd, 0xbf800007, 0x7e0c2106, 0xbf800007, 0xd7270004, 0x00020d04,
+    0xbf800007, 0x7e086304, 0xbf800007, 0xe0500000, 0x80400600, 0xe0500000, 0x80410100,
+    0xbf8903f7, 0x7e0c2106, 0xbf800007, 0xd7270006, 0x40020506, 0xbf800007, 0xd7280006,
+    0x00020906, 0xbf800007, 0x7e0c1f06, 0xbf800007, 0x100c0306, 0xbf800007, 0xe0500000,
+    0x10410100, 0xbf8903f7, 0x060c0306, 0xbf800007, 0xe0680000, 0x80420600, 0xbc7c0000,
+    0x4a0000ff, 0x00000100, 0xbf800007, 0x7c980010, 0xbf800007, 0x8bfe6a7e, 0xbf800007,
+    0xbfa6ffdf, 0xbfb60003, 0xbfb00000,
+];
+
+#[rustfmt::skip]
+const TANH_GELU: &[u32] = &[
+    0xb0802006, 0xbf08ff0e, 0x00000047, 0xbfa2003e, 0xbf06800c, 0xbfa2003c, 0xbf08ff0c,
+    0x00001200, 0xbfa20039, 0xbf06810d, 0xbfa10037, 0x360000ff, 0x000003ff, 0xbf800007,
+    0xd6460000, 0x04010c0e, 0xbf800007, 0x7c98000c, 0xbf800007, 0x8bfe6a7e, 0xbf800007,
+    0xbfa5002c, 0x30000082, 0xbf800007, 0xe0500000, 0x80420100, 0xbf8903f7, 0x100402ff,
+    0x3d372713, 0xbf800007, 0x10040302, 0xbf800007, 0x10040302, 0xbf800007, 0x06040501,
+    0xbf800007, 0x100404ff, 0x3f4c422a, 0xbf800007, 0x360604ff, 0x80000000, 0x360404ff,
+    0x7fffffff, 0xbf800007, 0x100404ff, 0xc038aa3b, 0xbf800007, 0x7e044b02, 0xbf800007,
+    0x060804f2, 0x080404f2, 0xbf800007, 0x7e085504, 0xbf800007, 0x10040902, 0xbf800007,
+    0x3a040503, 0xbf800007, 0x060404f2, 0x100202f0, 0xbf800007, 0x10020501, 0xbf800007,
+    0xe0680000, 0x80420100, 0xbc7c0000, 0xbfb60003, 0xbfb00000,
+];
+
+#[rustfmt::skip]
+const GAUSSIAN_GELU: &[u32] = &[
+    0xb0802006, 0xbf08ff0e, 0x00000047, 0xbfa20082, 0xbf06800c, 0xbfa20080, 0xbf08ff0c,
+    0x00001200, 0xbfa2007d, 0xbf06810d, 0xbfa1007b, 0x360000ff, 0x000003ff, 0xbf800007,
+    0xd6460000, 0x04010c0e, 0xbf800007, 0x7c98000c, 0xbf800007, 0x8bfe6a7e, 0xbf800007,
+    0xbfa50070, 0x30000082, 0xbf800007, 0xe0500000, 0x80420100, 0xbf8903f7, 0x360402ff,
+    0x7fffffff, 0xbf800007, 0x7c9804ff, 0x41000000, 0xbf800007, 0x8b906a7e, 0x91fe6a7e,
+    0xbf800007, 0xbfa50009, 0x20060280, 0x7c9804ff, 0x7f800000, 0xbf800007, 0x02060701,
+    0xbf800007, 0xe0680000, 0x80420300, 0xbc7c0000, 0xbefe0110, 0xbf800007, 0xbfa50055,
+    0x7e042101, 0xbf800007, 0xd7280002, 0x00020502, 0xbf800007, 0x7e080280, 0x7e0a02ff,
+    0x3ff00000, 0x7e0c0280, 0x7e0e02ff, 0x3ff00000, 0xbe8f00ff, 0x00000101, 0x7e002c0f,
+    0xbf800007, 0x7e005f00, 0xbf800007, 0xd7280000, 0x00020102, 0xbf800007, 0xd7280004,
+    0x00020104, 0xbf800007, 0xd7270004, 0x000208f2, 0xbf800007, 0x808f810f, 0x7e002c0f,
+    0xbf800007, 0x7e005f00, 0xbf800007, 0xd7280000, 0x00020102, 0xbf800007, 0xd7280006,
+    0x00020106, 0xbf800007, 0xd7270006, 0x00020cf2, 0xbf800007, 0x808f810f, 0xbf08810f,
+    0xbfa2ffe2, 0x7e0c5f06, 0xbf800007, 0xd7280004, 0x00020d04, 0xbf800007, 0xd71f0000,
+    0x000100c1, 0xbf800007, 0xd7200000, 0x000200c1, 0xbf800007, 0xd6460000, 0x04010c0e,
+    0xbf800007, 0x30000082, 0xbf800007, 0xe0500000, 0x80420100, 0xbf8903f7, 0x7e042101,
+    0x7e0c02ff, 0x33d43651, 0x7e0e02ff, 0x3fd98845, 0xbf800007, 0xd7280004, 0x00020d04,
+    0xbf800007, 0xd7280004, 0x00020504, 0xbf800007, 0xd7270004, 0x000208f0, 0xbf800007,
+    0xd7280004, 0x00020504, 0xbf800007, 0x7e021f04, 0xbf800007, 0xe0680000, 0x80420100,
+    0xbc7c0000, 0xbfb60003, 0xbfb00000,
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn programs_are_padded_and_keep_their_vision_slots() {
+        let library = super::super::vision_program_bytes();
+        for ((slot, size), program) in [(1, 744), (2, 528), (4, 800)]
+            .into_iter()
+            .zip(program_bytes())
+        {
+            assert_eq!(program.len(), size);
+            assert_eq!(library[slot], program);
+            assert_eq!(&program[size - 256..], [0x00, 0x00, 0x9f, 0xbf].repeat(64));
+        }
+    }
+
+    // Scalar model of the bounded positive series used by the merger kernel.
+    // Native reciprocal precision and mode flags still need device checks.
+    #[test]
+    fn gaussian_ratio_matches_forward_density_series_through_both_tails() {
+        for i in -2047..=2047 {
+            let x = f64::from(i) / 256.0;
+            let square = x * x;
+            let (mut h, mut e) = (1., 1.);
+            for k in (1..=128).rev() {
+                h = 1. + h * (square * f64::from(2 * k + 1).recip());
+                e = 1. + e * (square * f64::from(2 * k).recip());
+            }
+            let ratio = (h * e.recip()) * f64::from_bits(0x3fd9_8845_33d4_3651);
+            let actual = x * (0.5 + x * ratio);
+            let mut term = x;
+            let mut sum = x;
+            for k in 1..=128 {
+                term *= square / f64::from(2 * k + 1);
+                sum += term;
+            }
+            let reference = x * (0.5 + sum * (-0.5 * square).exp() / std::f64::consts::TAU.sqrt());
+            assert!((actual - reference).abs() < 1e-12, "x={x}");
+        }
+    }
+}

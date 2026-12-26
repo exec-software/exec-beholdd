@@ -14,6 +14,7 @@ except ImportError:
 GIB = 1024 ** 3
 MEMORY_LIMIT = 2 * GIB
 STOP_CGROUP_BYTES = 1536 * 1024 ** 2
+PROCESS_MEMORY_STOP = 'process memory reached the 1536-MiB early-stop threshold'
 START_HEADROOM = 8 * GIB
 STOP_HEADROOM = 4 * GIB
 ROOT = Path(__file__).resolve().parent
@@ -185,10 +186,24 @@ def validate_ui_client_host(profile, value='separate'):
     return value
 
 
+def require_model_backend(descriptor, backend, *, replay_root=None):
+    """Live discovery must name its route. Only older frozen contracts may omit it."""
+    if type(descriptor) is not dict or backend not in ('cpu', 'hag'):
+        raise ValueError('invalid model execution backend check')
+    if 'execution_backend' not in descriptor and replay_root is not None:
+        contract = read_json(replay_root / 'qualification-contract.json')
+        if 'require_model_execution_backend' not in contract:
+            return
+    if descriptor.get('execution_backend') != backend:
+        raise ValueError(f'model execution backend differs: expected {backend}')
+
+
 def approved_contract(root=ROOT):
     contract = read_json(root / 'qualification-contract.json')
     if contract.get('status') != 'approved_before_execution':
         raise ValueError('answer fixtures and bounds must be approved before execution')
+    if 'require_model_execution_backend' in contract and contract['require_model_execution_backend'] is not True:
+        raise ValueError('model execution backend evidence cannot be disabled')
     spec = profile_spec(contract.get('profile'))
     ui_client_host = validate_ui_client_host(spec['profile'], contract.get('ui_client_host')
         if spec['profile'] in UI_PROFILES else contract.get('ui_client_host', 'separate'))
@@ -207,7 +222,10 @@ def approved_contract(root=ROOT):
                 'hag_charge_bytes': 681910272, 'runtime_combined_forecast_bytes': 1556061376,
                 'process_memory_max_bytes': MEMORY_LIMIT, 'process_early_stop_bytes': STOP_CGROUP_BYTES,
                 'swap_max_bytes': 0, 'cpu_quota_percent': 75, 'tasks_max': 64,
-                'thermal_cutoff_c': 90, 'child_timeout_seconds': CHILD_SECONDS,
+                'cpu_before_native': True, 'no_new_privileges': True,
+                'host_start_headroom_bytes': START_HEADROOM, 'host_stop_headroom_bytes': STOP_HEADROOM,
+                'hag_budget_bytes': 768 * 1024 ** 2,
+                'thermal_cutoff_c': 90, 'thermal_poll_seconds': 0.1, 'child_timeout_seconds': CHILD_SECONDS,
                 'service_timeout_seconds': SERVICE_SECONDS, 'outer_timeout_seconds': OUTER_SECONDS}
     if spec['profile'] in GROUNDED_PROFILES:
         expected.update(capacity=512, max_new_tokens=128, maximum_prompt_tokens=93,
@@ -260,11 +278,9 @@ def approved_contract(root=ROOT):
         expected.update(max_new_tokens=1, maximum_prompt_tokens=9, exact_prompt_tokens=9,
                         cancel_max_tokens=16, maximum_cancel_evaluated_positions=24,
                         require_eos_stop=False, require_complete_final_answer=False,
-                        live_cancellation_qualified=True, cpu_before_native=True,
+                        live_cancellation_qualified=True,
                         exact_cpu_text_usage_finish_parity=True,
-                        runtime_forecast_policy='standalone_retained_metadata_upper_bound',
-                        no_new_privileges=True, host_start_headroom_bytes=START_HEADROOM,
-                        host_stop_headroom_bytes=STOP_HEADROOM, thermal_poll_seconds=0.1)
+                        runtime_forecast_policy='standalone_retained_metadata_upper_bound')
     if spec['profile'] == GENERATED_HISTORY_PROFILE:
         if any(key.startswith('timing_') or key in ('no_timing_speed_threshold', 'overflow_max_tokens',
                'cold_nonstream_refusals', 'warm_stream_refusals') for key in contract):
@@ -275,12 +291,10 @@ def approved_contract(root=ROOT):
                         client_nonstream=True, required_client_max_evaluated_tokens=2048,
                         client_chat_requests=2, client_stream_requests=0, generated_history_required=True,
                         history_source='same-backend-raw-first-answer', prompt_inspector_required=True,
-                        live_cancellation_qualified=False, cpu_before_native=True,
+                        live_cancellation_qualified=False,
                         exact_cpu_text_usage_finish_parity=True, require_eos_stop=True,
                         require_complete_final_answer=True,
-                        runtime_forecast_policy='standalone_retained_metadata_upper_bound',
-                        no_new_privileges=True, host_start_headroom_bytes=START_HEADROOM,
-                        host_stop_headroom_bytes=STOP_HEADROOM, thermal_poll_seconds=0.1)
+                        runtime_forecast_policy='standalone_retained_metadata_upper_bound')
         turns = contract.get('turn_evaluation_ceilings')
         if type(turns) is not list or any(type(value) is not int for value in turns) or turns != [594, 618]:
             raise ValueError('generated conversation per-turn bounds differ')
@@ -294,12 +308,10 @@ def approved_contract(root=ROOT):
                         client_nonstream=False, required_client_max_evaluated_tokens=2048,
                         client_chat_requests=0, client_stream_requests=2, generated_history_required=True,
                         history_source='same-backend-raw-first-answer', prompt_inspector_required=True,
-                        live_cancellation_qualified=False, cpu_before_native=True,
+                        live_cancellation_qualified=False,
                         exact_cpu_text_usage_finish_parity=True, require_eos_stop=True,
                         require_complete_final_answer=True,
                         runtime_forecast_policy='standalone_retained_metadata_upper_bound',
-                        no_new_privileges=True, host_start_headroom_bytes=START_HEADROOM,
-                        host_stop_headroom_bytes=STOP_HEADROOM, thermal_poll_seconds=0.1,
                         wire_stream=True, wire_temperature='omitted', ui_client_host=ui_client_host,
                         broker_delivery='buffered-sse-after-parity-reset', ui_closeout_required=True)
         turns = contract.get('turn_evaluation_ceilings')
@@ -318,14 +330,12 @@ def approved_contract(root=ROOT):
                         required_client_max_evaluated_tokens=2048,
                         client_chat_requests=0, client_stream_requests=2, generated_history_required=False,
                         prompt_inspector_required=True, live_cancellation_qualified=True,
-                        cpu_before_native=True, exact_cpu_text_usage_finish_parity=True,
+                        exact_cpu_text_usage_finish_parity=True,
                         require_eos_stop=False, require_complete_final_answer=False,
                         reuse_require_eos_stop=True, reuse_require_complete_final_answer=True,
                         fresh_conversation_reuse_required=True, same_server_reuse_required=True,
                         cancel_after_visible_numeric_content=True,
                         runtime_forecast_policy='standalone_retained_metadata_upper_bound',
-                        no_new_privileges=True, host_start_headroom_bytes=START_HEADROOM,
-                        host_stop_headroom_bytes=STOP_HEADROOM, thermal_poll_seconds=0.1,
                         wire_stream=True, wire_temperature='omitted', ui_client_host=ui_client_host,
                         broker_delivery='live-sse-stop-then-buffered-parity-reset', ui_closeout_required=True)
         for key, values in (('turn_max_new_tokens', [64, 16]),
@@ -556,16 +566,48 @@ def verify_limits(actual, status, trace):
         raise ValueError('HAG_TRACE_SUBMISSION must be exactly 0')
 
 
-def clean_memory(before, after):
-    return (0 <= after['memory_peak_bytes'] <= MEMORY_LIMIT and after['swap_current_bytes'] == 0
-            and after.get('swap_peak_bytes') in (None, 0)
-            and all(after['memory_events'].get(name, 0) == before['memory_events'].get(name, 0) == 0
-                    for name in ('high', 'max', 'oom', 'oom_kill', 'oom_group_kill')))
-
-
 def require_process_headroom(snapshot):
-    if snapshot['memory_current_bytes'] >= STOP_CGROUP_BYTES:
-        raise ValueError('process memory reached the 1536-MiB early-stop threshold')
+    """A burst can end between polls, but memory.peak still records it."""
+    if type(snapshot) is not dict:
+        raise ValueError('missing cgroup memory snapshot')
+    current = snapshot.get('memory_current_bytes')
+    peak = snapshot.get('memory_peak_bytes')
+    if type(current) is not int or type(peak) is not int or not 0 <= current <= peak:
+        raise ValueError('invalid current or peak cgroup memory counter')
+    if peak >= STOP_CGROUP_BYTES:
+        raise ValueError(PROCESS_MEMORY_STOP)
+
+
+def clean_memory(before, after):
+    for snapshot in (before, after):
+        try:
+            require_process_headroom(snapshot)
+        except ValueError:
+            return False
+        events = snapshot.get('memory_events')
+        if type(events) is not dict:
+            return False
+        counters = [events.get(name) for name in ('high', 'max', 'oom', 'oom_kill')]
+        counters.extend((events.get('oom_group_kill', 0), snapshot.get('swap_current_bytes')))
+        if snapshot.get('swap_peak_bytes') is not None:
+            counters.append(snapshot['swap_peak_bytes'])
+        if any(type(value) is not int or value != 0 for value in counters):
+            return False
+    return before['memory_peak_bytes'] <= after['memory_peak_bytes']
+
+
+def require_stage_memory(result):
+    """Recheck retained evidence before admitting another stage or closing out."""
+    minimum = result.get('minimum_available_bytes')
+    peak = result.get('cgroup_memory_peak_bytes')
+    if (type(minimum) is not int or minimum < STOP_HEADROOM
+            or type(peak) is not int or not 0 <= peak < STOP_CGROUP_BYTES):
+        raise ValueError('stage memory supervision limits differ')
+    child = result.get('child')
+    if (type(child) is not dict or child.get('memory_clean') is not True
+            or not clean_memory(child.get('memory_before'), child.get('memory_after'))
+            or child['memory_after']['memory_peak_bytes'] > peak):
+        raise ValueError('stage child memory supervision limits differ')
 
 
 def stage_deadlines(mode, root=ROOT):

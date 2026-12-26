@@ -1,0 +1,13 @@
+# Qwen3-VL-8B-Instruct, CPU text generation only. No projector required.
+# Paths resolve relative to this file. Streaming reads weights again per token.
+memory_budget_bytes: 1610612736 # 1.5 GiB
+runtime_headroom_bytes: 536870912 # 512 MiB
+
+models:
+  - id: qwen3-vl-8b-text
+    path: models/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf
+    task: completion
+    execution_backend: cpu
+    weight_mode: streaming
+    fit_policy: exact
+    allow_unsafe_storage: false

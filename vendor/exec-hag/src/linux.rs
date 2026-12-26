@@ -1,3 +1,6 @@
+// Copyright (C) 2008 - 2026 Execute Software.  All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Linux AMDGPU discovery and bounded GEM memory ownership.
 //!
 //! Normal memory APIs do not submit compute commands. The optional `native-probe`

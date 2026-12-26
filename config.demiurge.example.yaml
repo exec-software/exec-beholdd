@@ -1,0 +1,15 @@
+# Standalone CPU byte completion. Supply the original checkpoint locally.
+# The full-file SHA-256 must match the selected checkpoint.
+memory_budget_bytes: 268435456
+runtime_headroom_bytes: 134217728
+models:
+  - id: demiurge
+    path: checkpoints/397ffbac96c2ddd85189ac954b992b5918859bffead683937133b7479ff23ce7.pt
+    task: completion
+    execution_backend: cpu
+    weight_mode: resident
+    fit_policy: exact
+    demiurge:
+      display_name: Demiurge
+      sha256: "397ffbac96c2ddd85189ac954b992b5918859bffead683937133b7479ff23ce7"
+      max_output_bytes: 320

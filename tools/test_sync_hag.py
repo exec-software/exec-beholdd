@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Hardware-free tests for the standalone HAG source snapshot contract."""
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -13,6 +14,24 @@ from unittest.mock import patch
 SPEC = importlib.util.spec_from_file_location("sync_hag", Path(__file__).with_name("sync-hag.py"))
 sync_hag = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(sync_hag)
+
+
+class VendoredHagIntegrityTests(unittest.TestCase):
+    def test_checked_in_snapshot_matches_its_provenance_without_an_upstream_checkout(self):
+        repository = Path(__file__).resolve().parents[1]
+        destination = repository / "vendor" / "exec-hag"
+        sync_hag.validate_destination(repository, destination)
+        manifest = json.loads(sync_hag.read_regular(destination, sync_hag.PROVENANCE))
+        self.assertIsInstance(manifest["source"]["dirty"], bool)
+        self.assertRegex(manifest["source"]["revision"], r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+        self.assertEqual(set(manifest["files"]), set(sync_hag.FILES))
+        for relative in sync_hag.FILES:
+            with self.subTest(relative=relative):
+                data = sync_hag.read_regular(destination, relative)
+                self.assertEqual(
+                    manifest["files"][relative],
+                    {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)},
+                )
 
 
 class SyncHagTests(unittest.TestCase):
@@ -87,6 +106,30 @@ class SyncHagTests(unittest.TestCase):
         self.assertNotEqual(changed["files"]["src/budget.rs"], original["files"]["src/budget.rs"])
         self.assertEqual(self.synchronize(check=True), changed)
 
+    def test_public_build_inputs_are_vendored_without_upstream_governance(self):
+        governance = {"README.md", "CONTRIBUTING.md", "CONTRIBUTORS.md", "SECURITY.md"}
+        for relative in governance:
+            (self.source / relative).write_text("upstream only\n")
+        manifest = self.synchronize()
+        required = {
+            "VERSION", "LICENSE", "thirdparty.md", "include/exec_hag.h",
+            "docs/development.md", "docs/publication.md", "scripts/check_public_tree.py",
+            "tools/audit_secrets.py", ".gitleaks.toml",
+        }
+        self.assertTrue(required.issubset(manifest["files"]))
+        self.assertTrue(governance.isdisjoint(manifest["files"]))
+        for relative in governance:
+            self.assertFalse((self.destination / relative).exists())
+
+    def test_missing_public_header_prevents_partial_snapshot_update(self):
+        self.synchronize()
+        original = (self.destination / "thirdparty.md").read_bytes()
+        (self.source / "thirdparty.md").write_text("updated notices\n")
+        (self.source / "include/exec_hag.h").unlink()
+        with self.assertRaisesRegex(sync_hag.SyncError, "required file is missing.*exec_hag.h"):
+            self.synchronize()
+        self.assertEqual((self.destination / "thirdparty.md").read_bytes(), original)
+
     def test_check_missing_snapshot_creates_nothing(self):
         with self.assertRaisesRegex(sync_hag.SyncError, "differs from source"):
             self.synchronize(check=True)
@@ -94,11 +137,11 @@ class SyncHagTests(unittest.TestCase):
 
     def test_check_detects_source_drift_without_modifying_snapshot(self):
         self.synchronize()
-        original = (self.destination / "README.md").read_bytes()
-        (self.source / "README.md").write_text("new documentation\n")
-        with self.assertRaisesRegex(sync_hag.SyncError, "README.md"):
+        original = (self.destination / "thirdparty.md").read_bytes()
+        (self.source / "thirdparty.md").write_text("new documentation\n")
+        with self.assertRaisesRegex(sync_hag.SyncError, "thirdparty.md"):
             self.synchronize(check=True)
-        self.assertEqual((self.destination / "README.md").read_bytes(), original)
+        self.assertEqual((self.destination / "thirdparty.md").read_bytes(), original)
 
     def test_check_detects_snapshot_tampering(self):
         self.synchronize()
@@ -221,7 +264,7 @@ class SyncHagTests(unittest.TestCase):
         self.synchronize()
         outside = self.root / "unrelated.txt"
         outside.write_text("keep this\n")
-        managed = self.destination / "README.md"
+        managed = self.destination / "thirdparty.md"
         managed.unlink()
         managed.symlink_to(outside)
         with self.assertRaisesRegex(sync_hag.SyncError, "refusing symlink"):
@@ -230,20 +273,20 @@ class SyncHagTests(unittest.TestCase):
 
     def test_unrelated_destination_files_are_preserved_and_prevent_any_overwrite(self):
         self.synchronize()
-        original = (self.destination / "README.md").read_bytes()
+        original = (self.destination / "thirdparty.md").read_bytes()
         (self.destination / "personal-notes.txt").write_text("keep me\n")
-        (self.source / "README.md").write_text("new source\n")
+        (self.source / "thirdparty.md").write_text("new source\n")
         with self.assertRaisesRegex(sync_hag.SyncError, "unrelated entries"):
             self.synchronize()
-        self.assertEqual((self.destination / "README.md").read_bytes(), original)
+        self.assertEqual((self.destination / "thirdparty.md").read_bytes(), original)
         self.assertEqual((self.destination / "personal-notes.txt").read_text(), "keep me\n")
 
     def test_nonempty_destination_without_ownership_is_not_overwritten(self):
         self.destination.mkdir(parents=True)
-        (self.destination / "README.md").write_text("unowned\n")
+        (self.destination / "thirdparty.md").write_text("unowned\n")
         with self.assertRaisesRegex(sync_hag.SyncError, "without ownership provenance"):
             self.synchronize()
-        self.assertEqual((self.destination / "README.md").read_text(), "unowned\n")
+        self.assertEqual((self.destination / "thirdparty.md").read_text(), "unowned\n")
 
     def test_invalid_provenance_is_not_claimed_as_owned(self):
         self.synchronize()
@@ -260,7 +303,7 @@ class SyncHagTests(unittest.TestCase):
             result = collect(source)
             calls += 1
             if calls == 1:
-                (source / "README.md").write_text("changed during collection\n")
+                (source / "thirdparty.md").write_text("changed during collection\n")
             return result
 
         with patch.object(sync_hag, "collect_snapshot", side_effect=collect_then_mutate):

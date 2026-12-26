@@ -140,7 +140,7 @@ class PhaseDiagnosticsTests(unittest.TestCase):
             root = self.root / str(grounded)
             root.mkdir()
             server = Mock(root=root, port=12345)
-            server.json.return_value = (200, {'data': [{'id': worker.MODEL_ID, 'loaded': False,
+            server.json.return_value = (200, {'data': [{'id': worker.MODEL_ID, 'loaded': False, 'execution_backend': 'hag',
                                                        'execution_limits': {'max_evaluated_tokens': 2048}}]})
             process = Mock(pid=12345, returncode=1)
             process.poll.return_value = 1
@@ -190,6 +190,7 @@ class PhaseDiagnosticsTests(unittest.TestCase):
              patch.object(worker, 'Server') as server, \
              patch.object(worker, 'complete', return_value=(answer, 1)), \
              patch.object(worker, 'audit_events', return_value=[]), patch('builtins.print'):
+            server.return_value.__enter__.return_value.identity.return_value = 'cpu'
             worker.execute('cpu-reference', self.root)
         server.assert_called_once_with(self.root, 'cpu', 'cpu-reference', 2048, PROFILE, phase_diagnostics=self.policy)
         self.assertEqual(worker.read_json(self.root/'cpu-reference.json')['identities'], identities)

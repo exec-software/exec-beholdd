@@ -37,3 +37,31 @@ required-features = ["hag-native"]
 [[example]]
 name = "hag_ffn_probe"
 required-features = ["hag-native"]
+
+[[example]]
+name = "hag_attention_probe"
+required-features = ["hag-native"]
+
+[[example]]
+name = "hag_embedding_probe"
+required-features = ["hag-native"]
+
+[[example]]
+name = "hag_kquant_probe"
+required-features = ["hag-native"]
+
+[[example]]
+name = "hag_sigmoid_probe"
+required-features = ["hag-native"]
+
+[[example]]
+name = "hag_delta_probe"
+required-features = ["hag-native"]
+
+[[example]]
+name = "hag_finite_probe"
+required-features = ["hag-native"]
+
+[[example]]
+name = "hag_kquant_large_tile_probe"
+required-features = ["hag-native"]

@@ -61,6 +61,118 @@ class ReleaseBoundaryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release.verify_binary(binary, 'GLIBC_2.31')
 
+    def test_dynamic_dependencies_are_actual_loader_entries(self):
+        dynamic = (' 0x0000000000000001 (NEEDED)  Shared library: [libm.so.6]\n'
+                   ' 0x0000000000000001 (NEEDED)  Shared library: [libc.so.6]\n')
+        with tempfile.TemporaryDirectory() as temporary:
+            binary = Path(temporary) / 'beholdd'
+            binary.write_bytes(b'\x7fELF ggml type; llama.cpp reference')
+            with patch.object(release.subprocess, 'check_output', return_value=dynamic) as readelf:
+                self.assertEqual(release.linked_libraries(binary), ['libc.so.6', 'libm.so.6'])
+                self.assertEqual(readelf.call_args.args[0], ['readelf', '--dynamic', '--wide', str(binary)])
+                self.assertEqual(readelf.call_args.kwargs['env']['LC_ALL'], 'C')
+            for entry in ['(NEEDED) Shared library: [libllama.so.0]',
+                          '(NEEDED) Shared library: [libggml-cpu.so]',
+                          '(NEEDED) Shared library: [/opt/custom/libm.so.6]',
+                          '(NEEDED) missing filename', '(RPATH) Library rpath: [/opt/custom]',
+                          '(RUNPATH) Library runpath: [$ORIGIN]', '(FILTER) [libllama.so]']:
+                with self.subTest(entry=entry), patch.object(
+                        release.subprocess, 'check_output', return_value=dynamic + ' 0x1 ' + entry):
+                    with self.assertRaisesRegex(ValueError, 'unexpected'):
+                        release.linked_libraries(binary)
+            with patch.object(release.subprocess, 'check_output', return_value='no dynamic section'):
+                with self.assertRaisesRegex(ValueError, 'evidence'):
+                    release.linked_libraries(binary)
+
+    def test_standalone_executable_has_no_worker_launch_imports(self):
+        main = '   8: 0000000000000000     0 FUNC GLOBAL DEFAULT UND __libc_start_main@GLIBC_2.34 (2)\n'
+        for name in ['fork', 'execve', 'execvp', 'posix_spawn', 'posix_spawnp', 'popen', 'system']:
+            with self.subTest(name=name), patch.object(
+                    release.subprocess, 'check_output', return_value=main + main.replace('__libc_start_main', name)):
+                with self.assertRaisesRegex(ValueError, 'launch imports'):
+                    release.verify_standalone_imports('binary')
+        with patch.object(release.subprocess, 'check_output', return_value=main):
+            release.verify_standalone_imports('binary')
+        with patch.object(release.subprocess, 'check_output', return_value=''):
+            with self.assertRaisesRegex(ValueError, 'evidence'):
+                release.verify_standalone_imports('binary')
+
+    def test_standalone_graph_rejects_workers_unified_through_another_crate(self):
+        metadata = {'packages': [{'id': 'cli', 'name': 'beholdd-cli'},
+                                 {'id': 'rt', 'name': 'beholdd-runtime'}],
+                    'resolve': {'root': 'cli', 'nodes': [
+                        {'id': 'cli', 'deps': [{'pkg': 'rt', 'dep_kinds': [{'kind': None}]}]},
+                        {'id': 'rt', 'deps': [], 'features': ['managed-workers']}]}}
+        with self.assertRaisesRegex(ValueError, 'managed workers'):
+            release.release_packages(metadata)
+
+    def test_release_graph_follows_renamed_transitive_build_and_normal_edges(self):
+        def edge(kind):
+            return {'pkg': 'bindings', 'name': 'renamed', 'dep_kinds': [{'kind': kind}]}
+        dependency = {'id': 'bindings', 'name': 'llama-cpp-sys-2'}
+        transitive = {'id': 'kernel', 'deps': [edge('dev')]}
+        metadata = {'packages': [{'id': 'cli', 'name': 'beholdd-cli'},
+                                 {'id': 'kernel', 'name': 'beholdd-kernel'}, dependency,
+                                 {'id': 'unused', 'name': 'ggml'}],
+                    'resolve': {'root': 'cli', 'nodes': [
+                        {'id': 'cli', 'deps': [{'pkg': 'kernel', 'dep_kinds': [{'kind': None}]}]},
+                        transitive, {'id': 'bindings', 'deps': []}]}}
+        self.assertEqual([p['name'] for p, _ in release.release_packages(metadata)],
+                         ['beholdd-cli', 'beholdd-kernel'])
+        for kind in [None, 'build']:
+            transitive['deps'] = [edge(kind)]
+            for name, links in [('llama-cpp-sys-2', None), ('llama_cpp_2', None),
+                                ('ggml-sys', None), ('renamed-sys', 'llama')]:
+                dependency.update(name=name, links=links)
+                with self.subTest(kind=kind, name=name), self.assertRaisesRegex(ValueError, 'inference'):
+                    release.release_packages(metadata)
+
+    def test_packaged_server_cannot_search_the_builders_path_or_home(self):
+        def inspect(arguments, **options):
+            env = options['env']
+            self.assertTrue(Path(arguments[0]).is_absolute())
+            self.assertEqual(env['HOME'], options['cwd'])
+            self.assertEqual(env['BEHOLDD_HOME'], options['cwd'])
+            search = Path(env['PATH'])
+            self.assertEqual(search.parent, Path(options['cwd']))
+            self.assertEqual(list(search.iterdir()), [])
+            self.assertNotIn('LD_LIBRARY_PATH', env)
+            raise RuntimeError('checked before starting any process')
+
+        with patch.object(release.subprocess, 'Popen', side_effect=inspect), \
+                patch.object(release.socket, 'socket') as probe:
+            probe.return_value.__enter__.return_value.getsockname.return_value = ('127.0.0.1', 1234)
+            with self.assertRaisesRegex(RuntimeError, 'checked before'):
+                release.smoke(Path('beholdd'))
+
+    def test_iq_notice_preserves_provenance_and_full_mit_terms(self):
+        kernel = release.ROOT / 'crates/beholdd-kernel'
+        header = (kernel / 'src/iquant_tables.rs').read_text().split('\n\n', 1)[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            metadata = {'packages': [{'id': 'kernel', 'manifest_path': str(kernel / 'Cargo.toml'),
+                                      'source': None, 'name': 'beholdd-kernel',
+                                      'version': '0.0.1', 'license': 'Apache-2.0'}],
+                        'resolve': {'root': 'kernel', 'nodes': [
+                            {'id': 'kernel', 'deps': [], 'features': []}]}}
+            with patch.object(release, 'CONTAINER_SOURCE', release.ROOT):
+                release.license_inventory(metadata, output)
+            notices = json.loads((output / 'inventory.json').read_text())[0]['notices']
+            record, = [notice for notice in notices if notice.get('license') == 'MIT']
+            notice = output / record['file']
+            self.assertEqual(record['sha256'], release.digest(notice))
+            self.assertEqual(record['license'], 'MIT')
+            self.assertEqual(notice.read_text(), ''.join(
+                line.removeprefix('//').removeprefix(' ') + '\n' for line in header.splitlines()))
+            self.assertIn('Copyright (c) 2023-2026 The ggml authors', notice.read_text())
+            self.assertIn('ggml-org/llama.cpp/blob/b11223', notice.read_text())
+            self.assertTrue(notice.read_text().endswith('SOFTWARE.\n'))
+            source = Path(temporary) / 'fixture/src/iquant_tables.rs'
+            source.parent.mkdir(parents=True)
+            source.write_text(header.replace('MERCHANTABILITY', 'altered') + '\n\n')
+            with self.assertRaisesRegex(ValueError, 'MIT license changed'):
+                release.collect_iq_notice(source.parent.parent, output)
+
     def test_timeout_removes_only_its_bounded_container_without_retry(self):
         with tempfile.TemporaryDirectory() as temporary:
             builder = release.Builder(Path(temporary))

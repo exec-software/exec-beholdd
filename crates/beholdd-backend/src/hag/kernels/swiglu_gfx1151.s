@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Original bounded GFX1151 elementwise proof kernel; no model data embedded.
 // SRD0: one finite f32 limit; SRD1: up; SRD2: read-write gate, all disjoint.
-// s12: 1..64 elements; s13: 1; one wave64/workgroup zero; eight VGPR ABI.
+// s12: 1..4096 elements; s13: 1; up to 64 wave64 workgroups; eight VGPR ABI.
 // Positive limit: gate=min(gate,limit), up=clamp(up,-limit,limit).
 // Computes (gate/(1+exp(-gate)))*up approximately, not bitwise CPU equivalence.
 // Exp/reciprocal SFUs flush denormals. Denominator scaling avoids flushing a
@@ -12,15 +12,17 @@
 .type swiglu_gfx1151,@function
 swiglu_gfx1151:
     s_version 0x2006
-    s_cmp_eq_u32 s14, 0
-    s_cbranch_scc0 .Lend
+    s_cmp_gt_u32 s14, 63
+    s_cbranch_scc1 .Lend
     s_cmp_eq_u32 s12, 0
     s_cbranch_scc1 .Lend
-    s_cmp_gt_u32 s12, 64
+    s_cmp_gt_u32 s12, 4096
     s_cbranch_scc1 .Lend
     s_cmp_eq_u32 s13, 1
     s_cbranch_scc0 .Lend
     v_and_b32 v0, 0x3ff, v0
+    s_nop 7
+    v_lshl_add_u32 v0, s14, 6, v0
     s_nop 7
     v_cmp_gt_u32_e32 vcc, s12, v0
     s_nop 7

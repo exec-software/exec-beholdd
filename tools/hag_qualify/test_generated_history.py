@@ -57,7 +57,7 @@ class Evidence:
                route='/v1/beholdd/info')
         for name, loaded in (('cold', False), ('after-turn-1', True), ('after-turn-2', True), ('unloaded', False)):
             record(name + '-model', {'data': [{'id': proof.MODEL_ID, 'loaded': loaded,
-                   'execution_limits': {'max_evaluated_tokens': 2048} if backend == 'hag' else {}}]})
+                   'execution_backend': backend, 'execution_limits': {'max_evaluated_tokens': 2048} if backend == 'hag' else {}}]})
         for number in (1, 2):
             record(f'unload-{number}', {'id': proof.MODEL_ID, 'loaded': False}, 'POST',
                    f'/v1/models/{proof.MODEL_ID}/unload', {})
@@ -118,7 +118,7 @@ class Evidence:
                             'hooks': {'track_calls': 1, 'prepare_calls': 1, 'track_end_calls': 1}})
                 save(self.root / (stem + '-client-request.json'), {
                     'profile': proof.PROFILE, 'turn': turn, 'prompt_tokens': prompt, 'request': request,
-                    'history_parent': parent, 'model_descriptor': {'id': proof.MODEL_ID, 'loaded': turn == 2,
+                    'history_parent': parent, 'model_descriptor': {'id': proof.MODEL_ID, 'loaded': turn == 2, 'execution_backend': 'hag',
                                                                   'execution_limits': {'max_evaluated_tokens': 2048}}})
                 save(self.root / (stem + '-client-process.json'), {'pid': pid, 'exit_code': 0,
                      'timed_out': False, 'identity': self.ids['client_identity']})

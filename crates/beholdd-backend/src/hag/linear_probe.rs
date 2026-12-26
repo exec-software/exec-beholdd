@@ -79,6 +79,7 @@ fn run_bounded(
             program_resources: [kernels::RSRC1, kernels::RSRC2, kernels::RSRC3],
             raw_descriptor: kernels::RAW_SRD_WORD3,
             threads: kernels::THREADS,
+            max_groups: exec_hag::linux::compute::DEFAULT_DISPATCH_GROUPS,
         })
     {
         return Err(backend(

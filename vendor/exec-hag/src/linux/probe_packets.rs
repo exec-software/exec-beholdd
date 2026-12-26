@@ -1,3 +1,6 @@
+// Copyright (C) 2008 - 2026 Execute Software.  All rights reserved.
+// SPDX-License-Identifier: MIT
+
 // SPDX-License-Identifier: MIT
 // Copyright 2014, 2022, 2023, 2024 Advanced Micro Devices, Inc.
 //

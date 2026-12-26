@@ -1,3 +1,6 @@
+// Copyright (C) 2008 - 2026 Execute Software.  All rights reserved.
+// SPDX-License-Identifier: MIT
+
 //! Shared, checked admission accounting for HAG-owned allocations.
 //!
 //! A reservation represents a charge against a budget, not a physical allocation.

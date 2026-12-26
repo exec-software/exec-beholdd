@@ -1,4 +1,4 @@
-//! Isolated recurrent-state, sigmoid and finite-status programs for the Qwen35 probe library.
+//! Qwen35 recurrent-state and sigmoid programs, plus the shared finite-status scan.
 //! Source/byte agreement is distinct from native numerical qualification.
 
 include!("qwen35_state_words.rs");
@@ -15,6 +15,11 @@ pub(crate) const SOURCES: [&str; 6] = [
 
 pub(crate) fn program_bytes() -> [Vec<u8>; 6] {
     WORDS.map(super::padded_shader)
+}
+
+/// Share only the status scan. Other profiles do not need the recurrent programs.
+pub(super) fn finite_check_bytes() -> Vec<u8> {
+    super::padded_shader(WORDS[5])
 }
 
 #[cfg(test)]

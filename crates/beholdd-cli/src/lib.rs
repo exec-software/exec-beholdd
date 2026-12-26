@@ -7,6 +7,8 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+mod vision;
+
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -14,10 +16,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
-use beholdd_runtime::audio::AudioJobs;
-use beholdd_runtime::image::ImageJobs;
-use beholdd_runtime::video::VideoJobs;
-use beholdd_runtime::{ConfiguredRuntime, InferenceRuntime, RuntimeConfig};
+#[cfg(not(feature = "managed-workers"))]
+use beholdd_runtime::NativeRuntime;
+#[cfg(feature = "managed-workers")]
+use beholdd_runtime::{audio::AudioJobs, image::ImageJobs, video::VideoJobs, ConfiguredRuntime};
+use beholdd_runtime::{InferenceRuntime, RuntimeConfig};
 use tokio::net::TcpListener;
 
 /// Default loopback interface used by `beholdd serve`.
@@ -31,6 +34,8 @@ pub const DEFAULT_PORT: u16 = 6768;
 pub enum Command {
     /// Run the OpenAI-compatible HTTP server.
     Serve(ServeArgs),
+    /// Answer a prompt about one local image on CPU without starting a server.
+    Vision(beholdd_runtime::vision::VisionRequest),
 }
 
 /// Arguments accepted by the `serve` command.
@@ -55,6 +60,10 @@ pub enum CliError {
     UnknownArgument(OsString),
     /// An option appeared more than once.
     DuplicateArgument(&'static str),
+    /// A required option was omitted.
+    MissingArgument(&'static str),
+    /// An option value failed validation. The associated text describes valid input.
+    InvalidValue(&'static str, &'static str),
     /// An option was not followed by a value.
     MissingValue(&'static str),
     /// An option value was not valid Unicode.
@@ -72,7 +81,9 @@ pub enum CliError {
 impl fmt::Display for CliError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingCommand => formatter.write_str("missing command (expected `serve`)"),
+            Self::MissingCommand => {
+                formatter.write_str("missing command (expected `serve` or `vision`)")
+            }
             Self::UnknownCommand(command) => {
                 write!(formatter, "unknown command `{}`", command.to_string_lossy())
             }
@@ -87,6 +98,15 @@ impl fmt::Display for CliError {
                 write!(
                     formatter,
                     "argument `{argument}` may only be specified once"
+                )
+            }
+            Self::MissingArgument(argument) => {
+                write!(formatter, "missing required argument `{argument}`")
+            }
+            Self::InvalidValue(argument, expected) => {
+                write!(
+                    formatter,
+                    "invalid value for `{argument}` (expected {expected})"
                 )
             }
             Self::MissingValue(argument) => {
@@ -135,6 +155,9 @@ where
     let Some(command) = arguments.next() else {
         return Err(CliError::MissingCommand);
     };
+    if command == OsStr::new("vision") {
+        return vision::parse(arguments).map(Command::Vision);
+    }
     if command != OsStr::new("serve") {
         return Err(CliError::UnknownCommand(command));
     }
@@ -195,6 +218,7 @@ pub async fn run_from_env() -> anyhow::Result<()> {
 pub async fn run(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Serve(arguments) => serve(arguments).await,
+        Command::Vision(request) => vision::run(request).await,
     }
 }
 
@@ -205,11 +229,22 @@ async fn serve(arguments: ServeArgs) -> anyhow::Result<()> {
             arguments.config.display()
         )
     })?;
-    let video_config = config.video.clone();
-    let image_config = config.image.clone();
-    let audio_config = config.audio.clone();
-    let runtime: Arc<dyn InferenceRuntime> =
-        Arc::new(ConfiguredRuntime::new(config).context("failed to initialize the inference runtime")?);
+    #[cfg(feature = "managed-workers")]
+    let (video_config, image_config, audio_config) = (
+        config.video.clone(),
+        config.image.clone(),
+        config.audio.clone(),
+    );
+    #[cfg(feature = "managed-workers")]
+    let runtime: Arc<dyn InferenceRuntime> = Arc::new(
+        ConfiguredRuntime::new(config).context("failed to initialize the inference runtime")?,
+    );
+    #[cfg(not(feature = "managed-workers"))]
+    let runtime: Arc<dyn InferenceRuntime> = {
+        // Cargo can unify features when the runtime is also built for a second caller.
+        config.validate_standalone()?;
+        Arc::new(NativeRuntime::new(config).context("failed to initialize the native runtime")?)
+    };
     let host = overridden_host(DEFAULT_HOST, &arguments.host);
     let port = overridden_port(DEFAULT_PORT, arguments.port);
     let listener = TcpListener::bind((host, port))
@@ -218,57 +253,95 @@ async fn serve(arguments: ServeArgs) -> anyhow::Result<()> {
     let address = listener
         .local_addr()
         .context("failed to inspect the server listener")?;
+    let shutdown_signal = shutdown_signal()?;
     // Bind first: failure to claim the port must not leave a video worker running.
-    let video = video_config
-        .map(VideoJobs::new)
-        .transpose()
-        .context("failed to initialize the video runtime")?;
-    let image = image_config
-        .map(ImageJobs::new)
-        .transpose()
-        .context("failed to initialize the image runtime")?;
-    let audio = audio_config
-        .map(AudioJobs::new)
-        .transpose()
-        .context("failed to initialize audio runtime")?;
+    #[cfg(feature = "managed-workers")]
+    let (video, image, audio) = {
+        let video = video_config
+            .map(VideoJobs::new)
+            .transpose()
+            .context("failed to initialize the video runtime")?;
+        let image = image_config
+            .map(ImageJobs::new)
+            .transpose()
+            .context("failed to initialize the image runtime")?;
+        let audio = audio_config
+            .map(AudioJobs::new)
+            .transpose()
+            .context("failed to initialize audio runtime")?;
+        (video, image, audio)
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let shutdown = async move {
+        let _ = stopped.await;
+    };
+    #[cfg(feature = "managed-workers")]
+    let serving = beholdd_server::serve_with_audio_and_shutdown(
+        listener,
+        runtime,
+        video.clone(),
+        image.clone(),
+        audio.clone(),
+        shutdown,
+    );
+    #[cfg(not(feature = "managed-workers"))]
+    let serving = beholdd_server::serve_with_shutdown(listener, runtime, shutdown);
+    tokio::pin!(serving);
     eprintln!("beholdd v2 listening on http://{address}");
     let outcome = tokio::select! {
-        result = beholdd_server::serve_with_audio(listener, runtime, video.clone(), image.clone(), audio.clone()) => result,
-        result = shutdown_signal() => result,
+        result = &mut serving => result,
+        signal = shutdown_signal => {
+            let _ = stop.send(());
+            let drained = serving.await;
+            signal.and(drained)
+        }
     };
-    if let Some(video) = video {
-        tokio::task::spawn_blocking(move || video.shutdown())
-            .await
-            .context("video runtime shutdown failed")?;
-    }
-    if let Some(image) = image {
-        tokio::task::spawn_blocking(move || image.shutdown())
-            .await
-            .context("image runtime shutdown failed")?;
-    }
-    if let Some(audio) = audio {
-        tokio::task::spawn_blocking(move || audio.shutdown())
-            .await
-            .context("audio runtime shutdown failed")?;
+    #[cfg(feature = "managed-workers")]
+    {
+        if let Some(video) = video {
+            tokio::task::spawn_blocking(move || video.shutdown())
+                .await
+                .context("video runtime shutdown failed")?;
+        }
+        if let Some(image) = image {
+            tokio::task::spawn_blocking(move || image.shutdown())
+                .await
+                .context("image runtime shutdown failed")?;
+        }
+        if let Some(audio) = audio {
+            tokio::task::spawn_blocking(move || audio.shutdown())
+                .await
+                .context("audio runtime shutdown failed")?;
+        }
     }
     outcome
 }
 
-async fn shutdown_signal() -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .context("could not register termination handler")?;
+// Register Unix handlers before announcing readiness. Graceful shutdown stops
+// admission and drains HTTP connections; active inference still owns its normal
+// runtime admission and resources until synchronous execution has completed.
+#[cfg(unix)]
+fn shutdown_signal() -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<()>>> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut interrupt = signal(SignalKind::interrupt()).context("registering SIGINT handler")?;
+    let mut terminate = signal(SignalKind::terminate()).context("registering SIGTERM handler")?;
+    Ok(async move {
         tokio::select! {
-            result = tokio::signal::ctrl_c() => result.context("could not receive Ctrl+C"),
-            _ = terminate.recv() => Ok(()),
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
         }
-    }
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c()
-        .await
-        .context("could not receive Ctrl+C")
+        Ok(())
+    })
+}
+
+#[cfg(not(unix))]
+fn shutdown_signal() -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<()>>> {
+    Ok(async {
+        tokio::signal::ctrl_c()
+            .await
+            .context("waiting for the shutdown signal")
+    })
 }
 
 fn default_config_path_with<F>(env_var: &F) -> Result<PathBuf, CliError>
@@ -375,7 +448,9 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        let Command::Serve(arguments) = command;
+        let Command::Serve(arguments) = command else {
+            panic!("expected serve");
+        };
         assert_eq!(
             arguments.config,
             PathBuf::from("/home/tester/.beholdd/config.yaml")
@@ -454,7 +529,9 @@ mod tests {
     fn explicit_config_does_not_require_a_home() {
         let command =
             parse_args_with_env(["beholdd", "serve", "--config", "relative.yaml"], no_env).unwrap();
-        let Command::Serve(arguments) = command;
+        let Command::Serve(arguments) = command else {
+            panic!("expected serve");
+        };
         assert_eq!(arguments.config, PathBuf::from("relative.yaml"));
     }
 

@@ -1,15 +1,15 @@
 # Native `nemotron_h_moe` plan and fixture provenance
 
-Status: **next architecture, not implemented**. Native beholdd still accepts only the
-exact GGUF architecture tags `qwen3` and `qwen3moe`. The strict dispatcher must continue
-to reject `nemotron_h_moe` until every gate below passes; recognizing the metadata or
-opening the checkpoint is not model support.
+**Super serving remains unsupported.** The offline N0 verifier, strict N1 binder
+and [experimental Super CPU decoder](native-nemotron-super.md) are available for
+qualification. Safe staging, real-checkpoint checks and numerical parity evidence
+are pending. The serving dispatcher must reject `nemotron_h_moe` until every gate
+below passes. The separate experimental
+[Nemotron Nano](native-nemotron-nano.md) path uses `nemotron_h` and cannot load Super.
 
-This record freezes the checkpoint identities and the order of work before implementation.
-The immediate parity target is NVIDIA Nemotron 3 Super 120B A12B Q4_K_M. It exercises a
-hybrid SSM/attention model and a latent sparse MoE rather than another spelling of Qwen.
-That makes it the next useful architecture boundary for beholdd, while keeping the current
-Qwen serving path as the golden control.
+This record freezes checkpoint identities and the order of qualification. The immediate
+target is NVIDIA Nemotron 3 Super 120B A12B Q4_K_M, a hybrid SSM/attention model with
+latent sparse MoE. The existing Qwen serving path remains the control.
 
 ## Frozen checkpoint identities
 
@@ -159,12 +159,112 @@ coherent completion cannot silently become a support claim.
 existing storage policy accepts it without an unsafe override. This gate says nothing
 about architecture execution.
 
+#### Offline staging check
+
+Use a dedicated directory on local solid-state storage containing only the three pinned
+LM Studio shards. Pass the directory as the sole argument to the
+[verifier](../../crates/beholdd-runtime/examples/nemotron_super_verify.rs). For example,
+after staging the files and scheduling the full 86 GB read, run the following from the
+workspace root with the locked dependencies cached locally.
+
+```sh
+cargo run --offline --locked --release -p beholdd-runtime \
+  --example nemotron_super_verify -- /path/to/dedicated-staging-directory
+```
+
+The verifier checks the directory and the three retained Linux file descriptors with
+`require_safe_checkpoint_storage`. There is no override. Missing names, additional entries
+(including hidden temporary files), symlink shards, duplicate file identities and
+incorrect lengths fail before hashing. It hashes each open file in manifest order with
+one reusable 1 MiB buffer and compares its SHA-256 to the digest for that exact name.
+It rechecks the directory entries, path and handle identities, lengths, and modification
+and change timestamps before reporting the revision, per-shard hashes and total size.
+
+Keep the staged directory immutable. The check catches ordinary edits and replacement
+during verification. It cannot prevent a later change or qualify a future reopen. The
+no-flag command stops after hashing. All three modes run offline.
+
+The small synthetic fixtures exercise filename, identity, extent, replacement and
+digest checks without reading any model. They test the file checks independently of the
+host's storage class. To run them during qualification, use the following command.
+
+```sh
+cargo test --offline --locked -p beholdd-runtime --example nemotron_super_verify
+```
+
+#### Optional binding and numeric capture
+
+Every invocation hashes the full split again. To check the GGUF and tokenizer after
+hashing, use `--bind DIR`. To collect a candidate trace for later comparison, use
+`--trace DIR NEW_CAPTURE STEPS ID [ID ...]`. For example, these two independent runs
+each read all 86 GB before binding.
+
+```sh
+cargo run --offline --locked --release -p beholdd-runtime \
+  --example nemotron_super_verify -- --bind /path/to/stage
+cargo run --offline --locked --release -p beholdd-runtime \
+  --example nemotron_super_verify -- --trace /path/to/stage /path/to/output/super.bin 2 1 10
+```
+
+The sample IDs illustrate the syntax. Freeze the actual prompt IDs and reference
+runtime before a comparison. Both options check each reopened handle against the
+corresponding hashed file before parsing its header. They bind all 763 tensors and
+load the Pixtral tokenizer, checking special tokens and disabled automatic BOS/EOS.
+`--bind` ends there. The trace consumes 1–16 literal vocabulary IDs in 0–131071 and
+samples 1–4 greedy steps, stopping at ID 11 or 2. It never adds prompt framing.
+
+Trace admission requires the model's generation buffer estimate plus 512 MiB of
+headroom to fit both current host/cgroup availability and a 2 GiB process budget
+after accounting for current RSS. The runner monitors peak RSS and rechecks the
+files during execution. Use an external resource and thermal guard for qualification.
+The direct-read source fetches bounded checkpoint ranges. Choose a new file outside
+the staging directory on local solid-state storage. After flushing and syncing a
+private sibling file, the runner rechecks the source and publishes by hard link,
+without overwriting an existing file. A forced exit can leave a hidden `.part` file.
+
+#### Binary trace format v1
+
+Fields appear in the order listed, without alignment padding. Tags and revision
+bytes are literal ASCII without terminators. All other fields are little-endian
+`u32` except the explicitly marked IEEE 754 `f32` arrays.
+
+| Record | Fields in order |
+|---|---|
+| Header | `NHSUv001` (8 bytes), pinned revision (40 bytes), input count, step limit, 88 layers, width 4096, vocabulary size 131072, input IDs |
+| Block | `BLK1`, position, layer, expert count, expert IDs in router rank order, 4096 post-residual hidden values (`f32`) |
+| Logits | `LOG1`, position, 131072 raw scores in token-ID order (`f32`) |
+| Footer | `DONE`, evaluated position count, generated content count, stop ID or `0xffffffff` on step limit, generated content IDs |
+
+Each zero-based position contains layers 0 through 87, then one logits record.
+The 40 MoE layers each carry 22 distinct IDs in 0–511. Other layers carry none.
+Every prompt position contributes a row. The final prompt row makes the first
+selection. Subsequent rows evaluate previously selected content IDs with cached
+state. The footer excludes a sampled stop from the generated IDs. The expected row
+count equals the input count plus the number of selections (including a stop)
+minus one. Reject missing, reordered, non-finite or trailing data. Captures contain
+prompt IDs and model outputs and should be treated as private.
+
+#### Comparing a Super trace
+
+Create the reference independently from the same verified split, input IDs
+and step limit. Freeze the absolute and relative tolerances before collecting
+candidate output. Run the [streaming comparator](../../tools/compare_nemotron_super.py)
+against the two captures.
+
+```sh
+python3 tools/compare_nemotron_super.py reference.bin super.bin --atol "$ATOL" --rtol "$RTOL"
+```
+
+The comparator checks the revision, schedule, router order, greedy choices
+and termination exactly. Each hidden value and score must differ by at most
+`atol + rtol × abs(reference)`. A comparison between two candidate runs checks
+repeatability only. Independent expected values are still required.
+
 ### N1 — Strict binder and tensor manifest
 
-Add a separate `nemotron_h_moe` binder. It must validate the architecture's complete
-metadata whitelist, per-block kind arrays, 763 tensor names, shapes, types, and split
-placement before returning a model. It must not route through `QwenModel`, alias an
-architecture string, or accept a nearby `nemotron_h` checkpoint by accident.
+The separate `nemotron_h_moe` binder validates the complete metadata whitelist,
+per-block arrays, tokenizer and template digests, and all 763 tensor names, shapes,
+types, offsets and shard placements. A nearby `nemotron_h` checkpoint must fail.
 
 **Gate N1:** the pinned Q4_K_M fixture binds metadata-only; adversarial changes to every
 architecture-defining dimension and each of the three block kinds fail before tensor
@@ -175,7 +275,7 @@ payload execution. The public serving registry remains `unverified` and capabili
 Implement and compare the distinct semantics independently:
 
 1. recurrent SSM state, convolution, time-step transform, normalization, and residual;
-2. sparse full-attention positions, RoPE/GQA, causal masking, and incremental KV state;
+2. sparse full-attention positions, unrotated GQA, causal masking, and incremental KV state;
 3. latent router projections, expert probability bias, stable top-22 selection,
    normalization/scale, shared expert, routed experts, and caller-order reduction.
 
@@ -224,7 +324,5 @@ seam; it is not allowed to replace the CPU/reference correctness gate.
 
 ## Decision line
 
-`nemotron_h_moe` is the next native architecture target. It is **unsupported today**.
-Until all gates pass, Antimatter should continue using its compatible llama.cpp path for
-Nemotron Super, and beholdd must continue returning its explicit unsupported-architecture
-error rather than falling back or publishing a capability.
+Until all gates pass, beholdd must return its explicit unsupported-architecture error
+for `nemotron_h_moe`. The offline staging check grants no runtime capability.

@@ -170,7 +170,16 @@ impl Recorder {
 }
 
 fn progress_due(previous: usize, completed: usize) -> bool {
-    completed > previous && (previous == 0 || completed / 64 > previous / 64)
+    // Keep the original first fence and every 64-position crossing up to
+    // C2048. At larger contexts sample every 256 positions. Even C16384
+    // therefore needs only 89 progress records, leaving 39 slots for the
+    // lifecycle including final reset and request completion. A chunk that
+    // straddles a boundary reports its actual newly committed position.
+    const DENSE_END: usize = 2048;
+    completed > previous
+        && (previous == 0
+            || completed.min(DENSE_END) / 64 > previous.min(DENSE_END) / 64
+            || completed / 256 > previous / 256)
 }
 
 pub(super) fn session_reset<E>(
@@ -268,13 +277,35 @@ mod tests {
     }
 
     #[test]
-    fn full_capacity_progress_is_bounded_and_never_logs_zero() {
+    fn original_progress_schedule_is_preserved_through_2048() {
         let points: Vec<_> = (0usize..=2048)
             .filter(|&count| progress_due(count.saturating_sub(1), count))
             .collect();
         assert_eq!(points.len(), 33);
         assert_eq!(&points[..3], &[1, 64, 128]);
         assert_eq!(points.last(), Some(&2048));
+    }
+
+    #[test]
+    fn long_context_keeps_room_for_reset_and_completion_receipts() {
+        let expected = std::iter::once(1)
+            .chain((64..=2048).step_by(64))
+            .chain((2304..=16384).step_by(256))
+            .collect::<Vec<usize>>();
+        assert_eq!(expected.len(), 89);
+        for step in [1, 4] {
+            let points: Vec<_> = (step..=16384)
+                .step_by(step)
+                .filter(|&count| progress_due(count - step, count))
+                .collect();
+            assert_eq!(points[0], step);
+            assert_eq!(&points[1..], &expected[1..]);
+            assert_eq!(REQUEST_RECORD_LIMIT - points.len(), 39);
+        }
+        assert!(progress_due(2046, 2050));
+        assert!(!progress_due(2050, 2114));
+        assert!(progress_due(2302, 2306));
+        assert!(!progress_due(2306, 2306));
     }
 
     #[test]

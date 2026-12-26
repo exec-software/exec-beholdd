@@ -23,6 +23,9 @@ impl ExecutionDevice for Unsupported {
     fn supports(&self, _: GgmlType) -> bool {
         false
     }
+    fn owns_view(&self, _: &F32TensorView) -> bool {
+        false
+    }
     fn upload_weight(&self, _: &Weight<'_>) -> Result<EncodedWeight, ExecutionError> {
         panic!("unsupported finite validation must not upload weights")
     }

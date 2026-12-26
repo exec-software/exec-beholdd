@@ -1,8 +1,9 @@
 //! Bounded packed-row streaming into an explicitly supplied execution device.
 //!
-//! Plans retain only a locator and scalar geometry. One exact packed tile is read,
-//! uploaded, recorded and fenced at a time; every tile handle is dropped before
-//! the next read. Activations remain in caller-owned tensor views. This module
+//! Plans retain only a locator and scalar geometry. Streaming retires the handles
+//! for each tile before the next read. An optional prepared prefix can retain
+//! explicitly budgeted tiles across calls without retaining their source slices.
+//! Activations remain in caller-owned tensor views. This module
 //! neither selects a backend nor falls back to host arithmetic, and does not
 //! establish complete-model or serving support.
 //!
@@ -25,6 +26,9 @@ use beholdd_format::{GgmlType, GgufTensor, WeightLocator, WeightRange};
 use beholdd_memory::{WeightAccess, WeightSource};
 
 use super::weights::ReadLimits;
+
+mod pinned;
+pub(crate) use pinned::PinnedRows;
 
 /// Observable progress, retained by the caller even when an operation fails.
 ///
@@ -52,7 +56,8 @@ pub struct StreamStats {
 /// actual source reads/uploads and submissions, not hypothetical scalar traffic.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChunkStreamStats {
-    /// Individually fenced tile applications, including an incomplete chunk tile.
+    /// Fenced tile applications. A serial tile may have a completed prefix.
+    /// An independent row group advances only after its shared fence succeeds.
     pub completed_applications: u64,
 }
 
@@ -82,7 +87,9 @@ fn added(value: u64, increment: usize, label: &str) -> Result<u64> {
         .with_context(|| format!("qwen35 streamed {label} counter overflows"))
 }
 
-/// Constant-size row plan for an exact Q4_K/Q6_K matrix.
+/// Constant-size row plan for an exact packed matrix.
+/// The public Qwen3.5 constructor accepts Q4_K and Q6_K. The internal
+/// Qwen3-VL projection path also permits Q5_K and IQ4_XS for linear use.
 ///
 /// Native probe limits are enforced without opening a device: 256..=17408
 /// columns in whole 256-element blocks, and at most 4096 rows per tile. The
@@ -100,26 +107,39 @@ pub struct PackedRowPlan {
 }
 
 impl PackedRowPlan {
-    /// Validate geometry and limits using tensor metadata only.
+    /// Validate Qwen3.5 geometry and limits using tensor metadata only.
     pub fn new(tensor: &GgufTensor, limits: ReadLimits) -> Result<Self> {
-        ensure!(
-            limits.encoded_bytes > 0 && limits.decoded_bytes > 0 && limits.tile_rows > 0,
-            "qwen35 streamed read limits must be positive"
-        );
         ensure!(
             matches!(tensor.kind().0, 12 | 14),
             "qwen35 streamed weights require Q4_K or Q6_K"
         );
+        Self::from_packed_matrix(tensor, limits)
+    }
+
+    /// Only Qwen3-VL linear projections can opt into the two additional formats.
+    pub(crate) fn new_qwen3vl(tensor: &GgufTensor, limits: ReadLimits) -> Result<Self> {
+        ensure!(
+            matches!(tensor.kind().0, 12 | 13 | 14 | 23),
+            "Qwen3-VL projections require Q4_K, Q5_K, Q6_K or IQ4_XS"
+        );
+        Self::from_packed_matrix(tensor, limits)
+    }
+
+    fn from_packed_matrix(tensor: &GgufTensor, limits: ReadLimits) -> Result<Self> {
+        ensure!(
+            limits.encoded_bytes > 0 && limits.decoded_bytes > 0 && limits.tile_rows > 0,
+            "streamed read limits must be positive"
+        );
         ensure!(
             tensor.dims().len() == 2 && tensor.dims().iter().all(|&dim| dim > 0),
-            "qwen35 streamed matrix requires two positive dimensions"
+            "streamed matrix requires two positive dimensions"
         );
         let cols =
             usize::try_from(tensor.dims()[0]).context("streamed columns exceed host size")?;
         let rows = usize::try_from(tensor.dims()[1]).context("streamed rows exceed host size")?;
         ensure!(
             (256..=17408).contains(&cols) && cols.is_multiple_of(256),
-            "qwen35 streamed columns must be whole 256-element blocks in 256..=17408"
+            "streamed columns must be whole 256-element blocks in 256..=17408"
         );
         let (block, block_bytes) = ggml_block_geometry(tensor.kind().0)
             .context("unknown streamed weight block geometry")?;
@@ -297,6 +317,85 @@ impl PackedRowPlan {
         chunk_stats: &mut ChunkStreamStats,
         control: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
+        self.execute_chunk(
+            device,
+            source,
+            rows,
+            None,
+            inputs,
+            outputs,
+            ChunkMode::Serial(mode),
+            stats,
+            chunk_stats,
+            control,
+        )
+    }
+
+    /// Apply the full matrix to two or four independent inputs. Each tile
+    /// overwrites disjoint output slices and all its applications share one
+    /// submission and fence, even when replaying a prepared prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_independent_rows(
+        &self,
+        device: &dyn ExecutionDevice,
+        source: &dyn WeightSource,
+        pinned: Option<&PinnedRows>,
+        inputs: &[F32TensorView],
+        outputs: &[F32TensorView],
+        stats: &mut StreamStats,
+        chunk_stats: &mut ChunkStreamStats,
+        control: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            matches!(inputs.len(), 2 | 4) && self.tile_rows.min(self.rows) <= 512,
+            "shared projection requires two or four inputs and at most 512 rows per tile"
+        );
+        self.execute_chunk(
+            device,
+            source,
+            0..self.rows,
+            pinned,
+            inputs,
+            outputs,
+            ChunkMode::Independent,
+            stats,
+            chunk_stats,
+            control,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_chunk(
+        &self,
+        device: &dyn ExecutionDevice,
+        source: &dyn WeightSource,
+        rows: Range<usize>,
+        pinned: Option<&PinnedRows>,
+        inputs: &[F32TensorView],
+        outputs: &[F32TensorView],
+        mode: ChunkMode,
+        stats: &mut StreamStats,
+        chunk_stats: &mut ChunkStreamStats,
+        control: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let prepared = match pinned {
+            Some(prefix) => prefix.tiles_for(self)?,
+            None => &[],
+        };
+        if pinned.is_some() || matches!(mode, ChunkMode::Independent) {
+            let label = if pinned.is_some() {
+                "pinned"
+            } else {
+                "independent"
+            };
+            ensure!(
+                inputs
+                    .iter()
+                    .chain(outputs)
+                    .all(|view| device.owns_view(view)),
+                "{label} projection activation belongs to another device"
+            );
+        }
         let size = PrefillChunkSize::new(inputs.len())?;
         ensure!(
             outputs.len() == size.tokens(),
@@ -328,7 +427,7 @@ impl PackedRowPlan {
                 "streamed chunk destinations overlap an input or another destination"
             );
         }
-        if let LinearMode::ScaledAdd { scale } = mode {
+        if let ChunkMode::Serial(LinearMode::ScaledAdd { scale }) = mode {
             ensure!(
                 scale.is_finite(),
                 "streamed scaled-add multiplier must be finite"
@@ -346,6 +445,7 @@ impl PackedRowPlan {
             source,
             rows,
             size,
+            prepared,
             &mut executor,
             stats,
             chunk_stats,
@@ -364,6 +464,10 @@ impl PackedRowPlan {
         stats: &mut StreamStats,
         control: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
+        ensure!(
+            matches!(self.kind.0, 12 | 14),
+            "streamed embedding requires Q4_K or Q6_K"
+        );
         ensure!(
             row < self.rows,
             "streamed embedding token is outside the vocabulary"
@@ -440,41 +544,76 @@ impl PackedRowPlan {
         Ok(())
     }
 
+    // Both eager preparation and the streamed suffix read exactly one tile
+    // at a time and report actual I/O, including malformed source responses.
+    fn upload_chunk_tile<T>(
+        &self,
+        source: &dyn WeightSource,
+        rows: Range<usize>,
+        stats: &mut StreamStats,
+        control: &mut dyn FnMut() -> Result<()>,
+        upload: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        let range = self.row_range(rows)?;
+        control().context("checking chunk control before read")?;
+        stats.read_attempts = added(stats.read_attempts, 1, "read")?;
+        let resident = source.load_range(&range, WeightAccess::Cyclic)?;
+        let actual = resident.bytes().len();
+        stats.returned_read_bytes = added(stats.returned_read_bytes, actual, "returned bytes")?;
+        stats.peak_read_bytes = stats.peak_read_bytes.max(u64::try_from(actual)?);
+        ensure!(
+            u64::try_from(actual)? == range.nbytes(),
+            "source returned an incorrect streamed tile span"
+        );
+        control().context("checking chunk control before upload")?;
+        let uploaded = added(stats.uploaded_bytes, actual, "uploaded bytes")?;
+        let encoded = upload(resident.bytes())?;
+        stats.uploaded_bytes = uploaded;
+        Ok(encoded)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn run_chunk_tiles(
+    fn run_chunk_tiles<E: TileExecutor>(
         &self,
         source: &dyn WeightSource,
         rows: Range<usize>,
         size: PrefillChunkSize,
-        executor: &mut impl TileExecutor,
+        pinned: &[E::Prepared],
+        executor: &mut E,
         stats: &mut StreamStats,
         chunk_stats: &mut ChunkStreamStats,
         control: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
-        for first in (rows.start..rows.end).step_by(self.tile_rows) {
+        let width = if executor.shares_fence() {
+            size.tokens()
+        } else {
+            1
+        };
+        for (index, first) in (rows.start..rows.end).step_by(self.tile_rows).enumerate() {
             let count = self.tile_rows.min(rows.end - first);
-            let range = self.row_range(first..first + count)?;
-            control().context("checking chunk control before read")?;
-            stats.read_attempts = added(stats.read_attempts, 1, "read")?;
-            let resident = source.load_range(&range, WeightAccess::Cyclic)?;
-            let actual = resident.bytes().len();
-            stats.returned_read_bytes = added(stats.returned_read_bytes, actual, "returned bytes")?;
-            stats.peak_read_bytes = stats.peak_read_bytes.max(u64::try_from(actual)?);
-            ensure!(
-                u64::try_from(actual)? == range.nbytes(),
-                "source returned an incorrect streamed tile span"
-            );
-            control().context("checking chunk control before upload")?;
-            let uploaded = added(stats.uploaded_bytes, actual, "uploaded bytes")?;
-            let encoded = executor.upload(resident.bytes(), count)?;
-            stats.uploaded_bytes = uploaded;
-            drop(resident);
-            let prepared = executor.prepare(&encoded)?;
+            // Only an uncached tile owns transient device handles. Both cases
+            // use identical commands, row offsets, fences and cancellation.
+            let streamed = if index < pinned.len() {
+                None
+            } else {
+                let encoded = self.upload_chunk_tile(
+                    source,
+                    first..first + count,
+                    stats,
+                    control,
+                    |bytes| executor.upload(bytes, count),
+                )?;
+                Some((executor.prepare(&encoded)?, encoded))
+            };
+            let prepared = match &streamed {
+                Some((weight, _)) => weight,
+                None => &pinned[index],
+            };
             let completed = added(stats.completed_tiles, 1, "completed tile")?;
-            for application in 0..size.tokens() {
+            for application in (0..size.tokens()).step_by(width) {
                 control().context("checking chunk control before application")?;
                 let recording = executor.record_application(
-                    &prepared,
+                    prepared,
                     first - rows.start,
                     count,
                     application,
@@ -482,7 +621,7 @@ impl PackedRowPlan {
                 control().context("checking chunk control before submit")?;
                 let applied = added(
                     chunk_stats.completed_applications,
-                    1,
+                    width,
                     "completed application",
                 )?;
                 stats.submission_attempts = added(stats.submission_attempts, 1, "submission")?;
@@ -493,14 +632,13 @@ impl PackedRowPlan {
                 chunk_stats.completed_applications = applied;
                 // A completed source tile remains visible even if cancellation
                 // fires at the final post-fence boundary.
-                if application + 1 == size.tokens() {
+                if application + width == size.tokens() {
                     stats.completed_tiles = completed;
                 }
                 control()
                     .context("checking chunk control after application fence and retirement")?;
             }
-            drop(prepared);
-            drop(encoded);
+            drop(streamed);
             control().context("checking chunk control after tile retirement")?;
         }
         Ok(())
@@ -522,6 +660,11 @@ trait TileExecutor {
         offset: usize,
         rows: usize,
     ) -> Result<Self::Recording>;
+    /// Whether recording the first application also records every other
+    /// token row in the chunk. A shared fence publishes all rows together.
+    fn shares_fence(&self) -> bool {
+        false
+    }
     fn record_application(
         &mut self,
         prepared: &Self::Prepared,
@@ -600,13 +743,19 @@ impl TileExecutor for DeviceTiles<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ChunkMode {
+    Serial(LinearMode),
+    Independent,
+}
+
 struct ChunkDeviceTiles<'a> {
     device: &'a dyn ExecutionDevice,
     kind: GgmlType,
     cols: usize,
     inputs: &'a [F32TensorView],
     outputs: &'a [F32TensorView],
-    mode: LinearMode,
+    mode: ChunkMode,
 }
 
 impl TileExecutor for ChunkDeviceTiles<'_> {
@@ -634,6 +783,9 @@ impl TileExecutor for ChunkDeviceTiles<'_> {
     ) -> Result<Self::Recording> {
         self.record_application(prepared, offset, rows, 0)
     }
+    fn shares_fence(&self) -> bool {
+        matches!(self.mode, ChunkMode::Independent)
+    }
     fn record_application(
         &mut self,
         prepared: &PreparedWeight,
@@ -641,13 +793,26 @@ impl TileExecutor for ChunkDeviceTiles<'_> {
         rows: usize,
         application: usize,
     ) -> Result<Self::Recording> {
-        let mut commands = CommandList::new();
-        commands.linear(
-            &self.outputs[application].view(offset, rows)?,
-            &self.inputs[application],
-            prepared,
-            self.mode,
-        )?;
+        let commands = match self.mode {
+            ChunkMode::Serial(mode) => {
+                let mut commands = CommandList::new();
+                commands.linear(
+                    &self.outputs[application].view(offset, rows)?,
+                    &self.inputs[application],
+                    prepared,
+                    mode,
+                )?;
+                commands
+            }
+            ChunkMode::Independent => {
+                let destinations = self
+                    .outputs
+                    .iter()
+                    .map(|output| output.view(offset, rows))
+                    .collect::<Result<Vec<_>, _>>()?;
+                CommandList::independent_linear_rows(prepared, self.inputs, &destinations)?
+            }
+        };
         let batch = self.device.record(&commands)?;
         Ok((commands, batch))
     }
@@ -661,6 +826,8 @@ impl TileExecutor for ChunkDeviceTiles<'_> {
 
 #[cfg(test)]
 mod tests {
+    mod independent;
+    mod pinned;
     use super::*;
     use beholdd_backend::execution::CpuExecutionDevice;
     use beholdd_format::{CheckpointId, Gguf};
@@ -1256,6 +1423,7 @@ mod tests {
         base: Fake,
         applications: Vec<(usize, usize)>,
         fail_application: Option<usize>,
+        shared: bool,
     }
     impl TileExecutor for ChunkFake {
         type Encoded = Lease;
@@ -1270,6 +1438,9 @@ mod tests {
         }
         fn record(&mut self, prepared: &Lease, offset: usize, rows: usize) -> Result<Recording> {
             self.record_application(prepared, offset, rows, 0)
+        }
+        fn shares_fence(&self) -> bool {
+            self.shared
         }
         fn record_application(
             &mut self,
@@ -1309,6 +1480,7 @@ mod tests {
             },
             applications: Vec::new(),
             fail_application: None,
+            shared: false,
         };
         let mut stats = StreamStats::default();
         let mut chunks = ChunkStreamStats::default();
@@ -1316,6 +1488,7 @@ mod tests {
             &source,
             0..5,
             PrefillChunkSize::new(4)?,
+            &[],
             &mut executor,
             &mut stats,
             &mut chunks,
@@ -1355,6 +1528,7 @@ mod tests {
                 &source,
                 0..5,
                 PrefillChunkSize::new(2)?,
+                &[],
                 &mut executor,
                 &mut stats,
                 &mut chunks,
@@ -1389,6 +1563,7 @@ mod tests {
                 },
                 applications: Vec::new(),
                 fail_application: None,
+                shared: false,
             };
             let mut stats = StreamStats::default();
             let mut chunks = ChunkStreamStats::default();
@@ -1398,6 +1573,7 @@ mod tests {
                     &source,
                     0..5,
                     PrefillChunkSize::new(4)?,
+                    &[],
                     &mut executor,
                     &mut stats,
                     &mut chunks,

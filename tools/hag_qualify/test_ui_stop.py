@@ -50,7 +50,7 @@ class Evidence:
             labels.insert(1, ('after-turn-1', True))
         for name, loaded in labels:
             record(name + '-model', {'data': [{'id': proof.MODEL_ID, 'loaded': loaded,
-                   'execution_limits': {'max_evaluated_tokens': 2048} if backend == 'hag' else {}}]})
+                   'execution_backend': backend, 'execution_limits': {'max_evaluated_tokens': 2048} if backend == 'hag' else {}}]})
         for number in (1, 2):
             record(f'unload-{number}', {'id': proof.MODEL_ID, 'loaded': False}, 'POST', f'/v1/models/{proof.MODEL_ID}/unload', {})
         save(self.root / f'{mode}-server-process.json', {'pid': 120 if backend == 'cpu' else 121, 'exit_code': 0,

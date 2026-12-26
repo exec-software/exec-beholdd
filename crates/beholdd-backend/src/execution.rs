@@ -20,7 +20,13 @@ use beholdd_format::GgmlType;
 use beholdd_kernel::kquant;
 
 use crate::cpu::Cpu;
-use crate::{Device, DeviceError, Weight};
+use crate::{Device, DeviceError, IncrementalAttentionConfig, RopeLayout, Weight};
+
+mod finite;
+mod vision;
+pub use finite::{FiniteCheck, FiniteCheckSpec};
+pub use vision::Gelu;
+pub(crate) use vision::VisionOp;
 
 /// Type-erased storage used only across built-in backend module boundaries.
 pub(crate) type ErasedResource = Arc<dyn Any + Send + Sync>;
@@ -161,7 +167,7 @@ impl fmt::Debug for EncodedWeight {
     }
 }
 
-/// A weight in the representation used by recorded linear commands.
+/// A weight in the representation used by recorded linear and embedding commands.
 ///
 /// Preparation may be a cheap ownership-preserving transition, as it is for the CPU
 /// reference, or may build descriptor and arena metadata for an accelerated backend.
@@ -410,6 +416,12 @@ pub enum LinearMode {
 
 #[derive(Debug, Clone)]
 pub(crate) enum Command {
+    Vision(VisionOp),
+    EmbeddingRow {
+        output: F32TensorView,
+        weight: PreparedWeight,
+        row: usize,
+    },
     Linear {
         output: F32TensorView,
         input: F32TensorView,
@@ -421,6 +433,31 @@ pub(crate) enum Command {
         up: F32TensorView,
         limit: f32,
     },
+    SigmoidGate {
+        output: F32TensorView,
+        input: F32TensorView,
+        gate: F32TensorView,
+    },
+    RmsNorm {
+        output: F32TensorView,
+        input: F32TensorView,
+        weight: Option<F32TensorView>,
+        eps: f32,
+    },
+    Rope {
+        x: F32TensorView,
+        cos: F32TensorView,
+        sin: F32TensorView,
+        layout: RopeLayout,
+        inverse: bool,
+    },
+    IncrementalCausalAttention {
+        output: F32TensorView,
+        q: F32TensorView,
+        k_cache: F32TensorView,
+        v_cache: F32TensorView,
+        config: IncrementalAttentionConfig,
+    },
 }
 
 impl Command {
@@ -429,6 +466,16 @@ impl Command {
         mut visit: impl FnMut(&'static str, ExecutionOwner) -> Result<(), ExecutionError>,
     ) -> Result<(), ExecutionError> {
         match self {
+            Self::Vision(op) => {
+                for view in op.operands() {
+                    visit("image tensor", view.owner())?;
+                }
+                Ok(())
+            }
+            Self::EmbeddingRow { output, weight, .. } => {
+                visit("embedding output tensor", output.owner())?;
+                visit("embedding prepared weight", weight.owner)
+            }
             Self::Linear {
                 output,
                 input,
@@ -443,13 +490,58 @@ impl Command {
                 visit("SwiGLU gate tensor", gate.owner())?;
                 visit("SwiGLU up tensor", up.owner())
             }
+            Self::SigmoidGate {
+                output,
+                input,
+                gate,
+            } => {
+                visit("sigmoid output tensor", output.owner())?;
+                visit("sigmoid input tensor", input.owner())?;
+                visit("sigmoid gate tensor", gate.owner())
+            }
+            Self::RmsNorm {
+                output,
+                input,
+                weight,
+                ..
+            } => {
+                visit("RMSNorm output tensor", output.owner())?;
+                visit("RMSNorm input tensor", input.owner())?;
+                if let Some(weight) = weight {
+                    visit("RMSNorm weight tensor", weight.owner())?;
+                }
+                Ok(())
+            }
+            Self::Rope { x, cos, sin, .. } => {
+                visit("RoPE input/output tensor", x.owner())?;
+                visit("RoPE cosine tensor", cos.owner())?;
+                visit("RoPE sine tensor", sin.owner())
+            }
+            Self::IncrementalCausalAttention {
+                output,
+                q,
+                k_cache,
+                v_cache,
+                ..
+            } => {
+                visit("attention output tensor", output.owner())?;
+                visit("attention query tensor", q.owner())?;
+                visit("attention key cache", k_cache.owner())?;
+                visit("attention value cache", v_cache.owner())
+            }
         }
     }
 
     fn primary_owner(&self) -> ExecutionOwner {
         match self {
+            Self::Vision(op) => op.dst().owner(),
+            Self::EmbeddingRow { output, .. } => output.owner(),
             Self::Linear { output, .. } => output.owner(),
             Self::SwiGlu { gate, .. } => gate.owner(),
+            Self::SigmoidGate { output, .. } => output.owner(),
+            Self::RmsNorm { output, .. } => output.owner(),
+            Self::Rope { x, .. } => x.owner(),
+            Self::IncrementalCausalAttention { output, .. } => output.owner(),
         }
     }
 }
@@ -466,12 +558,57 @@ impl Command {
 pub struct CommandList {
     owner: Option<ExecutionOwner>,
     commands: Vec<Command>,
+    independent_rows: bool,
 }
 
 impl CommandList {
     /// Create an empty, as-yet-unowned command list.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Seal two or four independent overwrite projections into one command list.
+    ///
+    /// Each pair computes `outputs[i] = weight * inputs[i]`. Inputs may share
+    /// storage. Each output must be disjoint from every input and every other
+    /// output, including views of the same tensor. All operands must belong to
+    /// one device. Neither this list nor its clones accept subsequent appends.
+    ///
+    /// CPU recording executes the ordinary overwrite commands. Native recording
+    /// is opt-in for Qwen3-VL probe profiles only, with 1..=512 weight rows per
+    /// projection and the profile's existing format and column limits. Their
+    /// dispatches share one fence. Ordinary lists never request fence sharing.
+    pub fn independent_linear_rows(
+        weight: &PreparedWeight,
+        inputs: &[F32TensorView],
+        outputs: &[F32TensorView],
+    ) -> Result<Self, ExecutionError> {
+        if !matches!(inputs.len(), 2 | 4) || inputs.len() != outputs.len() {
+            return Err(ExecutionError::Shape(
+                "independent linear rows require two or four input/output pairs".into(),
+            ));
+        }
+        let mut list = Self::new();
+        for (index, (input, output)) in inputs.iter().zip(outputs).enumerate() {
+            list.linear(output, input, weight, LinearMode::Overwrite)?;
+            if inputs
+                .iter()
+                .chain(&outputs[..index])
+                .any(|view| output.overlaps(view))
+            {
+                return Err(ExecutionError::Shape(
+                    "independent linear outputs must be disjoint from every input and other output"
+                        .into(),
+                ));
+            }
+        }
+        list.independent_rows = true;
+        Ok(list)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "hag-native"))]
+    pub(crate) fn has_independent_rows(&self) -> bool {
+        self.independent_rows
     }
 
     /// Number of commands in the list.
@@ -490,6 +627,29 @@ impl CommandList {
 
     pub(crate) fn commands(&self) -> &[Command] {
         &self.commands
+    }
+
+    /// Decode one selected row of an owned prepared weight into `output`.
+    ///
+    /// The output length must equal the weight's column count, and `row` must be
+    /// below its row count. Recording retains the immutable weight and destination;
+    /// replay overwrites the destination without rereading a checkpoint. Backends
+    /// may refuse unsupported formats at recording. Failed appends preserve the list.
+    pub fn embedding_row(
+        &mut self,
+        output: &F32TensorView,
+        weight: &PreparedWeight,
+        row: usize,
+    ) -> Result<(), ExecutionError> {
+        validate_embedding_shape(output.len(), weight, row)?;
+        let command = Command::EmbeddingRow {
+            output: output.clone(),
+            weight: weight.clone(),
+            row,
+        };
+        self.accept_owners(&command)?;
+        self.commands.push(command);
+        Ok(())
     }
 
     /// Append a matrix-vector product with overwrite or scaled-add semantics.
@@ -560,12 +720,254 @@ impl CommandList {
         Ok(())
     }
 
+    /// Append RMS normalization of one nonempty vector into an equally sized output.
+    ///
+    /// An optional resident f32 weight must have the same length as the input;
+    /// `eps` must be finite and non-negative. Input and weight values are read when
+    /// the command executes, including writes by earlier commands. Overlapping views
+    /// have snapshot semantics, so output may alias either read operand. A backend
+    /// may explicitly refuse unsupported aliases at recording. Failed appends leave
+    /// both the command list and its owner unchanged.
+    pub fn rmsnorm(
+        &mut self,
+        output: &F32TensorView,
+        input: &F32TensorView,
+        weight: Option<&F32TensorView>,
+        eps: f32,
+    ) -> Result<(), ExecutionError> {
+        if input.is_empty() || output.len != input.len {
+            return Err(ExecutionError::Shape(format!(
+                "RMSNorm requires nonempty equal input/output lengths, got input={} output={}",
+                input.len, output.len
+            )));
+        }
+        if let Some(weight) = weight {
+            if weight.len != input.len {
+                return Err(ExecutionError::Shape(format!(
+                    "RMSNorm expected {} weights, got {}",
+                    input.len, weight.len
+                )));
+            }
+        }
+        if !eps.is_finite() || eps < 0.0 {
+            return Err(ExecutionError::Shape(format!(
+                "RMSNorm epsilon must be finite and non-negative, got {eps}"
+            )));
+        }
+        let command = Command::RmsNorm {
+            output: output.clone(),
+            input: input.clone(),
+            weight: weight.cloned(),
+            eps,
+        };
+        self.accept_owners(&command)?;
+        self.commands.push(command);
+        Ok(())
+    }
+
+    /// Append in-place rotary embedding using resident cosine and sine vectors.
+    ///
+    /// Cosine and sine lengths must match, and `x.len()` must be exactly twice that
+    /// length. Empty views are a valid no-op, matching [`Device::rope`]. Coefficients
+    /// are runtime operands, not copied constants: earlier commands may update them.
+    /// Every read operand is conceptually snapshotted before `x` changes, including
+    /// overlapping coefficient views. A backend may refuse unsupported aliases when
+    /// recording. Failed appends leave both the list and its owner unchanged.
+    pub fn rope(
+        &mut self,
+        x: &F32TensorView,
+        cos: &F32TensorView,
+        sin: &F32TensorView,
+        layout: RopeLayout,
+        inverse: bool,
+    ) -> Result<(), ExecutionError> {
+        let expected = cos
+            .len
+            .checked_mul(2)
+            .ok_or_else(|| ExecutionError::Shape("RoPE coordinate count overflows".into()))?;
+        if sin.len != cos.len || x.len != expected {
+            return Err(ExecutionError::Shape(format!(
+                "RoPE expected x={expected} and equal cos/sin lengths, got x={} cos={} sin={}",
+                x.len, cos.len, sin.len
+            )));
+        }
+        let command = Command::Rope {
+            x: x.clone(),
+            cos: cos.clone(),
+            sin: sin.clone(),
+            layout,
+            inverse,
+        };
+        self.accept_owners(&command)?;
+        self.commands.push(command);
+        Ok(())
+    }
+
+    /// Append causal grouped-query attention over resident, position-major KV caches.
+    ///
+    /// Query/output contain `n_query_positions * n_heads * head_dim` values; each
+    /// cache contains `n_kv_positions * n_kv_heads * head_dim`. A query at absolute
+    /// position `query_start + i` sees only the cache prefix ending at that position.
+    /// Query heads map to contiguous groups sharing one KV head. Dimensions are
+    /// positive, query heads are divisible by KV heads, and scale is finite/positive.
+    ///
+    /// Config is copied at append time; query and cache values are read at execution
+    /// time, including earlier command writes. Overlapping operands have snapshot
+    /// semantics. Cache allocation, append ownership and visible-position commits
+    /// remain model/runtime responsibilities. Backends may refuse unsupported shapes
+    /// or aliases at recording. Failed appends preserve the list and its owner.
+    pub fn incremental_causal_attention(
+        &mut self,
+        output: &F32TensorView,
+        q: &F32TensorView,
+        k_cache: &F32TensorView,
+        v_cache: &F32TensorView,
+        config: IncrementalAttentionConfig,
+    ) -> Result<(), ExecutionError> {
+        validate_incremental_attention_shape(
+            output.len(),
+            q.len(),
+            k_cache.len(),
+            v_cache.len(),
+            config,
+        )?;
+        let command = Command::IncrementalCausalAttention {
+            output: output.clone(),
+            q: q.clone(),
+            k_cache: k_cache.clone(),
+            v_cache: v_cache.clone(),
+            config,
+        };
+        self.accept_owners(&command)?;
+        self.commands.push(command);
+        Ok(())
+    }
+
+    /// Append `output = input * sigmoid(gate)` with stable F32 sigmoid arithmetic.
+    ///
+    /// All three lengths must agree. CPU execution snapshots both inputs before
+    /// writing output, including aliases; native implementations may require
+    /// disjoint bounded views. An empty command is a retained no-op. This does not
+    /// imply that a particular backend has a qualified implementation.
+    pub fn sigmoid_gate(
+        &mut self,
+        output: &F32TensorView,
+        input: &F32TensorView,
+        gate: &F32TensorView,
+    ) -> Result<(), ExecutionError> {
+        if output.len() != input.len() || input.len() != gate.len() {
+            return Err(ExecutionError::Shape(
+                "sigmoid gate requires equal output, input and gate lengths".into(),
+            ));
+        }
+        let command = Command::SigmoidGate {
+            output: output.clone(),
+            input: input.clone(),
+            gate: gate.clone(),
+        };
+        self.accept_owners(&command)?;
+        self.commands.push(command);
+        Ok(())
+    }
+
     fn accept_owners(&mut self, command: &Command) -> Result<(), ExecutionError> {
+        if self.independent_rows {
+            return Err(ExecutionError::Shape(
+                "cannot append to a sealed independent linear row group".into(),
+            ));
+        }
         let expected = self.owner.unwrap_or_else(|| command.primary_owner());
         command.for_each_owner(|resource, owner| expected.require(owner, resource))?;
         self.owner = Some(expected);
         Ok(())
     }
+}
+
+fn validate_embedding_shape(
+    output_len: usize,
+    weight: &PreparedWeight,
+    row: usize,
+) -> Result<(), ExecutionError> {
+    if output_len != weight.cols() || row >= weight.rows() {
+        return Err(ExecutionError::Shape(format!(
+            "embedding row {row} of {}x{} requires output length {}, got {output_len}",
+            weight.rows(),
+            weight.cols(),
+            weight.cols()
+        )));
+    }
+    Ok(())
+}
+
+/// Common checked shape contract; native backends may impose smaller resource bounds.
+pub(crate) fn validate_incremental_attention_shape(
+    output_len: usize,
+    q_len: usize,
+    k_len: usize,
+    v_len: usize,
+    config: IncrementalAttentionConfig,
+) -> Result<(), ExecutionError> {
+    let IncrementalAttentionConfig {
+        n_query_positions,
+        query_start,
+        n_kv_positions,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        scale,
+    } = config;
+    if [
+        n_query_positions,
+        n_kv_positions,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+    ]
+    .contains(&0)
+    {
+        return Err(ExecutionError::Shape(
+            "incremental attention position/head dimensions must all be positive".into(),
+        ));
+    }
+    if !n_heads.is_multiple_of(n_kv_heads) {
+        return Err(ExecutionError::Shape(
+            "incremental attention query heads must be divisible by KV heads".into(),
+        ));
+    }
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(ExecutionError::Shape(
+            "incremental attention scale must be positive and finite".into(),
+        ));
+    }
+    let query_end = query_start.checked_add(n_query_positions).ok_or_else(|| {
+        ExecutionError::Shape("incremental attention query range overflows".into())
+    })?;
+    if query_end > n_kv_positions {
+        return Err(ExecutionError::Shape(
+            "incremental attention query range exceeds the KV cache".into(),
+        ));
+    }
+    let elements = |positions: usize, heads: usize| {
+        positions
+            .checked_mul(heads)
+            .and_then(|n| n.checked_mul(head_dim))
+            .filter(|n| n.checked_mul(std::mem::size_of::<f32>()).is_some())
+            .ok_or_else(|| {
+                ExecutionError::Shape("incremental attention tensor extent overflows".into())
+            })
+    };
+    let expected_q = elements(n_query_positions, n_heads)?;
+    let expected_kv = elements(n_kv_positions, n_kv_heads)?;
+    if output_len != expected_q
+        || q_len != expected_q
+        || k_len != expected_kv
+        || v_len != expected_kv
+    {
+        return Err(ExecutionError::Shape(format!(
+            "incremental attention expected out={expected_q} q={expected_q} k={expected_kv} v={expected_kv}, got out={output_len} q={q_len} k={k_len} v={v_len}"
+        )));
+    }
+    Ok(())
 }
 
 /// A backend-recorded, reusable snapshot of a [`CommandList`].
@@ -683,6 +1085,49 @@ pub trait ExecutionDevice: sealed::Sealed + Send + Sync {
     /// Whether the backend can execute a packed weight format.
     fn supports(&self, kind: GgmlType) -> bool;
 
+    /// Whether this view belongs to the same resource owner, including device
+    /// clones. This identity check neither accesses storage nor records work.
+    fn owns_view(&self, view: &F32TensorView) -> bool;
+
+    /// Explicit finite-validation capability and bounded payload costs.
+    ///
+    /// This query performs no allocation or device I/O. Absence means unsupported;
+    /// callers must refuse paths requiring validation rather than read activations
+    /// back through a generic fallback. Capability is independent of queue health.
+    fn finite_check_spec(&self) -> Option<FiniteCheckSpec> {
+        None
+    }
+
+    /// Prepare a private checker bound to this device's resource owner.
+    ///
+    /// Preparation validates capability, queue health and required private storage
+    /// before I/O. Share one checker across a serialized model sequence. The default
+    /// is an explicit refusal and performs no resource access or tensor allocation.
+    fn prepare_finite_check(&self) -> Result<FiniteCheck, ExecutionError> {
+        Err(finite::unsupported(self.name()))
+    }
+
+    /// Validate one nonempty, bounded view without modifying its activations.
+    ///
+    /// Checker and input ownership, exact storage extent and capability limits must
+    /// pass before any validation transfer. Larger tensors require explicit caller
+    /// chunks. The caller serializes the complete check and immediate consumption
+    /// against every write to the input; success is not a persistent tensor property.
+    ///
+    /// `control` can cancel at bounded phase boundaries and is never called while a
+    /// backend queue/tensor mutex is held. Every callback error aborts acceptance.
+    /// A numerical refusal does not poison an otherwise healthy checker. Backend
+    /// transport/synchronization failures retain their normal poison semantics.
+    /// The default refuses without invoking `control` or accessing either resource.
+    fn check_finite(
+        &self,
+        _check: &mut FiniteCheck,
+        _input: &F32TensorView,
+        _control: &mut dyn FnMut() -> Result<(), ExecutionError>,
+    ) -> Result<(), ExecutionError> {
+        Err(finite::unsupported(self.name()))
+    }
+
     /// Copy one complete packed weight into backend-owned encoded storage.
     fn upload_weight(&self, weight: &Weight<'_>) -> Result<EncodedWeight, ExecutionError>;
 
@@ -742,6 +1187,9 @@ struct CpuEncodedWeight {
 #[derive(Debug)]
 struct CpuPreparedWeight {
     bytes: Arc<Vec<u8>>,
+    kind: GgmlType,
+    rows: usize,
+    cols: usize,
 }
 
 #[derive(Debug)]
@@ -883,6 +1331,32 @@ impl CpuExecutionDevice {
 
     fn validate_command(&self, command: &Command) -> Result<(), ExecutionError> {
         match command {
+            Command::Vision(op) => {
+                op.validate()?;
+                for view in op.operands() {
+                    self.tensor(view.tensor(), "image tensor")?;
+                }
+            }
+            Command::EmbeddingRow {
+                output,
+                weight,
+                row,
+            } => {
+                validate_embedding_shape(output.len(), weight, *row)?;
+                self.embedding_bytes(weight, *row)?;
+                let tensor = self.tensor(output.tensor(), "embedding output tensor")?;
+                let values = self.lock_values(tensor, "embedding output tensor")?;
+                if values.len() != output.tensor().len()
+                    || output
+                        .offset
+                        .checked_add(output.len)
+                        .is_none_or(|end| end > values.len())
+                {
+                    return Err(ExecutionError::Shape(
+                        "embedding output metadata differs from its storage".into(),
+                    ));
+                }
+            }
             Command::Linear {
                 output,
                 input,
@@ -897,12 +1371,89 @@ impl CpuExecutionDevice {
                 self.tensor(gate.tensor(), "SwiGLU gate tensor")?;
                 self.tensor(up.tensor(), "SwiGLU up tensor")?;
             }
+            Command::SigmoidGate {
+                output,
+                input,
+                gate,
+            } => {
+                self.tensor(output.tensor(), "sigmoid output tensor")?;
+                self.tensor(input.tensor(), "sigmoid input tensor")?;
+                self.tensor(gate.tensor(), "sigmoid gate tensor")?;
+            }
+            Command::RmsNorm {
+                output,
+                input,
+                weight,
+                ..
+            } => {
+                self.tensor(output.tensor(), "RMSNorm output tensor")?;
+                self.tensor(input.tensor(), "RMSNorm input tensor")?;
+                if let Some(weight) = weight {
+                    self.tensor(weight.tensor(), "RMSNorm weight tensor")?;
+                }
+            }
+            Command::Rope { x, cos, sin, .. } => {
+                self.tensor(x.tensor(), "RoPE input/output tensor")?;
+                self.tensor(cos.tensor(), "RoPE cosine tensor")?;
+                self.tensor(sin.tensor(), "RoPE sine tensor")?;
+            }
+            Command::IncrementalCausalAttention {
+                output,
+                q,
+                k_cache,
+                v_cache,
+                config,
+            } => {
+                validate_incremental_attention_shape(
+                    output.len(),
+                    q.len(),
+                    k_cache.len(),
+                    v_cache.len(),
+                    *config,
+                )?;
+                for (view, resource) in [
+                    (output, "attention output tensor"),
+                    (q, "attention query tensor"),
+                    (k_cache, "attention key cache"),
+                    (v_cache, "attention value cache"),
+                ] {
+                    let tensor = self.tensor(view.tensor(), resource)?;
+                    let values = self.lock_values(tensor, resource)?;
+                    let end = view.offset.checked_add(view.len).ok_or_else(|| {
+                        ExecutionError::Shape("attention tensor view extent overflows".into())
+                    })?;
+                    if values.len() != view.tensor().len() || end > values.len() {
+                        return Err(ExecutionError::Shape(
+                            "attention tensor view metadata differs from its storage".into(),
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
 
     fn execute_command(&self, command: &Command) -> Result<(), ExecutionError> {
         match command {
+            Command::Vision(op) => self.execute_vision(op),
+            Command::EmbeddingRow {
+                output,
+                weight,
+                row,
+            } => {
+                let bytes = self.embedding_bytes(weight, *row)?;
+                let mut result = try_zeroed_f32(output.len(), self.name(), "embedding row result")?;
+                self.cpu.dequantize(
+                    &mut result,
+                    &Weight {
+                        bytes,
+                        kind: weight.kind(),
+                        rows: 1,
+                        cols: weight.cols(),
+                    },
+                )?;
+                self.replace_view(output, &result)
+            }
             Command::Linear {
                 output,
                 input,
@@ -943,7 +1494,124 @@ impl CpuExecutionDevice {
                 self.cpu.swiglu(&mut gate_values, &up_values, *limit)?;
                 self.replace_view(gate, &gate_values)
             }
+            Command::SigmoidGate {
+                output,
+                input,
+                gate,
+            } => {
+                let mut result = self.snapshot_view(input)?;
+                let gates = self.snapshot_view(gate)?;
+                for (value, gate) in result.iter_mut().zip(gates) {
+                    let tail = (-gate.abs()).exp();
+                    let sigmoid = if gate >= 0.0 {
+                        1.0 / (1.0 + tail)
+                    } else {
+                        tail / (1.0 + tail)
+                    };
+                    *value *= sigmoid;
+                }
+                self.replace_view(output, &result)
+            }
+            Command::RmsNorm {
+                output,
+                input,
+                weight,
+                eps,
+            } => {
+                let input_values = self.snapshot_view(input)?;
+                let weight_values = weight
+                    .as_ref()
+                    .map(|weight| self.snapshot_view(weight))
+                    .transpose()?;
+                let mut result = try_zeroed_f32(output.len, self.name(), "RMSNorm result")?;
+                self.cpu
+                    .rmsnorm(&mut result, &input_values, weight_values.as_deref(), *eps)?;
+                self.replace_view(output, &result)
+            }
+            Command::Rope {
+                x,
+                cos,
+                sin,
+                layout,
+                inverse,
+            } => {
+                let mut values = self.snapshot_view(x)?;
+                let cos_values = self.snapshot_view(cos)?;
+                let sin_values = self.snapshot_view(sin)?;
+                self.cpu
+                    .rope(&mut values, &cos_values, &sin_values, *layout, *inverse)?;
+                self.replace_view(x, &values)
+            }
+            Command::IncrementalCausalAttention {
+                output,
+                q,
+                k_cache,
+                v_cache,
+                config,
+            } => {
+                // Snapshot all reads before any output write, including overlapping
+                // cache/output views. The reference owns all attention arithmetic.
+                let queries = self.snapshot_view(q)?;
+                let keys = self.snapshot_view(k_cache)?;
+                let values = self.snapshot_view(v_cache)?;
+                let mut result = try_zeroed_f32(output.len(), self.name(), "attention result")?;
+                self.cpu.incremental_causal_attention(
+                    &mut result,
+                    &queries,
+                    &keys,
+                    &values,
+                    *config,
+                )?;
+                self.replace_view(output, &result)
+            }
         }
+    }
+
+    // Decode only the selected packed row; never expand the entire vocabulary.
+    fn embedding_bytes<'a>(
+        &self,
+        weight: &'a PreparedWeight,
+        row: usize,
+    ) -> Result<&'a [u8], ExecutionError> {
+        let prepared = self.prepared_weight(weight)?;
+        if (
+            weight.kind(),
+            weight.rows(),
+            weight.cols(),
+            weight.byte_len(),
+        ) != (
+            prepared.kind,
+            prepared.rows,
+            prepared.cols,
+            prepared.bytes.len(),
+        ) {
+            return Err(ExecutionError::IncompatibleResource {
+                device: self.name(),
+                resource: "embedding prepared weight",
+            });
+        }
+        let packed = Weight {
+            bytes: prepared.bytes.as_slice(),
+            kind: weight.kind(),
+            rows: weight.rows(),
+            cols: weight.cols(),
+        };
+        validate_weight_storage(self.name(), &packed)?;
+        validate_embedding_shape(weight.cols(), weight, row)?;
+        let (elements, bytes) =
+            kquant::block_geometry(weight.kind().0).expect("validated packed geometry");
+        let stride = (weight.cols() / elements)
+            .checked_mul(bytes)
+            .ok_or_else(|| ExecutionError::Shape("embedding row byte count overflows".into()))?;
+        let start = row
+            .checked_mul(stride)
+            .ok_or_else(|| ExecutionError::Shape("embedding row offset overflows".into()))?;
+        let end = start
+            .checked_add(stride)
+            .ok_or_else(|| ExecutionError::Shape("embedding row extent overflows".into()))?;
+        prepared.bytes.get(start..end).ok_or_else(|| {
+            ExecutionError::Shape("embedding row exceeds owned weight storage".into())
+        })
     }
 }
 
@@ -962,6 +1630,27 @@ impl ExecutionDevice for CpuExecutionDevice {
 
     fn supports(&self, kind: GgmlType) -> bool {
         self.cpu.supports(kind)
+    }
+
+    fn owns_view(&self, view: &F32TensorView) -> bool {
+        view.owner() == self.owner
+    }
+
+    fn finite_check_spec(&self) -> Option<FiniteCheckSpec> {
+        Some(finite::CPU_FINITE_SPEC)
+    }
+
+    fn prepare_finite_check(&self) -> Result<FiniteCheck, ExecutionError> {
+        self.prepare_cpu_finite_check()
+    }
+
+    fn check_finite(
+        &self,
+        check: &mut FiniteCheck,
+        input: &F32TensorView,
+        control: &mut dyn FnMut() -> Result<(), ExecutionError>,
+    ) -> Result<(), ExecutionError> {
+        self.check_cpu_finite(check, input, control)
     }
 
     fn upload_weight(&self, weight: &Weight<'_>) -> Result<EncodedWeight, ExecutionError> {
@@ -999,6 +1688,9 @@ impl ExecutionDevice for CpuExecutionDevice {
             weight.byte_len,
             Arc::new(CpuPreparedWeight {
                 bytes: encoded.bytes.clone(),
+                kind: weight.kind,
+                rows: weight.rows,
+                cols: weight.cols,
             }),
         ))
     }
@@ -1190,6 +1882,18 @@ fn try_copy_bytes(
 }
 
 #[cfg(test)]
+mod normalization_tests;
+
+#[cfg(test)]
+mod attention_tests;
+
+#[cfg(test)]
+mod embedding_tests;
+
+#[cfg(test)]
+mod sigmoid_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1255,6 +1959,76 @@ mod tests {
         require_send_sync::<RecordedBatch>();
         require_send_sync::<Submission>();
         accept_object(&CpuExecutionDevice::new());
+    }
+
+    #[test]
+    fn independent_linear_rows_replay_cpu_overwrites_with_shared_inputs() {
+        let device = CpuExecutionDevice::new();
+        let weight = prepare_f32(&device, &[1., 2., 3., 4.], 2, 2);
+        for count in [2, 4] {
+            let tensor = device.upload_f32(&[9.; 12]).unwrap();
+            let input = tensor.view(1, 2).unwrap();
+            let outputs: Vec<_> = (0..count)
+                .map(|i| tensor.view(3 + i * 2, 2).unwrap())
+                .collect();
+            let list = CommandList::independent_linear_rows(
+                &weight,
+                &vec![input.clone(); count],
+                &outputs,
+            )
+            .unwrap();
+            let mut clone = list.clone();
+            assert!(clone
+                .linear(&outputs[0], &input, &weight, LinearMode::Overwrite)
+                .is_err());
+            assert!(clone.copy_f32(&outputs[1], &input).is_err());
+            assert_eq!(clone.len(), count);
+            let batch = device.record(&clone).unwrap();
+            assert_eq!(batch.len(), count);
+            for (values, expected) in [([1., 2.], [5., 11.]), ([-2., 1.], [0., -2.])] {
+                device.write_f32(&input, &values).unwrap();
+                submit_and_wait(&device, &batch);
+                for output in &outputs {
+                    assert_eq!(read(&device, output).unwrap(), expected);
+                }
+                assert_eq!(read(&device, &tensor.view(0, 1).unwrap()).unwrap(), [9.]);
+                assert_eq!(
+                    read(&device, &tensor.view(3 + count * 2, 1).unwrap()).unwrap(),
+                    [9.]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn independent_linear_rows_reject_bad_counts_owners_shapes_and_cross_row_aliases() {
+        let device = CpuExecutionDevice::new();
+        let other = CpuExecutionDevice::new();
+        let weight = prepare_f32(&device, &[1.; 4], 2, 2);
+        let storage = device.allocate_f32(16).unwrap();
+        let view = |offset| storage.view(offset, 2).unwrap();
+        let inputs = [view(0), view(2)];
+        let outputs = [view(4), view(6)];
+        let rows = |x: &[F32TensorView], y: &[F32TensorView]| {
+            CommandList::independent_linear_rows(&weight, x, y)
+        };
+        for count in [0, 1, 3, 5] {
+            let destinations: Vec<_> = (0..count).map(|i| view(4 + i * 2)).collect();
+            assert!(rows(&vec![view(0); count], &destinations).is_err());
+        }
+        assert!(rows(&inputs, &outputs[..1]).is_err());
+        assert!(rows(&inputs, &[view(0), view(6)]).is_err());
+        assert!(rows(&inputs, &[view(3), view(6)]).is_err());
+        assert!(rows(&inputs, &[view(6), view(1)]).is_err());
+        assert!(rows(&inputs, &[view(4), view(5)]).is_err());
+        let short = storage.view(8, 1).unwrap();
+        assert!(rows(&[view(0), short.clone()], &outputs).is_err());
+        assert!(rows(&inputs, &[view(4), short]).is_err());
+        let foreign = other.allocate_f32(2).unwrap().view(0, 2).unwrap();
+        assert!(rows(&[view(0), foreign.clone()], &outputs).is_err());
+        assert!(rows(&inputs, &[view(4), foreign]).is_err());
+        let foreign_weight = prepare_f32(&other, &[1.; 4], 2, 2);
+        assert!(CommandList::independent_linear_rows(&foreign_weight, &inputs, &outputs).is_err());
     }
 
     #[test]

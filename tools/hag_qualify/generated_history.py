@@ -13,11 +13,11 @@ from pathlib import Path
 import re
 
 try:
-    from .gate_common import (approved_contract, dependency_identity, digest, gate_identity,
+    from .gate_common import (approved_contract, dependency_identity, digest, gate_identity, require_model_backend,
                               read_json, regular_reader, strict_json, model_path)
     from .profiles import GENERATED_HISTORY_PROFILE, fixture_profile, profile_spec, _typed_equal
 except ImportError:
-    from gate_common import (approved_contract, dependency_identity, digest, gate_identity,
+    from gate_common import (approved_contract, dependency_identity, digest, gate_identity, require_model_backend,
                              read_json, regular_reader, strict_json, model_path)
     from profiles import GENERATED_HISTORY_PROFILE, fixture_profile, profile_spec, _typed_equal
 
@@ -226,6 +226,7 @@ def validate_server(root, mode, child=None):
         value = raw_control(root, mode, label + '-model', 'GET', '/v1/models', None)
         require(type(value.get('data')) is list and len(value['data']) == 1, 'model list differs')
         model = value['data'][0]
+        require_model_backend(model, backend, replay_root=root)
         require(model.get('id') == MODEL_ID and model.get('loaded') is loaded, 'server residency differs')
         equal(model.get('execution_limits', {}).get('max_evaluated_tokens'), 2048 if backend == 'hag' else None,
               'server public capacity differs')
@@ -257,6 +258,7 @@ def native_response(root, turn, document, prompt, parent, identities):
           {'profile': PROFILE, 'turn': turn, 'prompt_tokens': prompt, 'request': body, 'history_parent': parent},
           'client request is not derived from the same native history')
     descriptor = envelope['model_descriptor']
+    require_model_backend(descriptor, 'hag', replay_root=root)
     require(descriptor.get('id') == MODEL_ID and descriptor.get('loaded') is (turn == 2), 'client discovery residency differs')
     equal(descriptor.get('execution_limits'), {'max_evaluated_tokens': 2048}, 'client discovery capacity differs')
     client = record.get('client')

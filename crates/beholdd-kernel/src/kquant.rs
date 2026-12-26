@@ -1,8 +1,7 @@
-//! ggml block-quantised formats: Q8_0 and Q6_K.
+//! GGUF block quantization, including 32-weight Q4/Q5/Q8 and 256-weight K formats.
 //!
-//! These are what the local-inference ecosystem actually ships, and between them they
-//! account for **every quantised tensor in Qwen3-Coder-Next** (41.4 GB of Q6_K and
-//! 30.4 GB of Q8_0 out of 73.1 GB).
+//! Q8_0 and Q6_K account for **every quantised tensor in Qwen3-Coder-Next**
+//! (41.4 GB of Q6_K and 30.4 GB of Q8_0 out of 73.1 GB).
 //!
 //! Unlike MXFP4 and FP8, these are not simple element formats with a separate scale
 //! grid — each is a fixed-size *block* struct with its quants and scales interleaved in
@@ -21,10 +20,34 @@
 //!    sit inside the format's own grid resolution. A layout error scrambles which scale
 //!    applies to which sub-block and blows that bound immediately.
 
+mod classic;
+pub use classic::{q4_0, q4_1, q5_0, q5_1};
+
 use beholdd_core::f16_to_f32;
 
 /// Elements per K-block. Every `*_K` format uses 256.
 pub const QK_K: usize = 256;
+
+// Decode exactly one K block at a time. Carry the accumulator across block
+// boundaries to preserve the reference reduction order, including signed zero.
+#[inline]
+fn dot_k(src: &[u8], x: &[f32], block_bytes: usize, decode: impl Fn(&[u8], &mut [f32])) -> f32 {
+    assert_eq!(x.len() % QK_K, 0, "input must be whole blocks");
+    assert_eq!(
+        src.len(),
+        x.len() / QK_K * block_bytes,
+        "invalid packed K row"
+    );
+    let mut scratch = [0.0; QK_K];
+    let mut acc = 0.0f32;
+    for (block, input) in src.chunks_exact(block_bytes).zip(x.chunks_exact(QK_K)) {
+        decode(block, &mut scratch);
+        for (&w, &v) in scratch.iter().zip(input) {
+            acc += w * v;
+        }
+    }
+    acc
+}
 
 /// Q8_0: `f16` scale then 32 `i8` quants. 34 bytes per 32 elements.
 pub mod q8_0 {
@@ -102,13 +125,21 @@ pub mod q6_k {
     /// Bytes per block.
     pub const BYTES: usize = 128 + 64 + 16 + 2;
 
+    /// Dot one packed Q6_K row with an activation using one block of scratch.
+    pub fn dot(src: &[u8], x: &[f32]) -> f32 {
+        dot_k(src, x, BYTES, dequant)
+    }
+
     /// Dequantise `blocks` worth of Q6_K into `out`.
     ///
-    /// Transcribed from ggml's `dequantize_row_q6_K`. The interleave is the part that
-    /// cannot be guessed: within each 128-element half, element `l` draws its low nibble
-    /// from `ql[l]` and its high pair from bits 0-1 of `qh[l]`, while element `l + 64`
-    /// draws from `ql[l] >> 4` and bits 4-5 — so the four quants sharing a `qh` byte are
-    /// 32 elements apart, not adjacent.
+    /// Beholdd's output-ordered decoder addresses the GGML Q6_K storage layout
+    /// directly. It replaces the earlier transcription of ggml's
+    /// `dequantize_row_q6_K`; the checkpoint format remains unchanged.
+    ///
+    /// Each 128-element half contains four 32-element groups. Groups 0/2 share
+    /// low/high nibbles in the first 32 low-plane bytes; groups 1/3 share the next
+    /// 32 bytes. One high-plane byte carries the same lane from all four groups,
+    /// using successive two-bit fields. Scales follow output order, one per 16 values.
     pub fn dequant(src: &[u8], out: &mut [f32]) {
         assert_eq!(out.len() % ELEMS, 0, "output must be whole blocks");
         let nb = out.len() / ELEMS;
@@ -118,33 +149,42 @@ pub mod q6_k {
             "input must be {nb} blocks of {BYTES} bytes"
         );
 
-        for b in 0..nb {
-            let blk = &src[b * BYTES..(b + 1) * BYTES];
-            let ql = &blk[0..128];
-            let qh = &blk[128..192];
-            // Scales are signed. Cast per element rather than reinterpreting the slice:
-            // this module has no need for unsafe, and 16 casts per 256 elements is noise.
-            let mut sc = [0i8; 16];
-            for (d, s) in sc.iter_mut().zip(&blk[192..208]) {
-                *d = *s as i8;
-            }
+        for block in 0..nb {
+            let blk = &src[block * BYTES..(block + 1) * BYTES];
+            let values = &mut out[block * ELEMS..(block + 1) * ELEMS];
             let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
-            let y = &mut out[b * ELEMS..(b + 1) * ELEMS];
-
             for half in 0..2 {
-                let (qlh, qhh, sch) = (&ql[half * 64..], &qh[half * 32..], &sc[half * 8..]);
-                let yh = &mut y[half * 128..];
-                for l in 0..32 {
-                    let is = l / 16;
-                    let q1 = ((qlh[l] & 0xF) | ((qhh[l] & 3) << 4)) as i32 - 32; // qh bits 0-1
-                    let q2 = ((qlh[l + 32] & 0xF) | (((qhh[l] >> 2) & 3) << 4)) as i32 - 32; // bits 2-3
-                    let q3 = ((qlh[l] >> 4) | (((qhh[l] >> 4) & 3) << 4)) as i32 - 32;
-                    let q4 = ((qlh[l + 32] >> 4) | (((qhh[l] >> 6) & 3) << 4)) as i32 - 32;
-                    yh[l] = d * sch[is] as f32 * q1 as f32;
-                    yh[l + 32] = d * sch[is + 2] as f32 * q2 as f32;
-                    yh[l + 64] = d * sch[is + 4] as f32 * q3 as f32;
-                    yh[l + 96] = d * sch[is + 6] as f32 * q4 as f32;
-                }
+                let low = &blk[half * 64..(half + 1) * 64];
+                let high = &blk[128 + half * 32..128 + (half + 1) * 32];
+                let scales = &blk[192 + half * 8..192 + (half + 1) * 8];
+                let output = &mut values[half * 128..(half + 1) * 128];
+                decode_group::<0, 0>(&low[..32], high, &scales[..2], d, &mut output[..32]);
+                decode_group::<0, 2>(&low[32..], high, &scales[2..4], d, &mut output[32..64]);
+                decode_group::<4, 4>(&low[..32], high, &scales[4..6], d, &mut output[64..96]);
+                decode_group::<4, 6>(&low[32..], high, &scales[6..], d, &mut output[96..]);
+            }
+        }
+    }
+
+    // Constant plane shifts let the compiler vectorize each contiguous output group.
+    #[inline(always)]
+    fn decode_group<const LOW_SHIFT: u32, const HIGH_SHIFT: u32>(
+        low: &[u8],
+        high: &[u8],
+        scales: &[u8],
+        d: f32,
+        output: &mut [f32],
+    ) {
+        for (scale_group, scale) in scales.iter().enumerate() {
+            // Preserve the previous multiplication order, including signed zero.
+            let scaled_d = d * f32::from(*scale as i8);
+            let start = scale_group * 16;
+            let low = &low[start..start + 16];
+            let high = &high[start..start + 16];
+            let output = &mut output[start..start + 16];
+            for ((value, low), high) in output.iter_mut().zip(low).zip(high) {
+                let code = ((low >> LOW_SHIFT) & 0x0f) | (((high >> HIGH_SHIFT) & 0x03) << 4);
+                *value = scaled_d * (i32::from(code) - 32) as f32;
             }
         }
     }
@@ -192,6 +232,11 @@ pub mod q4_k {
     pub const ELEMS: usize = QK_K;
     /// Bytes per block.
     pub const BYTES: usize = 2 + 2 + 12 + 128;
+
+    /// Dot one packed Q4_K row with an activation using one block of scratch.
+    pub fn dot(src: &[u8], x: &[f32]) -> f32 {
+        dot_k(src, x, BYTES, dequant)
+    }
 
     /// Dequantise `blocks` worth of Q4_K into `out`.
     pub fn dequant(src: &[u8], out: &mut [f32]) {
@@ -252,6 +297,11 @@ pub mod q5_k {
     /// Bytes per block.
     pub const BYTES: usize = 2 + 2 + 12 + 32 + 128;
 
+    /// Dot one packed Q5_K row with an activation using one block of scratch.
+    pub fn dot(src: &[u8], x: &[f32]) -> f32 {
+        dot_k(src, x, BYTES, dequant)
+    }
+
     /// Dequantise `blocks` worth of Q5_K into `out`.
     pub fn dequant(src: &[u8], out: &mut [f32]) {
         assert_eq!(out.len() % ELEMS, 0, "output must be whole blocks");
@@ -298,7 +348,7 @@ pub mod q5_k {
 /// reading it as something else.
 pub fn block_geometry(ggml_type: u32) -> Option<(usize, usize)> {
     match ggml_type {
-        0 | 1 | 8 | 12 | 13 | 14 | 17 | 18 | 21 | 23 | 30 => {
+        0 | 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 17 | 18 | 21 | 23 | 30 => {
             beholdd_core::ggml_block_geometry(ggml_type)
         }
         _ => None,
@@ -316,6 +366,89 @@ mod tests {
         let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
         let man = ((bits >> 13) & 0x3FF) as u16;
         sign | ((exp as u16) << 10) | man
+    }
+
+    /// Test-only encoder traversing packed planes, independently of the decoder's
+    /// output-index address calculations. The inputs remain the numerical oracle.
+    fn encode_q6_k(codes: &[u8; QK_K], scales: &[i8; 16], d_bits: u16) -> [u8; q6_k::BYTES] {
+        assert!(codes.iter().all(|code| *code < 64));
+        let mut packed = [0u8; q6_k::BYTES];
+        for half in 0..2 {
+            let codes = &codes[half * 128..(half + 1) * 128];
+            let low_plane = &mut packed[half * 64..(half + 1) * 64];
+            for (byte, (first, second)) in low_plane
+                .iter_mut()
+                .zip(codes[..64].iter().zip(&codes[64..]))
+            {
+                *byte = (first & 0x0f) | ((second & 0x0f) << 4);
+            }
+            let high_plane = &mut packed[128 + half * 32..128 + (half + 1) * 32];
+            for group in 0..4 {
+                let codes = &codes[group * 32..(group + 1) * 32];
+                for (byte, code) in high_plane.iter_mut().zip(codes) {
+                    *byte |= (code >> 4) << (2 * group);
+                }
+            }
+        }
+        for (byte, scale) in packed[192..208].iter_mut().zip(scales) {
+            *byte = *scale as u8;
+        }
+        packed[208..210].copy_from_slice(&d_bits.to_le_bytes());
+        packed
+    }
+
+    #[test]
+    fn q6_k_decodes_every_code_at_every_position_across_blocks() {
+        let scales = [
+            -128, -127, -63, -31, -17, -3, -1, 1, 2, 5, 19, 33, 65, 101, 126, 127,
+        ];
+        let mut packed = Vec::new();
+        let mut expected = Vec::new();
+        for rotation in 0..64 {
+            // Distinguish groups and halves while visiting all 64 codes at each
+            // output position. Different block scales also expose block reuse.
+            let codes = std::array::from_fn(|index| {
+                ((index * 29 + (index / 32) * 7 + (index / 128) * 11 + rotation) % 64) as u8
+            });
+            let d_bits = [0x3555, 0xbc01, 0x0001, 0x7bff][rotation % 4];
+            packed.extend_from_slice(&encode_q6_k(&codes, &scales, d_bits));
+            let d = f16_to_f32(d_bits);
+            expected.extend(codes.iter().enumerate().map(|(index, code)| {
+                d * f32::from(scales[index / 16]) * (i32::from(*code) - 32) as f32
+            }));
+        }
+        let mut actual = vec![0.0; expected.len()];
+        q6_k::dequant(&packed, &mut actual);
+        for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "output element {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn q6_k_preserves_all_signed_scales_and_signed_zero() {
+        let codes = std::array::from_fn(|index| [0, 31, 32, 33, 63][index % 5]);
+        for d_bits in [0x3555, 0xb555, 0x0000, 0x8000] {
+            let d = f16_to_f32(d_bits);
+            for batch in 0..16 {
+                let scales = std::array::from_fn(|index| (batch * 16 + index) as u8 as i8);
+                let packed = encode_q6_k(&codes, &scales, d_bits);
+                let mut actual = [0.0; QK_K];
+                q6_k::dequant(&packed, &mut actual);
+                for (index, actual) in actual.iter().enumerate() {
+                    let expected =
+                        d * f32::from(scales[index / 16]) * (i32::from(codes[index]) - 32) as f32;
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.to_bits(),
+                        "d_bits={d_bits:#06x}, scale batch {batch}, element {index}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

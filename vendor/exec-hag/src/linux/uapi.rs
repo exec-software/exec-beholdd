@@ -1,3 +1,6 @@
+// Copyright (C) 2008 - 2026 Execute Software.  All rights reserved.
+// SPDX-License-Identifier: MIT
+
 // Linux DRM/AMDGPU UAPI. Layouts mirror drm.h and amdgpu_drm.h; no libdrm linkage.
 // Upstream AMDGPU UAPI notice:
 // Copyright 2000 Precision Insight, Inc., Cedar Park, Texas.
@@ -57,7 +60,6 @@ pub(super) const CPU_ACCESS_REQUIRED: u64 = 1;
 pub(super) const NO_CPU_ACCESS: u64 = 2;
 
 #[repr(C)]
-#[derive(Default)]
 pub(super) struct Version {
     pub major: libc::c_int,
     pub minor: libc::c_int,
@@ -68,6 +70,23 @@ pub(super) struct Version {
     pub date: *mut libc::c_char,
     pub desc_len: usize,
     pub desc: *mut libc::c_char,
+}
+
+// Raw pointers do not implement Default on the declared Rust 1.85 minimum.
+impl Default for Version {
+    fn default() -> Self {
+        Self {
+            major: 0,
+            minor: 0,
+            patchlevel: 0,
+            name_len: 0,
+            name: std::ptr::null_mut(),
+            date_len: 0,
+            date: std::ptr::null_mut(),
+            desc_len: 0,
+            desc: std::ptr::null_mut(),
+        }
+    }
 }
 
 #[repr(C)]
@@ -198,6 +217,22 @@ const _: () = assert!(size_of::<GemClose>() == 8);
 mod tests {
     use super::*;
     use std::mem::offset_of;
+
+    #[test]
+    fn default_version_has_no_caller_buffers() {
+        let version = Version::default();
+        assert_eq!(
+            (version.major, version.minor, version.patchlevel),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            (version.name_len, version.date_len, version.desc_len),
+            (0, 0, 0)
+        );
+        assert!(version.name.is_null());
+        assert!(version.date.is_null());
+        assert!(version.desc.is_null());
+    }
 
     #[test]
     fn stable_uapi_layouts_and_selectors() {

@@ -120,6 +120,7 @@ class ReplayFixture:
                              *([('loaded', True), ('reloaded', True), ('final-unloaded', False)] if native else [])):
             self.http(mode + '-' + name + '-model', 'GET', '/v1/models', None,
                       {'data': [{'id': proof.MODEL_ID, 'loaded': loaded,
+                                 'execution_backend': 'hag' if native else 'cpu',
                                  'execution_limits': {'max_evaluated_tokens': 2048 if native else None}}]})
         self.http(mode + '-hello', 'POST', '/v1/chat/completions', proof.request_body(), completion())
         for stem in ('unload', 'final-unload') if native else ('unload',):
@@ -282,6 +283,19 @@ class LifecycleReplayTests(unittest.TestCase):
         policy.start()
         self.addCleanup(policy.stop)
         self.fixture = ReplayFixture(self.root)
+
+    def test_raw_model_route_cannot_contradict_the_declared_stage(self):
+        for mode, backend in (('cpu-reference', 'cpu'), ('answers', 'hag')):
+            stem = mode + '-cold-model'
+            path = self.root / (stem + '-http.json')
+            record = json.loads(path.read_text())
+            body = json.loads(base64.b64decode(record['body_base64']))
+            model = body['data'][0]
+            model['execution_backend'] = 'cpu' if backend == 'hag' else 'hag'
+            record['body_base64'] = base64.b64encode(json.dumps(body).encode()).decode()
+            path.write_text(json.dumps(record))
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, 'model execution backend'):
+                proof.model_artifact(self.root, stem, False, backend)
 
     def test_complete_raw_cpu_native_replay_and_exact_stage_marker(self):
         self.assertEqual(self.fixture.cpu['evaluated_positions'], 9)
