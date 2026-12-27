@@ -25,7 +25,7 @@ use beholdd_backend::hag::native_execution::{
 };
 use beholdd_backend::{
     cpu::Cpu,
-    execution::{CommandList, CpuExecutionDevice, ExecutionDevice, LinearMode},
+    execution::{CommandList, CpuExecutionDevice, ExecutionDevice, ExecutionRequest, LinearMode},
     Weight,
 };
 use beholdd_format::GgmlType;

@@ -1,7 +1,8 @@
 //! End-to-end device-resident activations and cache with a CPU execution
 //! device. The ordinary CPU model and the streamed graph use separate sources.
 use super::*;
-use std::cell::Cell;
+use beholdd_memory::{FullyResidentSource, StreamingSource};
+use std::{cell::Cell, sync::Arc};
 
 mod cache;
 #[cfg(all(target_os = "linux", feature = "hag-native"))]
@@ -63,6 +64,94 @@ impl WeightSource for CheckedSource<'_> {
 }
 
 #[test]
+fn owned_graph_retains_its_binding_across_requests_then_releases_it() -> Result<()> {
+    fn assert_send_static<T: Send + 'static>(_: &T) {}
+
+    let gguf = checkpoint()?;
+    let (model, text) = fixture(&gguf)?;
+    let plan = Arc::new(
+        text.into_resident(&model, &gguf, 2)?
+            .with_weight_cache(u64::MAX, u64::MAX)?,
+    );
+    let limits = plan.memory();
+    let budget = plan.working_bytes(&model, 1, 2)?;
+    let device = Arc::new(CpuExecutionDevice::new());
+    let source = Arc::new(FullyResidentSource::load(&gguf)?);
+    let weak_plan = Arc::downgrade(&plan);
+    let weak_device = Arc::downgrade(&device);
+    let weak_source = Arc::downgrade(&source);
+    let mut graph = plan.prepare_owned(device, source, limits, &mut || Ok(()))?;
+    assert_send_static(&graph);
+    drop(gguf);
+    let pinned = graph.stats();
+    assert!(pinned.body.uploaded_bytes > 0 && pinned.head.uploaded_bytes > 0);
+    let interrupted = graph.generate_with_scores(
+        &model,
+        &[0],
+        2,
+        &[],
+        budget,
+        || Ok(()),
+        |_| anyhow::bail!("disconnected"),
+        |_| Ok(()),
+    );
+    assert_eq!(interrupted.unwrap_err().to_string(), "disconnected");
+    assert_eq!(graph.stats().kv_positions, 0);
+    let output = graph.generate_with_scores(
+        &model,
+        &[1],
+        2,
+        &[],
+        budget,
+        || Ok(()),
+        |_| Ok(()),
+        |_| Ok(()),
+    )?;
+    assert_eq!(output.generated, [0, 1]);
+    let stats = graph.stats();
+    assert_eq!(stats.kv_positions, 0);
+    assert_eq!(stats.score_rows, 3);
+    assert_eq!(stats.head.uploaded_bytes, pinned.head.uploaded_bytes);
+    assert_eq!(
+        stats.body.uploaded_bytes,
+        pinned.body.uploaded_bytes + 3 * 144
+    );
+    assert!(weak_plan.upgrade().is_some());
+    assert!(weak_device.upgrade().is_some());
+    assert!(weak_source.upgrade().is_some());
+    drop(graph);
+    assert!(weak_plan.upgrade().is_none());
+    assert!(weak_device.upgrade().is_none());
+    assert!(weak_source.upgrade().is_none());
+    Ok(())
+}
+
+#[test]
+fn interrupted_owned_preparation_releases_the_binding() -> Result<()> {
+    let gguf = checkpoint()?;
+    let (model, text) = fixture(&gguf)?;
+    let plan = Arc::new(text.into_resident(&model, &gguf, 2)?);
+    let limits = plan.memory();
+    let device = Arc::new(CpuExecutionDevice::new());
+    let source = Arc::new(FullyResidentSource::load(&gguf)?);
+    let weak_plan = Arc::downgrade(&plan);
+    let weak_device = Arc::downgrade(&device);
+    let weak_source = Arc::downgrade(&source);
+    let mut polls = 0;
+    let failed = plan.prepare_owned(device, source, limits, &mut || {
+        polls += 1;
+        ensure!(polls < 4, "cancel during preparation");
+        Ok(())
+    });
+    assert_eq!(polls, 4);
+    assert!(failed.is_err());
+    assert!(weak_plan.upgrade().is_none());
+    assert!(weak_device.upgrade().is_none());
+    assert!(weak_source.upgrade().is_none());
+    Ok(())
+}
+
+#[test]
 fn uneven_prompts_and_cached_decode_match_every_cpu_bit_across_reuse() -> Result<()> {
     let gguf = checkpoint()?;
     let device = CpuExecutionDevice::new();
@@ -76,13 +165,14 @@ fn uneven_prompts_and_cached_decode_match_every_cpu_bit_across_reuse() -> Result
         // Five norms, a checker and two score elements. Each row needs
         // hidden, norm, Q/K scratch, query, attention and rotary storage.
         // The two FFN operands fit inside the shared attention scratch.
+        // Host staging holds one rotary table, regardless of chunk width.
         assert_eq!(
             plan.memory(),
             TextMemory {
                 packed_bytes: 256 * 210,
                 source_tile_bytes: 256 * 210,
                 tensor_bytes: plan.kv_bytes() + 5 * 1024 + 276 + 8 + 7 * 1024 * width as u64,
-                host_row_bytes: 262_144 + 1024 * width as u64,
+                host_row_bytes: 262_144 + 1024,
             }
         );
         let source = CheckedSource::new(&gguf);
@@ -187,6 +277,213 @@ fn uneven_prompts_and_cached_decode_match_every_cpu_bit_across_reuse() -> Result
                 }
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn grouped_head_norms_preserve_every_score_and_only_skip_redundant_submissions() -> Result<()> {
+    let device = CpuExecutionDevice::new();
+    let prompt = &[0, 1, 1, 0, 0, 1, 0];
+    // Two Q groups and one K group, Q only, then two short projections
+    // which must not be joined even though they sum to four heads.
+    for (heads, kv_heads, groups) in [(8, 4, 3), (4, 2, 1), (2, 2, 0)] {
+        let gguf = checkpoint_with_geometry(16, heads, kv_heads)?;
+        let source = ResidentSource::new(&gguf);
+        let reference =
+            QwenModel::load(&gguf)?.greedy_decode(&Cpu::new(), &source, prompt, 3, false)?;
+        for (width, batch_rows) in [(1, false), (2, true), (4, true)] {
+            let run = |batch_heads| -> Result<_> {
+                let (model, text) = fixture(&gguf)?;
+                let mut plan = text
+                    .with_prefill_size(width)?
+                    .into_resident(&model, &gguf, 9)?;
+                assert!(!plan.head_batching());
+                if batch_heads {
+                    plan = plan.with_head_batching();
+                }
+                if batch_rows {
+                    plan = plan.with_row_batching();
+                }
+                assert_eq!(plan.head_batching(), batch_heads);
+                assert_eq!(plan.row_batching(), batch_rows);
+                let mut prepared = plan.prepare(&device, &source, plan.memory(), &mut || Ok(()))?;
+                let mut polls = 0u64;
+                let mut logits = Vec::new();
+                let result = prepared.generate_with_scores(
+                    &model,
+                    prompt,
+                    3,
+                    &[],
+                    plan.working_bytes(&model, prompt.len(), 3)?,
+                    || {
+                        polls += 1;
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                    |scores| {
+                        logits.extend(scores.iter().map(|x| x.to_bits()));
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(result.generated, reference.generated);
+                assert!(logits
+                    .into_iter()
+                    .eq(reference.step_logits.iter().map(|x| x.to_bits())));
+                assert_eq!(prepared.stats().kv_positions, 0);
+                Ok((prepared.stats(), polls))
+            };
+            let (serial, before) = run(false)?;
+            let (grouped, after) = run(true)?;
+            assert_eq!(serial, grouped);
+            // Three fewer submissions per quartet, each polled before
+            // lowering, before dispatch and after completion. RoPE is serial.
+            assert_eq!(before - after, 3 * 3 * groups * grouped.evaluated_positions);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn one_tile_read_ahead_replays_a_pinned_prefix_after_cancellation() -> Result<()> {
+    let gguf = Arc::new(checkpoint()?);
+    let (model, mut text) = fixture(&gguf)?;
+    // Split only Q into four tiles. The first two stay on device, so each
+    // chunk can hint twice: at the prefix boundary and inside the suffix.
+    const TILE_BYTES: u64 = 64 * 144;
+    text.layers[0].q.plan = PackedRowPlan::new_qwen3vl(
+        gguf.get("blk.0.attn_q.weight").unwrap(),
+        ReadLimits {
+            encoded_bytes: TILE_BYTES as usize,
+            decoded_bytes: 64 * 256 * 4,
+            tile_rows: 64,
+        },
+    )?;
+    text.cost.tiles += 3;
+    let plan = text
+        .with_prefill_size(4)?
+        .into_resident(&model, &gguf, 9)?
+        .with_weight_cache(2 * TILE_BYTES, 0)?
+        .with_row_batching();
+    assert_eq!(plan.weight_cache().body_tiles, 2);
+    let device = CpuExecutionDevice::new();
+    let prompt = &[0, 1, 1, 0, 0, 1, 0];
+    let budget = plan.working_bytes(&model, prompt.len(), 3)?;
+    let expected = model.greedy_decode(
+        &Cpu::new(),
+        &ResidentSource::new(gguf.as_ref()),
+        prompt,
+        3,
+        false,
+    )?;
+    for read_ahead in [false, true] {
+        let capacity = plan.memory().source_tile_bytes;
+        let source = StreamingSource::with_tile_buffers(gguf.clone(), capacity, read_ahead)?;
+        assert_eq!(source.tile_read_ahead(), read_ahead);
+        assert_eq!(
+            source.tile_buffer_bytes(),
+            capacity * (1 + u64::from(read_ahead))
+        );
+        let mut graph = plan.prepare(&device, &source, plan.memory(), &mut || Ok(()))?;
+        let ready = source.stats()?;
+        assert_eq!(source.tile_buffers_in_use(), 0);
+        assert_eq!(ready.prefetch_submitted(), 0);
+        assert_eq!(ready.requests(), 5 + 2);
+        let pinned = graph.stats().body.uploaded_bytes;
+        // With prefetch off, interrupt just after reading the fourth embedding,
+        // while that handle still owns the only slot. With prefetch on, stop
+        // after the first hint, which may leave a detached read in flight.
+        let cancelled = graph.generate_with_scores(
+            &model,
+            prompt,
+            3,
+            &[],
+            budget,
+            || {
+                let io = source.stats()?;
+                if read_ahead {
+                    ensure!(io.prefetch_submitted() == 0, "cancel after hint");
+                } else {
+                    ensure!(io.requests() < ready.requests() + 4, "cancel before upload");
+                }
+                Ok(())
+            },
+            |_| panic!("emitted after cancellation"),
+            |_| panic!("scored after cancellation"),
+        );
+        let reason = if read_ahead {
+            "cancel after hint"
+        } else {
+            "cancel before upload"
+        };
+        assert!(format!("{:#}", cancelled.unwrap_err()).contains(reason));
+        assert_eq!(
+            graph.stats().body.uploaded_bytes - pinned,
+            if read_ahead { 4 * 144 } else { 3 * 144 }
+        );
+        assert_eq!(graph.stats().kv_positions, 0);
+        let interrupted = source.stats()?;
+        assert_eq!(interrupted.prefetch_outstanding(), 0);
+        assert!(source.tile_buffers_in_use() <= interrupted.prefetch_detached());
+        let mut logits = Vec::new();
+        let result = graph.generate_with_scores(
+            &model,
+            prompt,
+            3,
+            &[],
+            budget,
+            || Ok(()),
+            |_| Ok(()),
+            |row| {
+                logits.extend(row.iter().map(|v| v.to_bits()));
+                Ok(())
+            },
+        )?;
+        assert_eq!(result.generated, expected.generated);
+        assert!(logits
+            .into_iter()
+            .eq(expected.step_logits.iter().map(|v| v.to_bits())));
+        assert_eq!(graph.stats().kv_positions, 0);
+        assert_eq!(graph.stats().completed_chunks, 5); // 4 + 2 + 1, then two decode steps
+        let replayed = source.stats()?;
+        assert!(source.tile_buffers_in_use() <= replayed.prefetch_detached());
+        drop(graph);
+
+        // A cancelled hint may still be in the kernel. Drain before comparing
+        // physical I/O; foreground takeover of a queued hint is equally valid.
+        let io = source.finish()?;
+        if read_ahead {
+            assert_eq!(io.prefetch_submitted(), 1 + 2 * 5);
+            assert_eq!(io.prefetch_admitted(), io.prefetch_submitted());
+            assert_eq!(io.prefetch_cancelled(), 1);
+            assert_eq!(io.prefetch_outstanding_peak(), 1);
+            assert!(io.prefetch_reserved_bytes_peak() <= TILE_BYTES);
+        } else {
+            assert_eq!(io.prefetch_submitted(), 0);
+            assert_eq!(io.prefetch_physical_reads(), 0);
+            assert_eq!(io.prefetch_reserved_bytes_peak(), 0);
+            assert_eq!(io.prefetch_wasted(), 0);
+        }
+        assert_eq!(io.cached_bytes(), 0);
+        assert_eq!(io.physical_read_failures(), 0);
+        assert_eq!(io.prefetch_reserved_bytes(), 0);
+        // Five norms, two pins, nine embeddings (plus the four from the
+        // interrupted prefill), eight streamed tiles per chunk and three heads.
+        let embeddings = 9 + 4;
+        assert_eq!(io.requests(), 5 + 2 + embeddings + 8 * 5 + 3);
+        assert_eq!(
+            io.foreground_demanded_bytes(),
+            5 * 1024
+                + 2 * TILE_BYTES
+                + embeddings * 144
+                + 5 * (BODY_BYTES - 144 - 2 * TILE_BYTES)
+                + 3 * 420
+        );
+        assert_eq!(io.physical_reads(), io.requests() + io.prefetch_wasted());
+        assert_eq!(
+            io.read_bytes(),
+            io.foreground_demanded_bytes() + io.prefetch_wasted_bytes()
+        );
     }
     Ok(())
 }
@@ -501,7 +798,8 @@ mod hag {
                 host_write_bytes: initial,
                 ..Default::default()
             };
-            assert_eq!(plan.hag_expected(charge, 7, 0)?, ready);
+            let forecast = plan.hag_forecast(charge, 7)?;
+            assert_eq!(forecast(0)?, ready);
             let prompt = NativeExecutionStats {
                 weight_peak_bytes: 53_760,
                 auxiliary_peak_bytes: 1_028,
@@ -513,10 +811,17 @@ mod hag {
                 host_read_bytes: reads,
                 ..ready
             };
-            assert_eq!(plan.hag_expected(charge, 7, 1)?, prompt);
-            let first = cached_row(prompt, 8);
-            assert_eq!(plan.hag_expected(charge, 7, 2)?, first);
-            assert_eq!(plan.hag_expected(charge, 7, 3)?, cached_row(first, 9));
+            assert_eq!(forecast(1)?, prompt);
+            let mut expected = prompt;
+            for end in 8..=16 {
+                expected = cached_row(expected, end);
+                assert_eq!(forecast(end as usize - 6)?, expected);
+            }
+            assert!(forecast(11).is_err());
+            assert!(forecast(usize::MAX).is_err());
+            // A rejected prefix cannot advance or invalidate the calculator.
+            assert_eq!(forecast(1)?, prompt);
+            assert_eq!(forecast(0)?, ready);
         }
         Ok(())
     }
@@ -569,7 +874,7 @@ mod hag {
         assert_eq!(config.auxiliary_capacity_bytes, 1_544);
         // CPU attention snapshots both cached tensors, query and output
         // and allocates one score per position, alongside the host row.
-        assert_eq!(plan.memory().host_row_bytes, 274_944);
+        assert_eq!(plan.memory().host_row_bytes, 271_872);
         let charge = config.allocation_bytes_for_profile(PROFILE)?;
         let prefill = plan.hag_expected(charge, 84, 1)?;
         assert_eq!(prefill.auxiliary_peak_bytes, 1_028);

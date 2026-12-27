@@ -1,5 +1,22 @@
 use super::*;
-use beholdd_backend::execution::{ExecutionError, PreparedWeight};
+use crate::execution::{check_finite, execute_once};
+use beholdd_backend::execution::{ExecutionRequest, PreparedWeight};
+
+// Preserve the cancellation interval even if the backend can fill the
+// entire activation in a single operation.
+fn fill_scans(
+    device: &dyn ExecutionDevice,
+    view: &F32TensorView,
+    value: f32,
+    control: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    for start in (0..view.len()).step_by(SCAN) {
+        control()?;
+        let n = (view.len() - start).min(SCAN);
+        device.fill_f32(&view.view(start, n)?, value)?;
+    }
+    Ok(())
+}
 
 impl<'a> Run<'a, '_> {
     pub(super) fn tensor(&self, name: &str) -> Result<&'a GgufTensor> {
@@ -11,41 +28,22 @@ impl<'a> Run<'a, '_> {
 
     pub(super) fn submit(&mut self, list: CommandList) -> Result<()> {
         (self.control)()?;
-        let batch = self.device.record(&list)?;
-        (self.control)()?;
-        let submission = self.device.submit(&batch)?;
-        self.device.wait(&submission)?;
+        execute_once(self.device, ExecutionRequest::Commands(&list), self.control)?;
         (self.control)()
     }
 
     pub(super) fn fill(&mut self, view: &F32TensorView, value: f32) -> Result<()> {
-        self.staging[..view.len().min(SCAN)].fill(value);
-        for start in (0..view.len()).step_by(SCAN) {
-            (self.control)()?;
-            let n = (view.len() - start).min(SCAN);
-            self.device
-                .write_f32(&view.view(start, n)?, &self.staging[..n])?;
-        }
-        Ok(())
+        fill_scans(self.device, view, value, self.control)
     }
 
     pub(super) fn check(&mut self, view: &F32TensorView) -> Result<()> {
         for start in (0..view.len()).step_by(SCAN) {
-            let mut cancelled = None;
-            let check = self.device.check_finite(
+            check_finite(
+                self.device,
                 &mut self.checker,
                 &view.view(start, (view.len() - start).min(SCAN))?,
-                &mut || {
-                    (self.control)().map_err(|err| {
-                        cancelled = Some(err);
-                        ExecutionError::Shape("interrupted vision scan".into())
-                    })
-                },
-            );
-            if let Some(err) = cancelled {
-                return Err(err);
-            }
-            check?;
+                self.control,
+            )?;
         }
         Ok(())
     }
@@ -186,6 +184,7 @@ impl<'a> Run<'a, '_> {
                 self.device.prepare_weight(&encoded)?
             };
             submit_tile(
+                self.device,
                 &prepared,
                 input,
                 output,
@@ -193,7 +192,7 @@ impl<'a> Run<'a, '_> {
                 start,
                 mode,
                 self.batch_rows,
-                |list| self.submit(list),
+                self.control,
             )?;
         }
         Ok(())
@@ -232,6 +231,7 @@ impl<'a> Run<'a, '_> {
 // this tile. Keep the temporary row views on the stack.
 #[allow(clippy::too_many_arguments)]
 fn submit_tile(
+    device: &dyn ExecutionDevice,
     weight: &PreparedWeight,
     input: &F32TensorView,
     output: &F32TensorView,
@@ -239,7 +239,7 @@ fn submit_tile(
     start: usize,
     mode: LinearMode,
     batch_rows: bool,
-    mut submit: impl FnMut(CommandList) -> Result<()>,
+    control: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
     let positions = input.len() / weight.cols();
     let grouped = batch_rows && matches!(mode, LinearMode::Overwrite);
@@ -247,21 +247,46 @@ fn submit_tile(
     let y = |r: usize| output.view(r * stride + start, weight.rows());
     let mut i = 0;
     while i < positions {
-        let list = if grouped && positions - i >= 4 {
-            CommandList::independent_linear_rows(
-                weight,
+        let width = if grouped && positions - i >= 4 {
+            4
+        } else if grouped && positions - i >= 2 {
+            2
+        } else {
+            1
+        };
+        // Poll before creating views, before committing the entire group
+        // (inside execute_once), and after its fence.
+        control()?;
+        let mut group = |inputs: &[F32TensorView], outputs: &[F32TensorView]| {
+            execute_once(
+                device,
+                ExecutionRequest::IndependentLinearRows {
+                    weight,
+                    inputs,
+                    outputs,
+                },
+                control,
+            )
+        };
+        match width {
+            4 => group(
                 &[x(i)?, x(i + 1)?, x(i + 2)?, x(i + 3)?],
                 &[y(i)?, y(i + 1)?, y(i + 2)?, y(i + 3)?],
-            )?
-        } else if grouped && positions - i >= 2 {
-            CommandList::independent_linear_rows(weight, &[x(i)?, x(i + 1)?], &[y(i)?, y(i + 1)?])?
-        } else {
-            let mut list = CommandList::new();
-            list.linear(&y(i)?, &x(i)?, weight, mode)?;
-            list
-        };
-        i += list.len();
-        submit(list)?;
+            ),
+            2 => group(&[x(i)?, x(i + 1)?], &[y(i)?, y(i + 1)?]),
+            _ => execute_once(
+                device,
+                ExecutionRequest::Linear {
+                    output: &y(i)?,
+                    input: &x(i)?,
+                    weight,
+                    mode,
+                },
+                control,
+            ),
+        }?;
+        control()?;
+        i += width;
     }
     Ok(())
 }
@@ -270,6 +295,30 @@ fn submit_tile(
 mod tests {
     use super::*;
     use beholdd_backend::execution::CpuExecutionDevice;
+
+    #[test]
+    fn cancelled_fill_stops_before_the_scan_tail() -> Result<()> {
+        let device = CpuExecutionDevice::new();
+        let storage = device.allocate_f32(SCAN + 3)?.full_view();
+        let view = storage.view(1, SCAN + 1)?;
+        let mut polls = 0;
+        let error = fill_scans(&device, &view, f32::NAN, &mut || {
+            polls += 1;
+            ensure!(polls != 2, "cancel fill");
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "cancel fill");
+        let mut tail = [0.; 3];
+        device.read_f32(&storage.view(SCAN, 3)?, &mut tail)?;
+        assert!(tail[0].is_nan());
+        assert_eq!(tail[1..], [0., 0.]);
+        fill_scans(&device, &view, f32::NAN, &mut || Ok(()))?;
+        device.read_f32(&storage.view(SCAN, 3)?, &mut tail)?;
+        assert!(tail[0].is_nan() && tail[1].is_nan());
+        assert_eq!(tail[2], 0.);
+        Ok(())
+    }
 
     #[test]
     fn f16_rows_respect_the_tile_stride_tail_and_temporal_accumulation() -> Result<()> {
@@ -289,25 +338,79 @@ mod tests {
         let values: Vec<_> = (1..=7).flat_map(|i| [i as f32, -2.]).collect();
         let input = device.upload_f32(&values)?.full_view();
         let output = device.upload_f32(&[-99.; 28])?.full_view();
-        for (mode, widths, factor) in [
-            (LinearMode::Overwrite, vec![4, 2, 1], 1.),
-            (LinearMode::ScaledAdd { scale: 1. }, vec![1; 7], 2.),
+        for (mode, grouped, groups, factor) in [
+            (LinearMode::Overwrite, false, 7, 1.),
+            (LinearMode::Overwrite, true, 3, 1.),
+            (LinearMode::ScaledAdd { scale: 1. }, true, 7, 2.),
         ] {
-            let mut seen = Vec::new();
-            submit_tile(&weight, &input, &output, 4, 1, mode, true, |list| {
-                seen.push(list.len());
-                let batch = device.record(&list)?;
-                let submission = device.submit(&batch)?;
-                device.wait(&submission)?;
-                Ok(())
-            })?;
-            assert_eq!(seen, widths);
+            if matches!(mode, LinearMode::Overwrite) {
+                device.write_f32(&output, &[-99.; 28])?;
+            }
+            let mut polls = 0;
+            submit_tile(
+                &device,
+                &weight,
+                &input,
+                &output,
+                4,
+                1,
+                mode,
+                grouped,
+                &mut || {
+                    polls += 1;
+                    Ok(())
+                },
+            )?;
+            assert_eq!(polls, 3 * groups);
             let mut result = [-1.; 28];
             device.read_f32(&output, &mut result)?;
             for (i, row) in result.chunks_exact(4).enumerate() {
                 let x = (i + 1) as f32;
                 assert_eq!(row, [-99., factor * (x + 2.), factor * (2. * x - 2.), -99.]);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_only_publishes_fenced_vision_groups_and_tail() -> Result<()> {
+        let device = CpuExecutionDevice::new();
+        let weight = device.prepare_weight(&device.upload_weight(&Weight {
+            kind: GgmlType(F16),
+            rows: 1,
+            cols: 1,
+            bytes: &0x3c00u16.to_le_bytes(),
+        })?)?;
+        let values = [1., 2., 3., 4., 5., 6., 7.];
+        let input = device.upload_f32(&values)?.full_view();
+        // Stop at every poll: before recording, before submission, after
+        // the fence. Seven positions must execute as 4 + 2 + 1.
+        for (stop, done) in [0, 0, 4, 4, 4, 6, 6, 6, 7].into_iter().enumerate() {
+            let output = device.upload_f32(&[-1.; 7])?.full_view();
+            let mut polls = 0;
+            let error = submit_tile(
+                &device,
+                &weight,
+                &input,
+                &output,
+                1,
+                0,
+                LinearMode::Overwrite,
+                true,
+                &mut || {
+                    polls += 1;
+                    ensure!(polls != stop + 1, "cancelled vision tile");
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), "cancelled vision tile");
+            assert_eq!(polls, stop + 1);
+            let mut result = [0.; 7];
+            device.read_f32(&output, &mut result)?;
+            let mut expected = [-1.; 7];
+            expected[..done].copy_from_slice(&values[..done]);
+            assert_eq!(result, expected);
         }
         Ok(())
     }

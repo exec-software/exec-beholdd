@@ -1,7 +1,9 @@
 //! Bounded packed-row streaming into an explicitly supplied execution device.
 //!
 //! Plans retain only a locator and scalar geometry. Streaming retires the handles
-//! for each tile before the next read. An optional prepared prefix can retain
+//! for each tile before the next foreground read. Opted-in sources may read the
+//! next packed slice while the current tile uploads and executes, never upload it early.
+//! An optional prepared prefix can retain
 //! explicitly budgeted tiles across calls without retaining their source slices.
 //! Activations remain in caller-owned tensor views. This module
 //! neither selects a backend nor falls back to host arithmetic, and does not
@@ -17,15 +19,16 @@ use std::ops::Range;
 
 use anyhow::{ensure, Context, Result};
 use beholdd_backend::execution::{
-    CommandList, EncodedWeight, ExecutionDevice, F32TensorView, LinearMode, PreparedWeight,
-    RecordedBatch, Submission,
+    CommandList, EncodedWeight, ExecutionDevice, ExecutionRequest, F32TensorView, LinearMode,
+    PreparedWeight,
 };
 use beholdd_backend::Weight;
 use beholdd_core::ggml_block_geometry;
 use beholdd_format::{GgmlType, GgufTensor, WeightLocator, WeightRange};
-use beholdd_memory::{WeightAccess, WeightSource};
+use beholdd_memory::{WeightAccess, WeightRequest, WeightSource};
 
 use super::weights::ReadLimits;
+use crate::execution::execute_once;
 
 mod pinned;
 pub(crate) use pinned::PinnedRows;
@@ -45,9 +48,9 @@ pub struct StreamStats {
     pub peak_read_bytes: u64,
     /// Packed bytes successfully copied into device-owned weight storage.
     pub uploaded_bytes: u64,
-    /// Calls attempted on `ExecutionDevice::submit`, including failures.
+    /// Dispatch submissions attempted after validation and control, including failures.
     pub submission_attempts: u64,
-    /// Tiles whose submit and explicit wait both succeeded. For a chunk this
+    /// Tiles whose submission and fence both succeeded. For a chunk this
     /// increments only after every application of that source tile completes.
     pub completed_tiles: u64,
 }
@@ -104,6 +107,52 @@ pub struct PackedRowPlan {
     row_bytes: usize,
     tile_rows: usize,
     decoded_bytes: usize,
+}
+
+/// Only the source owns speculative bytes. One hint is consumed by the next
+/// foreground load; a failed upload, recording, submit, wait or control check
+/// can strand that hint.
+struct TileReadAhead<'a> {
+    source: &'a dyn WeightSource,
+    enabled: bool,
+    pending: bool,
+}
+
+impl<'a> TileReadAhead<'a> {
+    fn new(source: &'a dyn WeightSource) -> Self {
+        Self {
+            source,
+            enabled: source.tile_read_ahead(),
+            pending: false,
+        }
+    }
+
+    fn hint(
+        &mut self,
+        plan: &PackedRowPlan,
+        rest: Range<usize>,
+        access: WeightAccess,
+    ) -> Result<()> {
+        if !self.enabled || rest.is_empty() {
+            return Ok(());
+        }
+        let count = plan.tile_rows.min(rest.end - rest.start);
+        let next = plan.row_range(rest.start..rest.start + count)?;
+        self.pending = true;
+        self.source
+            .prefetch_phase(&[WeightRequest::new(next, access)])
+            .context("requesting the next streamed weight tile")
+    }
+}
+
+impl Drop for TileReadAhead<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            // Best effort during error unwinding. The owning request also
+            // checks cancellation explicitly before reusing the source.
+            let _ = self.source.cancel_prefetch();
+        }
+    }
 }
 
 impl PackedRowPlan {
@@ -303,7 +352,8 @@ impl PackedRowPlan {
     /// inputs. Input/input overlap is harmless. Geometry and alias refusals occur
     /// before reads; the backend still checks execution ownership at recording.
     /// There is at most one live recording/submission. Encoded/prepared handles
-    /// remain live across applications of one tile and retire before the next read.
+    /// remain live across applications of one tile and retire before the next
+    /// foreground load.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_rows_chunk(
         &self,
@@ -506,12 +556,14 @@ impl PackedRowPlan {
         stats: &mut StreamStats,
         control: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
+        let mut read_ahead = TileReadAhead::new(source);
         for first in (rows.start..rows.end).step_by(self.tile_rows) {
             let count = self.tile_rows.min(rows.end - first);
             let range = self.row_range(first..first + count)?;
             control().context("checking streamed control before read")?;
             stats.read_attempts = added(stats.read_attempts, 1, "read")?;
-            let resident = source.load_range(&range, access)?;
+            let resident = source.load_range_controlled(&range, access, control)?;
+            read_ahead.pending = false;
             let actual = resident.bytes().len();
             stats.returned_read_bytes = added(stats.returned_read_bytes, actual, "returned bytes")?;
             stats.peak_read_bytes = stats.peak_read_bytes.max(u64::try_from(actual)?);
@@ -521,21 +573,29 @@ impl PackedRowPlan {
             );
             control().context("checking streamed control before upload")?;
             let uploaded = added(stats.uploaded_bytes, actual, "uploaded bytes")?;
+            // The current foreground tile and one speculative tile are already
+            // budgeted. Let the read overlap the transfer as well as execution.
+            read_ahead.hint(self, first + count..rows.end, access)?;
             let encoded = executor.upload(resident.bytes(), count)?;
             stats.uploaded_bytes = uploaded;
             drop(resident);
             let prepared = executor.prepare(&encoded)?;
-            let recording = executor.record(&prepared, first - rows.start, count)?;
-            control().context("checking streamed control before submit")?;
-            let completed = added(stats.completed_tiles, 1, "completed tile")?;
-            stats.submission_attempts = added(stats.submission_attempts, 1, "submission")?;
-            let submission = executor.submit(&recording)?;
-            executor.wait(&submission)?;
-            // Waiting does not release ownership: submissions retain batches,
-            // batches/commands retain prepared weights, and encoded handles also
-            // own the arena range. Retire every one before cancellation/next I/O.
-            drop(submission);
-            drop(recording);
+            let mut completed = stats.completed_tiles;
+            let mut before_submit = || {
+                control().context("checking streamed control before submit")?;
+                completed = added(completed, 1, "completed tile")?;
+                stats.submission_attempts = added(stats.submission_attempts, 1, "submission")?;
+                Ok(())
+            };
+            executor.execute_application(
+                &prepared,
+                first - rows.start,
+                count,
+                0,
+                &mut before_submit,
+            )?;
+            // The executor has fenced and retired the application. Release both
+            // remaining owners of the arena range before the next foreground load.
             drop(prepared);
             drop(encoded);
             stats.completed_tiles = completed;
@@ -544,8 +604,8 @@ impl PackedRowPlan {
         Ok(())
     }
 
-    // Both eager preparation and the streamed suffix read exactly one tile
-    // at a time and report actual I/O, including malformed source responses.
+    // Eager preparation and the streamed suffix each request one foreground
+    // tile at a time and report returned bytes, including malformed spans.
     fn upload_chunk_tile<T>(
         &self,
         source: &dyn WeightSource,
@@ -557,7 +617,7 @@ impl PackedRowPlan {
         let range = self.row_range(rows)?;
         control().context("checking chunk control before read")?;
         stats.read_attempts = added(stats.read_attempts, 1, "read")?;
-        let resident = source.load_range(&range, WeightAccess::Cyclic)?;
+        let resident = source.load_range_controlled(&range, WeightAccess::Cyclic, control)?;
         let actual = resident.bytes().len();
         stats.returned_read_bytes = added(stats.returned_read_bytes, actual, "returned bytes")?;
         stats.peak_read_bytes = stats.peak_read_bytes.max(u64::try_from(actual)?);
@@ -584,6 +644,7 @@ impl PackedRowPlan {
         chunk_stats: &mut ChunkStreamStats,
         control: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
+        let mut read_ahead = TileReadAhead::new(source);
         let width = if executor.shares_fence() {
             size.tokens()
         } else {
@@ -601,7 +662,13 @@ impl PackedRowPlan {
                     first..first + count,
                     stats,
                     control,
-                    |bytes| executor.upload(bytes, count),
+                    |bytes| {
+                        // Only the streamed suffix hints during upload; eager
+                        // prefix preparation also uses upload_chunk_tile.
+                        read_ahead.pending = false;
+                        read_ahead.hint(self, first + count..rows.end, WeightAccess::Cyclic)?;
+                        executor.upload(bytes, count)
+                    },
                 )?;
                 Some((executor.prepare(&encoded)?, encoded))
             };
@@ -612,23 +679,25 @@ impl PackedRowPlan {
             let completed = added(stats.completed_tiles, 1, "completed tile")?;
             for application in (0..size.tokens()).step_by(width) {
                 control().context("checking chunk control before application")?;
-                let recording = executor.record_application(
+                // The final pinned tile has no upload. Start the first suffix
+                // read once, before recording its first application.
+                if application == 0 && index + 1 == pinned.len() {
+                    read_ahead.hint(self, first + count..rows.end, WeightAccess::Cyclic)?;
+                }
+                let mut applied = chunk_stats.completed_applications;
+                let mut before_submit = || {
+                    control().context("checking chunk control before submit")?;
+                    applied = added(applied, width, "completed application")?;
+                    stats.submission_attempts = added(stats.submission_attempts, 1, "submission")?;
+                    Ok(())
+                };
+                executor.execute_application(
                     prepared,
                     first - rows.start,
                     count,
                     application,
+                    &mut before_submit,
                 )?;
-                control().context("checking chunk control before submit")?;
-                let applied = added(
-                    chunk_stats.completed_applications,
-                    width,
-                    "completed application",
-                )?;
-                stats.submission_attempts = added(stats.submission_attempts, 1, "submission")?;
-                let submission = executor.submit(&recording)?;
-                executor.wait(&submission)?;
-                drop(submission);
-                drop(recording);
                 chunk_stats.completed_applications = applied;
                 // A completed source tile remains visible even if cancellation
                 // fires at the final post-fence boundary.
@@ -650,32 +719,23 @@ impl PackedRowPlan {
 trait TileExecutor {
     type Encoded;
     type Prepared;
-    type Recording;
-    type Submission;
     fn upload(&mut self, bytes: &[u8], rows: usize) -> Result<Self::Encoded>;
     fn prepare(&mut self, encoded: &Self::Encoded) -> Result<Self::Prepared>;
-    fn record(
-        &mut self,
-        prepared: &Self::Prepared,
-        offset: usize,
-        rows: usize,
-    ) -> Result<Self::Recording>;
     /// Whether recording the first application also records every other
     /// token row in the chunk. A shared fence publishes all rows together.
     fn shares_fence(&self) -> bool {
         false
     }
-    fn record_application(
+    /// Validate, call `before_submit` exactly once before dispatch, then fence
+    /// and retire the application before returning success.
+    fn execute_application(
         &mut self,
         prepared: &Self::Prepared,
         offset: usize,
         rows: usize,
-        _application: usize,
-    ) -> Result<Self::Recording> {
-        self.record(prepared, offset, rows)
-    }
-    fn submit(&mut self, recording: &Self::Recording) -> Result<Self::Submission>;
-    fn wait(&mut self, submission: &Self::Submission) -> Result<()>;
+        application: usize,
+        before_submit: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()>;
 }
 
 #[derive(Clone, Copy)]
@@ -700,8 +760,6 @@ struct DeviceTiles<'a> {
 impl TileExecutor for DeviceTiles<'_> {
     type Encoded = EncodedWeight;
     type Prepared = PreparedWeight;
-    type Recording = (CommandList, RecordedBatch);
-    type Submission = Submission;
     fn upload(&mut self, bytes: &[u8], rows: usize) -> Result<EncodedWeight> {
         Ok(self.device.upload_weight(&Weight {
             bytes,
@@ -713,33 +771,39 @@ impl TileExecutor for DeviceTiles<'_> {
     fn prepare(&mut self, encoded: &EncodedWeight) -> Result<PreparedWeight> {
         Ok(self.device.prepare_weight(encoded)?)
     }
-    fn record(
+    fn execute_application(
         &mut self,
         prepared: &PreparedWeight,
         offset: usize,
         rows: usize,
-    ) -> Result<Self::Recording> {
-        let mut commands = CommandList::new();
+        _application: usize,
+        before_submit: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
         match self.operation {
             Operation::Linear {
                 input,
                 output,
                 mode,
-            } => {
-                commands.linear(&output.view(offset, rows)?, input, prepared, mode)?;
-            }
+            } => execute_once(
+                self.device,
+                ExecutionRequest::Linear {
+                    output: &output.view(offset, rows)?,
+                    input,
+                    weight: prepared,
+                    mode,
+                },
+                before_submit,
+            ),
             Operation::Embedding { output } => {
+                let mut commands = CommandList::new();
                 commands.embedding_row(output, prepared, 0)?;
+                execute_once(
+                    self.device,
+                    ExecutionRequest::Commands(&commands),
+                    before_submit,
+                )
             }
         }
-        let batch = self.device.record(&commands)?;
-        Ok((commands, batch))
-    }
-    fn submit(&mut self, recording: &Self::Recording) -> Result<Submission> {
-        Ok(self.device.submit(&recording.1)?)
-    }
-    fn wait(&mut self, submission: &Submission) -> Result<()> {
-        Ok(self.device.wait(submission)?)
     }
 }
 
@@ -761,8 +825,6 @@ struct ChunkDeviceTiles<'a> {
 impl TileExecutor for ChunkDeviceTiles<'_> {
     type Encoded = EncodedWeight;
     type Prepared = PreparedWeight;
-    type Recording = (CommandList, RecordedBatch);
-    type Submission = Submission;
 
     fn upload(&mut self, bytes: &[u8], rows: usize) -> Result<EncodedWeight> {
         Ok(self.device.upload_weight(&Weight {
@@ -775,52 +837,48 @@ impl TileExecutor for ChunkDeviceTiles<'_> {
     fn prepare(&mut self, encoded: &EncodedWeight) -> Result<PreparedWeight> {
         Ok(self.device.prepare_weight(encoded)?)
     }
-    fn record(
-        &mut self,
-        prepared: &PreparedWeight,
-        offset: usize,
-        rows: usize,
-    ) -> Result<Self::Recording> {
-        self.record_application(prepared, offset, rows, 0)
-    }
     fn shares_fence(&self) -> bool {
         matches!(self.mode, ChunkMode::Independent)
     }
-    fn record_application(
+    fn execute_application(
         &mut self,
         prepared: &PreparedWeight,
         offset: usize,
         rows: usize,
         application: usize,
-    ) -> Result<Self::Recording> {
-        let commands = match self.mode {
-            ChunkMode::Serial(mode) => {
-                let mut commands = CommandList::new();
-                commands.linear(
-                    &self.outputs[application].view(offset, rows)?,
-                    &self.inputs[application],
-                    prepared,
+        before_submit: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        match self.mode {
+            ChunkMode::Serial(mode) => execute_once(
+                self.device,
+                ExecutionRequest::Linear {
+                    output: &self.outputs[application].view(offset, rows)?,
+                    input: &self.inputs[application],
+                    weight: prepared,
                     mode,
-                )?;
-                commands
-            }
+                },
+                before_submit,
+            ),
             ChunkMode::Independent => {
-                let destinations = self
-                    .outputs
-                    .iter()
-                    .map(|output| output.view(offset, rows))
-                    .collect::<Result<Vec<_>, _>>()?;
-                CommandList::independent_linear_rows(prepared, self.inputs, &destinations)?
+                let view = |output: &F32TensorView| output.view(offset, rows);
+                let mut apply = |outputs: &[F32TensorView]| {
+                    execute_once(
+                        self.device,
+                        ExecutionRequest::IndependentLinearRows {
+                            weight: prepared,
+                            inputs: self.inputs,
+                            outputs,
+                        },
+                        before_submit,
+                    )
+                };
+                match self.outputs {
+                    [a, b] => apply(&[view(a)?, view(b)?]),
+                    [a, b, c, d] => apply(&[view(a)?, view(b)?, view(c)?, view(d)?]),
+                    _ => anyhow::bail!("shared projection requires two or four outputs"),
+                }
             }
-        };
-        let batch = self.device.record(&commands)?;
-        Ok((commands, batch))
-    }
-    fn submit(&mut self, recording: &Self::Recording) -> Result<Submission> {
-        Ok(self.device.submit(&recording.1)?)
-    }
-    fn wait(&mut self, submission: &Submission) -> Result<()> {
-        Ok(self.device.wait(submission)?)
+        }
     }
 }
 
@@ -828,6 +886,7 @@ impl TileExecutor for ChunkDeviceTiles<'_> {
 mod tests {
     mod independent;
     mod pinned;
+    mod read_ahead;
     use super::*;
     use beholdd_backend::execution::CpuExecutionDevice;
     use beholdd_format::{CheckpointId, Gguf};
@@ -1156,8 +1215,6 @@ mod tests {
     impl TileExecutor for Fake {
         type Encoded = Lease;
         type Prepared = Lease;
-        type Recording = Recording;
-        type Submission = Recording;
         fn upload(&mut self, _: &[u8], _: usize) -> Result<Lease> {
             ensure!(self.fail != Fail::Upload, "upload failed");
             assert_eq!(self.live.fetch_add(1, Ordering::SeqCst), 0);
@@ -1167,19 +1224,23 @@ mod tests {
             ensure!(self.fail != Fail::Prepare, "prepare failed");
             Ok(weight.clone())
         }
-        fn record(&mut self, weight: &Lease, _: usize, _: usize) -> Result<Recording> {
+        fn execute_application(
+            &mut self,
+            weight: &Lease,
+            _: usize,
+            _: usize,
+            _: usize,
+            before_submit: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<()> {
             ensure!(self.fail != Fail::Record, "record failed");
-            Ok(Recording {
+            let recording = Recording {
                 _commands: weight.clone(),
                 _batch: weight.clone(),
-            })
-        }
-        fn submit(&mut self, recording: &Recording) -> Result<Recording> {
+            };
+            before_submit()?;
             ensure!(self.fail != Fail::Submit, "submit failed");
-            Ok(recording.clone())
-        }
-        fn wait(&mut self, recording: &Recording) -> Result<()> {
-            assert!(Arc::strong_count(&recording._batch.0) >= 5);
+            let submission = recording.clone();
+            assert!(Arc::strong_count(&submission._batch.0) >= 5);
             ensure!(self.fail != Fail::Wait, "wait failed");
             Ok(())
         }
@@ -1245,7 +1306,50 @@ mod tests {
     }
 
     #[test]
+    fn streamed_counter_overflow_aborts_before_dispatch() -> Result<()> {
+        let (_temporary, checkpoint) = fixture(12, 256, 2);
+        let plan = PackedRowPlan::new(checkpoint.get("w").unwrap(), limits(12))?;
+        let source = Source::new(&checkpoint);
+        let device = CpuExecutionDevice::new();
+        let input = device.upload_f32(&[1.; 256])?;
+        let output = device.upload_f32(&[-7.; 2])?;
+        for (attempts, completed) in [(u64::MAX, 0), (0, u64::MAX)] {
+            let mut stats = StreamStats {
+                submission_attempts: attempts,
+                completed_tiles: completed,
+                ..StreamStats::default()
+            };
+            let mut calls = 0;
+            let error = plan
+                .execute_rows(
+                    &device,
+                    &source,
+                    0..2,
+                    &input.full_view(),
+                    &output.full_view(),
+                    LinearMode::Overwrite,
+                    &mut stats,
+                    &mut || {
+                        calls += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("counter overflows"));
+            assert_eq!(calls, 3);
+            assert_eq!(stats.submission_attempts, attempts);
+            assert_eq!(stats.completed_tiles, completed);
+            let mut values = [0.; 2];
+            device.read_f32(&output.full_view(), &mut values)?;
+            assert_eq!(values, [-7.; 2]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cancellation_progress_and_incorrect_source_span_are_visible() -> Result<()> {
+        use std::io::{Error, ErrorKind};
+
         let (_temporary, checkpoint) = fixture(14, 256, 5);
         let plan = PackedRowPlan::new(checkpoint.get("w").unwrap(), limits(14))?;
         let device = CpuExecutionDevice::new();
@@ -1255,7 +1359,7 @@ mod tests {
             let output = device.upload_f32(&[-7.; 5])?;
             let mut stats = StreamStats::default();
             let mut calls = 0;
-            assert!(plan
+            let error = plan
                 .execute_rows(
                     &device,
                     &source,
@@ -1266,13 +1370,17 @@ mod tests {
                     &mut stats,
                     &mut || {
                         calls += 1;
-                        ensure!(calls != stop, "cancelled");
+                        if calls == stop {
+                            return Err(Error::from(ErrorKind::Interrupted).into());
+                        }
                         Ok(())
-                    }
+                    },
                 )
-                .is_err());
+                .unwrap_err();
+            assert!(error.is::<Error>());
             assert_eq!(stats.read_attempts, u64::from(stop >= 2));
             assert_eq!(stats.uploaded_bytes, if stop >= 3 { 420 } else { 0 });
+            assert_eq!(stats.submission_attempts, u64::from(stop >= 4));
             assert_eq!(stats.completed_tiles, u64::from(stop >= 4));
             let mut values = [0.; 5];
             device.read_f32(&output.full_view(), &mut values)?;
@@ -1428,27 +1536,23 @@ mod tests {
     impl TileExecutor for ChunkFake {
         type Encoded = Lease;
         type Prepared = Lease;
-        type Recording = Recording;
-        type Submission = Recording;
         fn upload(&mut self, bytes: &[u8], rows: usize) -> Result<Lease> {
             self.base.upload(bytes, rows)
         }
         fn prepare(&mut self, encoded: &Lease) -> Result<Lease> {
             self.base.prepare(encoded)
         }
-        fn record(&mut self, prepared: &Lease, offset: usize, rows: usize) -> Result<Recording> {
-            self.record_application(prepared, offset, rows, 0)
-        }
         fn shares_fence(&self) -> bool {
             self.shared
         }
-        fn record_application(
+        fn execute_application(
             &mut self,
             prepared: &Lease,
             offset: usize,
             rows: usize,
             application: usize,
-        ) -> Result<Recording> {
+            before_submit: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<()> {
             // Only encoded + prepared survive from the previous application.
             assert_eq!(Arc::strong_count(&prepared.0), 2);
             self.applications.push((offset, application));
@@ -1456,13 +1560,8 @@ mod tests {
                 self.fail_application != Some(application),
                 "selected application refused"
             );
-            self.base.record(prepared, offset, rows)
-        }
-        fn submit(&mut self, recording: &Recording) -> Result<Recording> {
-            self.base.submit(recording)
-        }
-        fn wait(&mut self, submission: &Recording) -> Result<()> {
-            self.base.wait(submission)
+            self.base
+                .execute_application(prepared, offset, rows, application, before_submit)
         }
     }
 

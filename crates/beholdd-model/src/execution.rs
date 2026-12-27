@@ -1,5 +1,4 @@
-//! Turning a requested weight mode and fit estimate into a concrete execution plan, plus
-//! the small CLI-argument helpers `decode`'s option parsing shares with its tests.
+//! Execution planning, model-side device control and shared CLI argument helpers.
 //!
 //! `plan_execution` and `ExecutionPlan` capture a decision `beholdd-server` will need to
 //! make too once it exists -- streaming vs. resident, capped to what the fit policy
@@ -12,10 +11,49 @@ use std::fmt;
 use std::str::FromStr;
 
 use anyhow::{bail, Context, Result};
+use beholdd_backend::execution::{
+    ExecutionDevice, ExecutionError, ExecutionRequest, F32TensorView, FiniteCheck,
+};
 use beholdd_memory::{
     CacheConfig, ExactStreamingPlan, FitDecision, FitDegradation, FitEstimate, FitPolicy,
     FitRefusal, FullyResidentPlan, StreamingFitDecision,
 };
+
+pub(crate) fn execute_once(
+    device: &dyn ExecutionDevice,
+    request: ExecutionRequest<'_>,
+    before_submit: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    with_control(before_submit, |poll| device.execute_once(request, poll))
+}
+
+pub(crate) fn check_finite(
+    device: &dyn ExecutionDevice,
+    checker: &mut FiniteCheck,
+    view: &F32TensorView,
+    control: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    with_control(control, |poll| device.check_finite(checker, view, poll))
+}
+
+// Preserve typed cancellation and accounting errors across the backend's
+// object-safe control boundary, including the final post-status callback.
+fn with_control(
+    control: &mut dyn FnMut() -> Result<()>,
+    run: impl FnOnce(&mut dyn FnMut() -> Result<(), ExecutionError>) -> Result<(), ExecutionError>,
+) -> Result<()> {
+    let mut interrupted = None;
+    let result = run(&mut || {
+        control().map_err(|error| {
+            interrupted = Some(error);
+            ExecutionError::Cancelled
+        })
+    });
+    match interrupted {
+        Some(error) => Err(error),
+        None => result.map_err(Into::into),
+    }
+}
 
 /// Whether weights are streamed on demand or fully materialized before decode starts.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

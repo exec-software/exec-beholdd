@@ -104,8 +104,32 @@ impl Run<'_> {
             (&raw_k, &new_keys, s.kv_heads, &weights.k),
         ] {
             self.poison(output)?;
+            let grouped = if self.batch_heads {
+                heads / HEAD_BATCH * HEAD_BATCH
+            } else {
+                0
+            };
             for (row, coefficients) in rope.iter().enumerate() {
-                for head in 0..heads {
+                // Neither the normalization weight nor the rotary table may
+                // change within a group. Finish weighting before any RoPE
+                // reads its destination, including for a nonzero KV suffix.
+                for head in (0..grouped).step_by(HEAD_BATCH) {
+                    let offset = (row * heads + head) * s.head_dim;
+                    let len = HEAD_BATCH * s.head_dim;
+                    let dst = output.view(offset, len)?;
+                    let commands = CommandList::independent_rmsnorm_rows(
+                        &dst,
+                        &raw.view(offset, len)?,
+                        weight,
+                        s.eps,
+                    )?;
+                    self.submit(&commands)?;
+                    drop(commands);
+                    for i in 0..HEAD_BATCH {
+                        self.rotate(&dst.view(i * s.head_dim, s.head_dim)?, coefficients)?;
+                    }
+                }
+                for head in grouped..heads {
                     let offset = (row * heads + head) * s.head_dim;
                     let dst = output.view(offset, s.head_dim)?;
                     self.normalize(&dst, &raw.view(offset, s.head_dim)?, weight)?;

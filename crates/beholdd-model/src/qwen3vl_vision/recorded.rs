@@ -74,14 +74,15 @@ impl Grid {
         let packed_bytes = (TILE * MERGED_WIDTH * 2) as u64;
         let feature_bytes = (4 * (1 + DEEPSTACK.len()) * self.feature_len()) as u64;
         // CPU attention snapshots the entire K/V pair, one query, one result
-        // and one score row. Finite checking is a separate phase.
+        // and one score row. Finite checking is a separate phase. Only
+        // parameter decoding uses the persistent F32 staging buffer.
         let snapshots = (2 * n * WIDTH + 2 * WIDTH + n).max(SCAN);
         DeviceVisionMemory {
             packed_bytes,
             tensor_bytes: 4 * self.elements() as u64 + CHECKER,
             source_tile_bytes: packed_bytes,
             host_bytes: feature_bytes
-                + 4 * (SCAN + snapshots + INPUT + HEAD + 2 * AXIS) as u64
+                + 4 * (PARAMS + snapshots + INPUT + HEAD + 2 * AXIS) as u64
                 + beholdd_backend::cpu::Cpu::MATVEC_SCRATCH_BYTES,
             feature_bytes,
         }
@@ -292,8 +293,8 @@ impl DeviceVisionPlan<'_> {
         control()?;
         let arena = Arena::new(grid, device)?;
         let mut staging = Vec::new();
-        staging.try_reserve_exact(SCAN)?;
-        staging.resize(SCAN, 0.);
+        staging.try_reserve_exact(PARAMS)?;
+        staging.resize(PARAMS, 0.);
         let mut run = Run {
             model: self.model,
             device,
@@ -533,7 +534,7 @@ impl Run<'_, '_> {
         for (i, row) in result.chunks_exact_mut(PROJECTION).enumerate() {
             (self.control)()?;
             self.device
-                .read_f32(&out.view(i * PROJECTION, PROJECTION)?, row)?;
+                .read_f32_scratch(&out.view(i * PROJECTION, PROJECTION)?, row)?;
             ensure!(
                 row.iter().all(|v| v.is_finite()),
                 "nonfinite recorded vision feature"
@@ -598,6 +599,12 @@ mod tests {
         let memory = grid.memory();
         assert_eq!(memory.tensor_bytes, 538_388);
         assert_eq!(memory.feature_bytes, 262_144);
+        assert_eq!(
+            memory.host_bytes,
+            memory.feature_bytes
+                + 4 * (2 * MERGED_WIDTH + SCAN + INPUT + HEAD + 2 * AXIS) as u64
+                + beholdd_backend::cpu::Cpu::MATVEC_SCRATCH_BYTES
+        );
         assert_eq!(memory.packed_bytes, 4_718_592);
         assert_eq!(memory.source_tile_bytes, memory.packed_bytes);
         let large = Grid::new(768, 768)?.memory();

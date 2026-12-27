@@ -47,7 +47,12 @@ mod hag_qwen3vl_head_probe {
     hag_qwen3vl_head_probe --cpu-blocks|--cpu-ffn|--cpu-resident|--cpu-cached|--cpu-vision|--cpu-unified|--cpu-unified-cached TEXT PROJECTOR\n\
     hag_qwen3vl_head_probe --native-blocks /dev/dri/renderDNNN TEXT PROJECTOR\n\
     hag_qwen3vl_head_probe --native-ffn|--native-resident|--native-cached|--native-vision|--native-unified|--native-unified-cached /dev/dri/renderDNNN TEXT PROJECTOR --atol A --rtol R\n\
+    hag_qwen3vl_head_probe --cpu-decode TEXT PROJECTOR --batch-rows\n\
+    hag_qwen3vl_head_probe --native-decode /dev/dri/renderDNNN TEXT PROJECTOR --atol A --rtol R --batch-rows\n\
+    Decode profiles use four prompt tokens, eight score rows and a bounded packed cache.\n\
+    Append --batch-heads after --batch-rows for the decode profile only.\n\
     Append --batch-rows for resident, cached, vision, unified or unified-cached modes.\n\
+    Append --prefetch-next-tile last for CPU or native resident, cached and decode text modes only.\n\
     Use absolute paths and finite tolerances in 0..=1.";
     const PROFILE: NativeExecutionProfile = NativeExecutionProfile::Qwen35Probe;
     const MIB: u64 = 1 << 20;
@@ -302,7 +307,14 @@ mod hag_qwen3vl_head_probe {
         }
         if matches!(
             args.first().and_then(|arg| arg.to_str()),
-            Some("--cpu-resident" | "--native-resident" | "--cpu-cached" | "--native-cached")
+            Some(
+                "--cpu-resident"
+                    | "--native-resident"
+                    | "--cpu-cached"
+                    | "--native-cached"
+                    | "--cpu-decode"
+                    | "--native-decode"
+            )
         ) {
             return resident::run(&args, trace.as_deref());
         }

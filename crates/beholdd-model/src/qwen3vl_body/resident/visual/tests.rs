@@ -57,8 +57,9 @@ fn with_run(
         stats: &mut stats,
         cache: &PreparedCache::default(),
         batch_rows: false,
+        batch_heads: false,
         next_body_matrix: 0,
-        host: vec![f32::NAN; shape.row_len(4)],
+        host: vec![f32::NAN; shape.host_row_len()],
         frequencies: rope_frequencies(shape.base, shape.head_dim)?,
         visual: Some(image),
     };
@@ -181,6 +182,38 @@ fn resident_binding_checks_device_geometry_and_delimiters() -> Result<()> {
         .to_string()
         .contains("paired Qwen3-VL"));
     Ok(())
+}
+
+#[test]
+fn cancelled_poison_can_retry_a_chunk_larger_than_the_host_row() -> Result<()> {
+    let taps = std::array::from_fn(|_| vec![1.; D * CELLS]);
+    let image = VisualPrompt::from_rows(&prompt(), 3, 2, D, &[0.; D * CELLS], &taps)?;
+    let mut calls = 0;
+    with_run(
+        &CpuExecutionDevice::new(),
+        &DecoderImage::Host(image),
+        &mut || {
+            calls += 1;
+            ensure!(calls != 1, "cancel poison");
+            Ok(())
+        },
+        |run| {
+            let gate = run.scratch.gate.clone();
+            assert!(gate.len() > run.host.len());
+            run.host.fill(1.);
+            assert_eq!(run.poison(&gate).unwrap_err().to_string(), "cancel poison");
+            let mut row = vec![0.; gate.len()];
+            run.device.read_f32(&gate, &mut row)?;
+            assert!(row.iter().all(|x| *x == 0.));
+            run.poison(&gate)?;
+            run.device.read_f32(&gate, &mut row)?;
+            assert!(row.iter().all(|x| x.is_nan()));
+            assert!(run.host.iter().all(|x| *x == 1.));
+            let oversized = run.device.allocate_f32(gate.len() + 1)?.full_view();
+            assert!(run.poison(&oversized).is_err());
+            Ok(())
+        },
+    )
 }
 
 #[test]
