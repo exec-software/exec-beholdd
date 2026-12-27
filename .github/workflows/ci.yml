@@ -33,11 +33,17 @@ jobs:
       - name: Verify the checked-in HAG snapshot
         run: python3 tools/test_sync_hag.py
 
+      # The vendored crate's example imports both UnicodeEmoji and
+      # UnicodeGeneralCategory. The default workspace pass runs that doctest.
+      # Standalone Beholdd only uses general-category; keep that feature set
+      # for the dependency and run its library tests separately.
       - name: Test standalone CPU and HAG without managed workers
-        run: cargo test --workspace --locked --no-default-features --features beholdd-cli/hag-native
+        run: |
+          cargo test --workspace --locked --no-default-features --exclude unicode-properties --features beholdd-cli/hag-native
+          cargo test --locked -p unicode-properties --no-default-features --features general-category --lib
 
-      - name: Test native HAG serving without hardware
-        run: cargo test --workspace --locked --features beholdd-cli/hag-openmythos,beholdd-embed/hag-native,beholdd-runtime/test-fault-injection
+      - name: Test native HAG serving profiles without hardware
+        run: cargo test --workspace --locked --features beholdd-cli/hag-openmythos,beholdd-cli/hag-qwen3vl,beholdd-embed/hag-qwen3vl,beholdd-runtime/test-fault-injection
 
       # The vulkan feature's build script compiles every compute shader with
       # glslc, so the toolchain has to be present even though no GPU is.
