@@ -35,6 +35,7 @@ struct Control {
 }
 
 struct MockTransport {
+    profile: NativeExecutionProfile,
     slots: [Vec<u8>; 3],
     allocation_bytes: u64,
     charge: Option<Reservation>,
@@ -116,7 +117,7 @@ impl Transport for MockTransport {
         let mut control = self.control.lock().unwrap();
         control.events.push(Event::Read(slot, offset, bytes.len()));
         if std::mem::take(&mut control.fail_read) {
-            bytes.fill(0xff); // A failed transfer must not alter the caller's output.
+            bytes.fill(0xff); // Exercise both transactional and scratch read contracts.
             self.poisoned = true;
             return Err(backend("injected host read failure"));
         }
@@ -304,7 +305,12 @@ impl Transport for MockTransport {
         if program == 4 || program == 5 {
             let len = scalars[0] as usize;
             assert_eq!(scalars[1], 1);
-            assert!((1..=kernels::MAX_ELEMENTS).contains(&len));
+            let limit = if program == 4 {
+                self.profile.rms_limit()
+            } else {
+                kernels::MAX_ELEMENTS
+            };
+            assert!((1..=limit).contains(&len));
             assert_eq!(groups, len.div_ceil(64) as u32);
             assert_eq!(bindings[1].length as usize, len * 4);
             assert_eq!(bindings[2].length as usize, len * 4);
@@ -443,17 +449,25 @@ fn mock(weights: u32, tensors: u32) -> (NativeExecutionDevice, MemoryBudget, Arc
 fn mock_config(
     config: NativeExecutionConfig,
 ) -> (NativeExecutionDevice, MemoryBudget, Arc<Mutex<Control>>) {
+    mock_profile(config, NativeExecutionProfile::DenseQwen3)
+}
+
+fn mock_profile(
+    config: NativeExecutionConfig,
+    profile: NativeExecutionProfile,
+) -> (NativeExecutionDevice, MemoryBudget, Arc<Mutex<Control>>) {
     let NativeExecutionConfig {
         weight_capacity_bytes: weights,
         tensor_capacity_bytes: tensors,
         auxiliary_capacity_bytes: auxiliary,
     } = config;
     config.validate().unwrap();
-    let allocation_bytes = config.allocation_bytes().unwrap();
+    let allocation_bytes = config.allocation_bytes_for_profile(profile).unwrap();
     let budget = MemoryBudget::new(allocation_bytes);
     let charge = budget.reserve(allocation_bytes).unwrap();
     let control = Arc::new(Mutex::new(Control::default()));
     let transport = MockTransport {
+        profile,
         slots: [
             vec![0xa5; weights as usize],
             vec![0xa5; tensors as usize],
@@ -464,7 +478,9 @@ fn mock_config(
         control: Arc::clone(&control),
         poisoned: false,
     };
-    let device = NativeExecutionDevice::from_transport(config, Box::new(transport)).unwrap();
+    let device =
+        NativeExecutionDevice::from_transport_with_profile(config, profile, Box::new(transport))
+            .unwrap();
     (device, budget, control)
 }
 
@@ -506,6 +522,75 @@ fn event_count(control: &Mutex<Control>) -> usize {
 
 fn bits(values: &[f32]) -> Vec<u32> {
     values.iter().map(|value| value.to_bits()).collect()
+}
+
+#[test]
+fn timing_is_opt_in_and_shared_without_changing_queue_accounting() {
+    let (device, _, control) = mock(4, 8);
+    let (commands, input, output) = one_command(&device);
+    let batch = device.record(&commands).unwrap();
+    device.wait(&device.submit(&batch).unwrap()).unwrap();
+    assert_eq!(device.timing().unwrap(), None);
+    let clone = device.clone();
+    let before = device.stats().unwrap();
+    let events = event_count(&control);
+    clone.enable_timing().unwrap();
+    assert_eq!(
+        device.timing().unwrap(),
+        Some(NativeExecutionTiming::default())
+    );
+    assert_eq!(device.stats().unwrap(), before);
+    assert_eq!(event_count(&control), events);
+
+    let start = Instant::now();
+    device.write_f32(&input.full_view(), &[11.]).unwrap();
+    let written = clone.timing().unwrap().unwrap();
+    assert_eq!(written.writes.calls, 1);
+    device.enable_timing().unwrap();
+    assert_eq!(device.timing().unwrap(), Some(written));
+    clone
+        .execute_once(ExecutionRequest::Commands(&commands), &mut || Ok(()))
+        .unwrap();
+    let submission = device.submit(&batch).unwrap();
+    device.wait(&submission).unwrap();
+    device.wait(&submission).unwrap();
+    let mut actual = [0.];
+    clone
+        .read_f32_scratch(&output.full_view(), &mut actual)
+        .unwrap();
+    assert_eq!(actual, [11.]);
+    let total = device.timing().unwrap().unwrap();
+    let elapsed = start.elapsed();
+    assert!(total.submissions.elapsed + total.writes.elapsed + total.reads.elapsed <= elapsed);
+    let interval = total.checked_sub(written).unwrap();
+    assert_eq!(interval.writes, NativeOperationTiming::default());
+    assert_eq!(interval.reads.calls, 1);
+    assert_eq!(interval.submissions.calls, 2);
+    assert_eq!(written.checked_sub(total), None);
+    let after = device.stats().unwrap();
+    assert_eq!(after.completed_fences() - before.completed_fences(), 2);
+    assert_eq!(after.host_write_bytes - before.host_write_bytes, 4);
+    assert_eq!(after.host_read_bytes - before.host_read_bytes, 4);
+    assert_eq!(event_count(&control) - events, 4);
+}
+
+#[test]
+fn timing_intervals_check_elapsed_time_as_well_as_calls() {
+    let mut first = NativeExecutionTiming::default();
+    first.submissions.calls = 2;
+    first.submissions.elapsed = Duration::from_nanos(1800);
+    let mut second = first;
+    second.submissions.calls += 1;
+    second.submissions.elapsed += Duration::from_nanos(310);
+    assert_eq!(
+        second.checked_sub(first).unwrap().submissions,
+        NativeOperationTiming {
+            calls: 1,
+            elapsed: Duration::from_nanos(310),
+        }
+    );
+    second.submissions.elapsed = Duration::ZERO;
+    assert_eq!(second.checked_sub(first), None);
 }
 
 #[test]
@@ -573,6 +658,236 @@ fn validates_capacities_formats_shapes_and_exact_packed_extent_before_transport(
     assert_eq!(event_count(&control), 0);
     assert_eq!(device.stats().unwrap().weight_live_bytes, 0);
     assert!(!device.stats().unwrap().poisoned);
+}
+
+#[test]
+fn singleton_submissions_and_preparations_share_validated_native_payloads() {
+    let (device, budget, control) = mock(4, 8);
+    let encoded = device
+        .upload_weight(&Weight {
+            bytes: &0x3f80_u16.to_le_bytes(),
+            kind: GgmlType(30),
+            rows: 1,
+            cols: 1,
+        })
+        .unwrap();
+    let prepared = device.prepare_weight(&encoded).unwrap();
+    assert!(std::ptr::eq(
+        encoded.payload::<NativeWeight>().unwrap(),
+        prepared.payload::<NativeWeight>().unwrap()
+    ));
+    drop(encoded);
+    let input = device.upload_f32(&[7.0]).unwrap();
+    let output = device.allocate_f32(1).unwrap();
+    let mut commands = CommandList::new();
+    commands
+        .linear(
+            &output.full_view(),
+            &input.full_view(),
+            &prepared,
+            LinearMode::Overwrite,
+        )
+        .unwrap();
+    let before = event_count(&control);
+    let batch = device.record(&commands).unwrap();
+    let compact = batch.payload::<NativeSingleBatch>().unwrap();
+    assert!(compact._third.is_some());
+    drop((commands, prepared, input));
+    let first = device.submit(&batch).unwrap();
+    let second = device.submit(&batch).unwrap();
+    for token in [&first, &second] {
+        assert!(std::ptr::eq(
+            compact,
+            token.payload::<NativeSingleBatch>().unwrap()
+        ));
+    }
+    drop((batch, first));
+    device.wait(&second).unwrap();
+    device.wait(&second.clone()).unwrap();
+    assert_eq!(
+        &control.lock().unwrap().events[before..],
+        &[Event::Dispatch(0), Event::Dispatch(0)]
+    );
+    let mut actual = [f32::NAN];
+    device.read_f32(&output.full_view(), &mut actual).unwrap();
+    assert_eq!(actual, [7.0]);
+    drop(output);
+    let stats = device.stats().unwrap();
+    assert_eq!(stats.logical_submissions, 2);
+    assert_eq!(stats.weight_live_bytes, 4);
+    assert_eq!(stats.tensor_live_bytes, 8);
+    drop(device);
+    assert_eq!(budget.current_bytes(), stats.allocation_bytes);
+    drop(second);
+    assert_eq!(budget.current_bytes(), 0);
+}
+
+#[test]
+fn direct_and_list_overwrites_share_one_tensor_owner_and_scaled_add_keeps_scratch() {
+    let (device, _, control) = mock(8, 16);
+    let prepared = prepared_bf16(&device, 2, 2);
+    let tensor = device.upload_f32(&[3.0, 4.0, -1.0, -2.0]).unwrap();
+    let input = tensor.view(0, 2).unwrap();
+    let output = tensor.view(2, 2).unwrap();
+    let mut list = CommandList::new();
+    list.linear(&output, &input, &prepared, LinearMode::Overwrite)
+        .unwrap();
+    let api: &dyn ExecutionDevice = &device;
+    let before = device.stats().unwrap();
+    let events = event_count(&control);
+    let ordinary = api.record(&list).unwrap();
+    let direct = api
+        .record_linear(&output, &input, &prepared, LinearMode::Overwrite)
+        .unwrap();
+    assert_eq!(device.stats().unwrap(), before);
+    assert_eq!(event_count(&control), events);
+    let owner = &tensor.payload::<NativeTensor>().unwrap().allocation;
+    for batch in [&ordinary, &direct] {
+        assert_eq!(batch.len(), 1);
+        let compact = batch.payload::<NativeSingleBatch>().unwrap();
+        assert!(Arc::ptr_eq(owner, compact._second.as_ref().unwrap()));
+        assert!(compact._third.is_none());
+        let token = api.submit(batch).unwrap();
+        api.wait(&token).unwrap();
+    }
+    let scaled = api
+        .record_linear(
+            &output,
+            &input,
+            &prepared,
+            LinearMode::ScaledAdd { scale: 0.5 },
+        )
+        .unwrap();
+    let pair = scaled.payload::<NativePairBatch>().unwrap();
+    assert!(Arc::ptr_eq(owner, pair._second.as_ref().unwrap()));
+    assert!(pair._third.is_none());
+    assert_eq!(pair.commands[0].bindings[2], pair.commands[1].bindings[1]);
+    assert_eq!(pair.commands[1].program, 3);
+    assert_eq!(device.stats().unwrap().auxiliary_live_bytes, 12);
+    drop((list, prepared, input, output, ordinary, direct));
+    let token = api.submit(&scaled).unwrap();
+    drop(scaled);
+    api.wait(&token).unwrap();
+    drop(token);
+    let after = device.stats().unwrap();
+    assert_eq!(after.logical_submissions, 3);
+    assert_eq!(after.dispatch_count, 4);
+    assert_eq!(after.auxiliary_live_bytes, 0);
+    assert_eq!(after.weight_live_bytes, 0);
+    let mut actual = [0.0; 4];
+    api.read_f32(&tensor.full_view(), &mut actual).unwrap();
+    assert_eq!(actual, [3.0, 4.0, 10.5, 10.5]);
+}
+
+#[test]
+fn one_shot_linear_reads_current_inputs_and_stops_on_callback_poison() {
+    let (device, budget, control) = mock(8, 16);
+    let weight = prepared_bf16(&device, 2, 2);
+    let tensor = device.upload_f32(&[3.0, 4.0, -1.0, -2.0]).unwrap();
+    let input = tensor.view(0, 2).unwrap();
+    let output = tensor.view(2, 2).unwrap();
+    let request = ExecutionRequest::Linear {
+        output: &output,
+        input: &input,
+        weight: &weight,
+        mode: LinearMode::ScaledAdd { scale: 0.5 },
+    };
+    device
+        .execute_once(request, &mut || device.write_f32(&input, &[7., 5.]))
+        .unwrap();
+    let mut actual = [0.; 2];
+    device.read_f32(&output, &mut actual).unwrap();
+    assert_eq!(actual, [5., 4.]);
+    assert_eq!(device.stats().unwrap().auxiliary_live_bytes, 0);
+
+    // A callback can touch the queue, even if it handles its own error.
+    // A success return must not let the pending work bypass queue poison.
+    let before = device.stats().unwrap();
+    assert!(device
+        .execute_once(request, &mut || {
+            control.lock().unwrap().fail_read = true;
+            assert!(device.read_f32(&input, &mut [0.; 2]).is_err());
+            Ok(())
+        })
+        .is_err());
+    let after = device.stats().unwrap();
+    assert!(after.poisoned);
+    assert_eq!(after.dispatch_attempts, before.dispatch_attempts);
+    assert_eq!(after.logical_submissions, before.logical_submissions);
+    drop((input, output, tensor, weight, device));
+    control.lock().unwrap().quarantine.clear();
+    assert_eq!(budget.current_bytes(), 0);
+}
+
+#[test]
+fn direct_linear_refuses_bad_shapes_scales_aliases_and_owners_before_transport() {
+    let (device, _, control) = mock(8, 16);
+    let (other, _, _) = mock(8, 16);
+    let weight = prepared_bf16(&device, 2, 2);
+    let foreign = prepared_bf16(&other, 2, 2);
+    let tensor = device.allocate_f32(4).unwrap();
+    let input = tensor.view(0, 2).unwrap();
+    let output = tensor.view(2, 2).unwrap();
+    let before = device.stats().unwrap();
+    let events = event_count(&control);
+    for (dst, packed, mode) in [
+        (tensor.view(2, 1).unwrap(), &weight, LinearMode::Overwrite),
+        (tensor.view(1, 2).unwrap(), &weight, LinearMode::Overwrite),
+        (output.clone(), &foreign, LinearMode::Overwrite),
+        (output, &weight, LinearMode::ScaledAdd { scale: f32::NAN }),
+    ] {
+        assert!(device.record_linear(&dst, &input, packed, mode).is_err());
+    }
+    assert_eq!(device.stats().unwrap(), before);
+    assert_eq!(event_count(&control), events);
+}
+
+#[test]
+fn compact_overwrite_replay_failure_preserves_old_completion_and_quarantines_ranges() {
+    let (device, budget, control) = mock(4, 8);
+    let weight = prepared_bf16(&device, 1, 1);
+    let input = device.upload_f32(&[3.0]).unwrap().full_view();
+    let output = device.allocate_f32(1).unwrap().full_view();
+    let batch = device
+        .record_linear(&output, &input, &weight, LinearMode::Overwrite)
+        .unwrap();
+    let completed = device.submit(&batch).unwrap();
+    control.lock().unwrap().fail_dispatch = Some(2);
+    assert!(device.submit(&batch).is_err());
+    let events = event_count(&control);
+    assert!(device
+        .record_linear(&output, &input, &weight, LinearMode::Overwrite)
+        .is_err());
+    assert!(device.submit(&batch).is_err());
+    drop((weight, input, output, batch));
+    device.wait(&completed).unwrap();
+    drop(completed);
+    let stats = device.stats().unwrap();
+    assert!(stats.poisoned);
+    assert_eq!(stats.dispatch_attempts, 2);
+    assert_eq!(stats.dispatch_count, 1);
+    assert_eq!(stats.logical_submissions, 1);
+    assert_eq!(stats.weight_live_bytes, 4);
+    assert_eq!(stats.tensor_live_bytes, 8);
+    assert_eq!(event_count(&control), events);
+    drop(device);
+    assert_eq!(budget.current_bytes(), stats.allocation_bytes);
+    control.lock().unwrap().quarantine.clear();
+    assert_eq!(budget.current_bytes(), 0);
+}
+
+#[test]
+fn workspace_zeroes_borrow_through_the_boundary_and_preserve_exact_extents() {
+    for len in [4, 16_384, F32_INIT_CHUNK_BYTES, F32_INIT_CHUNK_BYTES + 4] {
+        let zeroes = workspace_zeroes(len).unwrap();
+        assert_eq!(zeroes.len(), len);
+        assert!(zeroes.iter().all(|&byte| byte == 0));
+        if len <= F32_INIT_CHUNK_BYTES {
+            assert!(std::ptr::eq(zeroes.as_ref(), &F32_INIT_ZEROES[..len]));
+        } else {
+            assert!(matches!(zeroes, Cow::Owned(_)));
+        }
+    }
 }
 
 #[test]
@@ -960,6 +1275,9 @@ fn partial_and_payload_aliased_views_are_refused_using_physical_ranges() {
     );
     let output = alias.view(1, 2).unwrap();
     assert!(!input.overlaps(&output));
+    assert!(device
+        .record_linear(&output, &input, &prepared, LinearMode::Overwrite)
+        .is_err());
     let mut commands = CommandList::new();
     commands
         .linear(&output, &input, &prepared, LinearMode::Overwrite)
@@ -1005,7 +1323,6 @@ fn weight_and_recorded_payload_metadata_cannot_override_owned_extents() {
         Arc::new(NativeBatch {
             inner: Arc::clone(&device.inner),
             semantic_count: 0,
-            independent_rows: false,
             commands: Vec::new(),
             _retained: Vec::new(),
         }),
@@ -1114,6 +1431,8 @@ fn all_interfaces_reject_foreign_owners_and_same_owner_invalid_payloads() {
         .unwrap();
     assert!(device.prepare_weight(&encoded).is_err());
     assert!(device.write_f32(&input.full_view(), &[0.0]).is_err());
+    assert!(device.fill_f32(&input.full_view(), f32::NAN).is_err());
+    assert!(device.fill_f32(&input.view(1, 0).unwrap(), 0.0).is_err());
     assert!(device.read_f32(&input.full_view(), &mut [0.0]).is_err());
     assert!(device.record(&commands).is_err());
     assert!(device.submit(&batch).is_err());
@@ -1125,6 +1444,7 @@ fn all_interfaces_reject_foreign_owners_and_same_owner_invalid_payloads() {
     let owner = device.inner.owner;
     let tensor = F32Tensor::new(owner, 1, Arc::new(()));
     assert!(device.write_f32(&tensor.full_view(), &[0.0]).is_err());
+    assert!(device.fill_f32(&tensor.full_view(), 1.0).is_err());
     assert!(device.read_f32(&tensor.full_view(), &mut [0.0]).is_err());
     let encoded = EncodedWeight::new(owner, GgmlType(30), 1, 1, 2, Arc::new(()));
     assert!(device.prepare_weight(&encoded).is_err());
@@ -1144,6 +1464,7 @@ fn all_interfaces_reject_foreign_owners_and_same_owner_invalid_payloads() {
         }),
     );
     assert!(device.write_f32(&spoof.full_view(), &[0.0]).is_err());
+    assert!(device.fill_f32(&spoof.full_view(), -0.0).is_err());
     assert_eq!(event_count(&control), 0);
     let real = device.allocate_f32(1).unwrap();
     let real_payload = real.payload::<NativeTensor>().unwrap();
@@ -1157,13 +1478,197 @@ fn all_interfaces_reject_foreign_owners_and_same_owner_invalid_payloads() {
     );
     let before = event_count(&control);
     assert!(device.write_f32(&spoof.full_view(), &[0.0; 2]).is_err());
+    assert!(device.fill_f32(&spoof.full_view(), 0.0).is_err());
     assert_eq!(event_count(&control), before);
+}
+
+#[test]
+fn fill_preserves_bits_and_guards_across_bounded_subview_writes() {
+    let byte_len = F32_INIT_CHUNK_BYTES + 12;
+    let count = byte_len / 4;
+    let (device, _, control) = mock(4, (byte_len + 12) as u32);
+    let _prefix = device.allocate_f32(1).unwrap();
+    let tensor = device.allocate_f32(count + 2).unwrap();
+    let view = tensor.view(1, count).unwrap();
+    device
+        .write_f32(&tensor.view(0, 1).unwrap(), &[-19.0])
+        .unwrap();
+    device
+        .write_f32(&tensor.view(count + 1, 1).unwrap(), &[23.0])
+        .unwrap();
+    let empty = tensor.view(count + 2, 0).unwrap();
+    let start = event_count(&control);
+    device.fill_f32(&empty, f32::NAN).unwrap();
+    assert_eq!(event_count(&control), start);
+    let mut actual = vec![0.; count + 2];
+    for value in [f32::NAN, -0.0, f32::from_bits(0xffc0_1234), 1.25, 0.0] {
+        let before = device.stats().unwrap();
+        let first = event_count(&control);
+        device.fill_f32(&view, value).unwrap();
+        let after = device.stats().unwrap();
+        assert_eq!(
+            after.host_write_bytes - before.host_write_bytes,
+            byte_len as u64
+        );
+        assert_eq!(after.host_read_bytes, before.host_read_bytes);
+        assert_eq!(after.tensor_peak_bytes, before.tensor_peak_bytes);
+        assert_eq!(after.dispatch_attempts, 0);
+        if value.to_bits() == f32::NAN.to_bits() || value.to_bits() == 0 {
+            assert_eq!(
+                &control.lock().unwrap().events[first..],
+                &[
+                    Event::Write(TENSORS, 8, F32_INIT_CHUNK_BYTES),
+                    Event::Write(TENSORS, 8 + F32_INIT_CHUNK_BYTES as u64, 12),
+                ]
+            );
+        } else {
+            assert!(control.lock().unwrap().events[first..].iter().all(
+                |event| matches!(event, Event::Write(TENSORS, _, n) if *n <= F32_INIT_CHUNK_BYTES)
+            ));
+        }
+        device.read_f32(&tensor.full_view(), &mut actual).unwrap();
+        assert_eq!(actual[0], -19.0);
+        assert!(actual[1..=count]
+            .iter()
+            .all(|x| x.to_bits() == value.to_bits()));
+        assert_eq!(actual[count + 1], 23.0);
+    }
+}
+
+#[test]
+fn failed_fill_counts_only_complete_chunks_and_blocks_further_transfers() {
+    let byte_len = 2 * F32_INIT_CHUNK_BYTES + 12;
+    let (device, budget, control) = mock(4, (byte_len + 4) as u32);
+    let tensor = device.allocate_f32(byte_len / 4 + 1).unwrap();
+    let view = tensor.view(1, byte_len / 4).unwrap();
+    let before = device.stats().unwrap();
+    let first = event_count(&control);
+    {
+        let mut control = control.lock().unwrap();
+        control.fail_write_at = Some(control.writes + 2);
+    }
+    assert!(device.fill_f32(&view, f32::NAN).is_err());
+    let after = device.stats().unwrap();
+    assert!(after.poisoned);
+    assert_eq!(
+        after.host_write_bytes - before.host_write_bytes,
+        F32_INIT_CHUNK_BYTES as u64
+    );
+    assert!(device.fill_f32(&view, 0.0).is_err());
+    assert!(device.fill_f32(&tensor.view(0, 0).unwrap(), 1.0).is_err());
+    assert!(device
+        .read_f32(&tensor.view(0, 1).unwrap(), &mut [0.0])
+        .is_err());
+    assert_eq!(
+        &control.lock().unwrap().events[first..],
+        &[
+            Event::Write(TENSORS, 4, F32_INIT_CHUNK_BYTES),
+            Event::Write(
+                TENSORS,
+                4 + F32_INIT_CHUNK_BYTES as u64,
+                F32_INIT_CHUNK_BYTES
+            ),
+        ]
+    );
+    drop((view, tensor, device));
+    assert_eq!(control.lock().unwrap().quarantine.len(), 1);
+    control.lock().unwrap().quarantine.clear();
+    assert_eq!(budget.current_bytes(), 0);
+}
+
+#[test]
+fn inline_and_larger_transfers_preserve_bits_and_publish_only_complete_reads() {
+    let boundary = INLINE_TRANSFER_BYTES / 4;
+    for count in [boundary - 1, boundary, boundary + 1] {
+        let len = count * 4;
+        let (device, budget, control) = mock(4, (len + 8) as u32);
+        let tensor = device.allocate_f32(count + 2).unwrap();
+        let view = tensor.view(1, count).unwrap();
+        let values: Vec<_> = [0x8000_0000, 0xffff_ffff, 0x7fc0_1234, 1, 0x7f80_0000]
+            .into_iter()
+            .cycle()
+            .take(count)
+            .map(f32::from_bits)
+            .collect();
+        let before = device.stats().unwrap();
+        let first = event_count(&control);
+        device.write_f32(&view, &values).unwrap();
+        let mut output = vec![0.; count];
+        device.read_f32(&view, &mut output).unwrap();
+        assert_eq!(bits(&output), bits(&values));
+        assert_eq!(
+            &control.lock().unwrap().events[first..],
+            &[Event::Write(TENSORS, 4, len), Event::Read(TENSORS, 4, len)]
+        );
+        control.lock().unwrap().fail_read = true;
+        assert!(device.read_f32(&view, &mut output).is_err());
+        assert_eq!(bits(&output), bits(&values));
+        let after = device.stats().unwrap();
+        assert_eq!(after.host_write_bytes - before.host_write_bytes, len as u64);
+        assert_eq!(after.host_read_bytes - before.host_read_bytes, len as u64);
+        assert!(after.poisoned);
+        drop((view, tensor, device));
+        control.lock().unwrap().quarantine.clear();
+        assert_eq!(budget.current_bytes(), 0);
+    }
+}
+
+#[test]
+fn scratch_read_checks_ranges_and_charges_only_complete_transfers() {
+    let count = INLINE_TRANSFER_BYTES / 4 + 1;
+    let bytes = count * 4;
+    let (device, budget, control) = mock(4, (bytes + 8) as u32);
+    let (foreign, _, _) = mock(4, bytes as u32);
+    let allocation = device.allocate_f32(count + 2).unwrap();
+    let view = allocation.view(1, count).unwrap();
+    let values: Vec<_> = [0x8000_0000, 0x0000_0001, 0x7fc0_4321, 0x7f80_0000]
+        .into_iter()
+        .cycle()
+        .take(count)
+        .map(f32::from_bits)
+        .collect();
+    device.write_f32(&view, &values).unwrap();
+    let mut output = vec![-17.; count + 2];
+    let first = event_count(&control);
+    assert!(device.read_f32_scratch(&view, &mut output).is_err());
+    let other = foreign.allocate_f32(count).unwrap().full_view();
+    assert!(device
+        .read_f32_scratch(&other, &mut output[1..=count])
+        .is_err());
+    device
+        .read_f32_scratch(&view.view(count, 0).unwrap(), &mut [])
+        .unwrap();
+    assert_eq!(event_count(&control), first);
+    assert_eq!(output, vec![-17.; count + 2]);
+
+    device
+        .read_f32_scratch(&view, &mut output[1..=count])
+        .unwrap();
+    assert_eq!(bits(&output[1..=count]), bits(&values));
+    control.lock().unwrap().fail_read = true;
+    assert!(device
+        .read_f32_scratch(&view, &mut output[1..=count])
+        .is_err());
+    assert_eq!((output[0], output[count + 1]), (-17., -17.));
+    assert!(device.stats().unwrap().poisoned);
+    assert_eq!(device.stats().unwrap().host_read_bytes, bytes as u64);
+    assert!(device
+        .read_f32_scratch(&view, &mut output[1..=count])
+        .is_err());
+    assert_eq!(
+        &control.lock().unwrap().events[first..],
+        &[Event::Read(TENSORS, 4, bytes); 2]
+    );
+    drop((view, allocation, device));
+    control.lock().unwrap().quarantine.clear();
+    assert_eq!(budget.current_bytes(), 0);
 }
 
 #[test]
 fn read_failure_preserves_caller_output_and_poison_blocks_reuse_and_transfers() {
     let (device, budget, control) = mock(4096, 4096);
     let tensor = device.allocate_f32(2).unwrap();
+    device.enable_timing().unwrap();
     control.lock().unwrap().fail_read = true;
     let mut output = [1.0, 2.0];
     assert!(device.read_f32(&tensor.full_view(), &mut output).is_err());
@@ -1178,6 +1683,11 @@ fn read_failure_preserves_caller_output_and_poison_blocks_reuse_and_transfers() 
     assert_eq!(device.stats().unwrap().tensor_live_bytes, 8);
     assert!(device.stats().unwrap().poisoned);
     assert_eq!(event_count(&control), before);
+    assert!(device.enable_timing().is_err());
+    let timing = device.timing().unwrap().unwrap();
+    assert_eq!(timing.reads.calls, 1);
+    assert_eq!(timing.writes.calls, 0);
+    assert_eq!(timing.submissions.calls, 0);
     let charge = budget.current_bytes();
     drop(device);
     assert_eq!(budget.current_bytes(), charge);
@@ -1189,6 +1699,7 @@ fn read_failure_preserves_caller_output_and_poison_blocks_reuse_and_transfers() 
 #[test]
 fn failed_initial_upload_keeps_reserved_range_and_charge_until_safe_cleanup() {
     let (device, budget, control) = mock(4096, 4096);
+    device.enable_timing().unwrap();
     control.lock().unwrap().fail_write = true;
     assert!(device.allocate_f32(3).is_err());
     let stats = device.stats().unwrap();
@@ -1198,6 +1709,7 @@ fn failed_initial_upload_keeps_reserved_range_and_charge_until_safe_cleanup() {
     let before = event_count(&control);
     assert!(device.allocate_f32(1).is_err());
     assert_eq!(event_count(&control), before);
+    assert_eq!(device.timing().unwrap().unwrap().writes.calls, 1);
     drop(device);
     assert!(budget.current_bytes() > 0);
     control.lock().unwrap().quarantine.clear();
@@ -1208,6 +1720,7 @@ fn failed_initial_upload_keeps_reserved_range_and_charge_until_safe_cleanup() {
 fn failed_second_dispatch_poison_is_shared_and_previous_completion_stays_known() {
     let (device, budget, control) = mock(4096, 4096);
     let (batch, input, output) = chain(&device);
+    device.enable_timing().unwrap();
     let completed = device.submit(&batch).unwrap();
     let clone = device.clone();
     control.lock().unwrap().fail_dispatch = Some(4);
@@ -1225,6 +1738,7 @@ fn failed_second_dispatch_poison_is_shared_and_previous_completion_stays_known()
     assert!(device.write_f32(&input.full_view(), &[0.0; 32]).is_err());
     device.wait(&completed).unwrap(); // Cached completion predates the failed batch.
     assert_eq!(event_count(&control), events);
+    assert_eq!(clone.timing().unwrap().unwrap().submissions.calls, 4);
     drop((batch, input, output, completed));
     assert_eq!(device.stats().unwrap().tensor_live_bytes, 260);
     drop((device, clone));
@@ -1300,6 +1814,64 @@ fn cloned_devices_serialize_whole_batches_and_empty_completion_retains_owner() {
 }
 
 #[test]
+fn compact_swiglu_keeps_one_shared_tensor_and_the_exact_limit_through_completion() {
+    let (device, budget, control) = mock(4, 24);
+    let tensor = device.upload_f32(&[91., 1., -2., -3., 4., 92.]).unwrap();
+    let mut commands = CommandList::new();
+    commands
+        .swiglu(
+            &tensor.view(1, 2).unwrap(),
+            &tensor.view(3, 2).unwrap(),
+            -0.0,
+        )
+        .unwrap();
+    let before = event_count(&control);
+    let batch = device.record(&commands).unwrap();
+    assert_eq!(
+        &control.lock().unwrap().events[before..],
+        &[Event::Write(AUXILIARY, 0, 4)]
+    );
+    let compact = batch.payload::<NativeSingleBatch>().unwrap();
+    assert!(Arc::ptr_eq(
+        &compact.first,
+        &tensor.payload::<NativeTensor>().unwrap().allocation
+    ));
+    assert!(compact._second.is_none());
+    let parameter = compact._third.as_ref().unwrap();
+    assert_eq!(parameter.slot, AUXILIARY);
+    let dispatch = &compact.commands[0];
+    assert_eq!(dispatch.program, 2);
+    assert_eq!(dispatch.scalars, [2, 1]);
+    assert_eq!(dispatch.groups, 1);
+    assert_eq!(dispatch.bindings.map(|r| r.offset), [0, 12, 4]);
+    assert_eq!(dispatch.bindings.map(|r| r.length), [4, 8, 8]);
+    let mut bytes = [0; 4];
+    device
+        .state()
+        .unwrap()
+        .transport
+        .read(AUXILIARY, dispatch.bindings[0].offset, &mut bytes)
+        .unwrap();
+    assert_eq!(u32::from_le_bytes(bytes), (-0.0_f32).to_bits());
+    drop((commands, tensor));
+    let token = device.submit(&batch).unwrap();
+    assert!(std::ptr::eq(
+        compact,
+        token.payload::<NativeSingleBatch>().unwrap()
+    ));
+    drop(batch);
+    device.wait(&token).unwrap();
+    let live = device.stats().unwrap();
+    assert_eq!(live.tensor_live_bytes, 24);
+    assert_eq!(live.auxiliary_live_bytes, 4);
+    drop(token);
+    assert_eq!(device.stats().unwrap().tensor_live_bytes, 0);
+    assert_eq!(device.stats().unwrap().auxiliary_live_bytes, 0);
+    drop(device);
+    assert_eq!(budget.current_bytes(), 0);
+}
+
+#[test]
 fn swiglu_clamps_asymmetrically_reuses_parameters_and_skips_empty_dispatches() {
     let (device, budget, _) = mock(4096, 64 * 1024);
     for len in [0, 1, 31, 32, 33, 64, 65, 3072, 4096] {
@@ -1312,6 +1884,11 @@ fn swiglu_clamps_asymmetrically_reuses_parameters_and_skips_empty_dispatches() {
                 .unwrap();
             let batch = device.record(&commands).unwrap();
             assert_eq!(batch.len(), 1);
+            if len == 0 {
+                assert!(batch.payload::<NativeBatch>().unwrap().commands.is_empty());
+            } else {
+                assert!(batch.payload::<NativeSingleBatch>().is_some());
+            }
             assert_eq!(
                 device.stats().unwrap().auxiliary_live_bytes,
                 if len == 0 { 0 } else { 4 }
@@ -1878,15 +2455,163 @@ fn rmsnorm_oracle(input: &[f32], weight: Option<&[f32]>, eps: f32) -> Vec<f32> {
     output
 }
 
+fn one_shot_rmsnorm(device: &NativeExecutionDevice) -> (CommandList, F32TensorView) {
+    let input = device.upload_f32(&[1.0, -2.0, 3.0]).unwrap();
+    let weight = device.upload_f32(&[2.0, -0.5, 1.0]).unwrap();
+    let output = device.allocate_f32(3).unwrap().full_view();
+    let mut commands = CommandList::new();
+    commands
+        .rmsnorm(&output, &input.full_view(), Some(&weight.full_view()), 1e-5)
+        .unwrap();
+    (commands, output)
+}
+
+#[test]
+fn execute_once_matches_weighted_rmsnorm_replay_and_retires_scratch_on_cancel() {
+    // Exactly one workspace and epsilon fit. Each subsequent call depends
+    // on the preceding one releasing both allocations.
+    let (device, _, control) = mock_config(NativeExecutionConfig {
+        weight_capacity_bytes: 4,
+        tensor_capacity_bytes: 36,
+        auxiliary_capacity_bytes: 16,
+    });
+    let api: &dyn ExecutionDevice = &device;
+    let (commands, output) = one_shot_rmsnorm(&device);
+    let first = event_count(&control);
+    let batch = api.record(&commands).unwrap();
+    api.wait(&api.submit(&batch).unwrap()).unwrap();
+    drop(batch);
+    let replay = control.lock().unwrap().events[first..].to_vec();
+    let mut expected = [0.0; 3];
+    api.read_f32(&output, &mut expected).unwrap();
+    api.fill_f32(&output, -91.0).unwrap();
+
+    for cancel in [true, false] {
+        let before = device.stats().unwrap();
+        let start = event_count(&control);
+        let mut calls = 0;
+        let result = api.execute_once(ExecutionRequest::Commands(&commands), &mut || {
+            calls += 1;
+            assert!(device.inner.state.try_lock().is_ok());
+            let ready = device.stats()?;
+            assert_eq!(ready.auxiliary_live_bytes, 16);
+            assert_eq!(ready.dispatch_attempts, before.dispatch_attempts);
+            assert_eq!(&control.lock().unwrap().events[start..], &replay[..2]);
+            if cancel {
+                Err(ExecutionError::Shape("stop before submit".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(calls, 1);
+        if cancel {
+            assert!(matches!(result, Err(ExecutionError::Shape(s)) if s == "stop before submit"));
+        } else {
+            result.unwrap();
+        }
+        let submissions = u64::from(!cancel);
+        assert_eq!(
+            device.stats().unwrap(),
+            NativeExecutionStats {
+                host_write_bytes: before.host_write_bytes + 16,
+                dispatch_attempts: before.dispatch_attempts + 2 * submissions,
+                dispatch_count: before.dispatch_count + 2 * submissions,
+                logical_submissions: before.logical_submissions + submissions,
+                ..before
+            }
+        );
+        let events = if cancel { &replay[..2] } else { &replay[..] };
+        assert_eq!(&control.lock().unwrap().events[start..], events);
+        let mut actual = [0.0; 3];
+        api.read_f32(&output, &mut actual).unwrap();
+        let target = if cancel { [-91.0; 3] } else { expected };
+        assert_eq!(bits(&actual), bits(&target));
+    }
+}
+
+#[test]
+fn execute_once_partial_failure_quarantines_scratch_without_logical_credit() {
+    let (device, budget, control) = mock(4, 36);
+    let (commands, output) = one_shot_rmsnorm(&device);
+    control.lock().unwrap().fail_dispatch = Some(2);
+    let mut calls = 0;
+    assert!(device
+        .execute_once(ExecutionRequest::Commands(&commands), &mut || {
+            calls += 1;
+            Ok(())
+        })
+        .is_err());
+    assert_eq!(calls, 1);
+    let failed = device.stats().unwrap();
+    assert!(failed.poisoned);
+    assert_eq!(failed.dispatch_attempts, 2);
+    assert_eq!(failed.dispatch_count, 1);
+    assert_eq!(failed.logical_submissions, 0);
+    assert_eq!(failed.auxiliary_live_bytes, 16);
+    let start = event_count(&control);
+    let retry = ExecutionRequest::Commands(&commands);
+    assert!(device.execute_once(retry, &mut || unreachable!()).is_err());
+    drop((commands, output));
+    assert_eq!(device.stats().unwrap(), failed);
+    assert_eq!(event_count(&control), start);
+    drop(device);
+    assert!(budget.current_bytes() > 0);
+    control.lock().unwrap().quarantine.clear();
+    assert_eq!(budget.current_bytes(), 0);
+}
+
+#[test]
+fn execute_once_refuses_foreign_requests_before_callback_or_transport() {
+    let (device, _, control) = mock(4, 16);
+    let (foreign, _, _) = mock(4, 36);
+    let (commands, _) = one_shot_rmsnorm(&foreign);
+    let weight = prepared_bf16(&foreign, 1, 1);
+    let tensor = device.allocate_f32(4).unwrap();
+    let inputs = [tensor.view(0, 1).unwrap(), tensor.view(1, 1).unwrap()];
+    let outputs = [tensor.view(2, 1).unwrap(), tensor.view(3, 1).unwrap()];
+    let before = device.stats().unwrap();
+    let start = event_count(&control);
+    for request in [
+        ExecutionRequest::Commands(&commands),
+        ExecutionRequest::Linear {
+            output: &outputs[0],
+            input: &inputs[0],
+            weight: &weight,
+            mode: LinearMode::Overwrite,
+        },
+        ExecutionRequest::IndependentLinearRows {
+            weight: &weight,
+            inputs: &inputs,
+            outputs: &outputs,
+        },
+    ] {
+        assert!(matches!(
+            device.execute_once(request, &mut || unreachable!()),
+            Err(ExecutionError::ForeignResource { .. })
+        ));
+    }
+    assert_eq!(event_count(&control), start);
+    assert_eq!(device.stats().unwrap(), before);
+}
+
 #[test]
 fn rmsnorm_replays_resident_values_and_preserves_guarded_subviews_at_supported_widths() {
-    for len in [1, 65, 128, 1024, 4096] {
+    for len in [1, 65, 128, 1024, 4096, 4097, 5120] {
+        let wide = len > kernels::MAX_ELEMENTS;
+        let profile = if wide {
+            NativeExecutionProfile::Qwen35Probe
+        } else {
+            NativeExecutionProfile::DenseQwen3
+        };
         for weighted in [false, true] {
-            let (device, budget, control) = mock_config(NativeExecutionConfig {
-                weight_capacity_bytes: 4,
-                tensor_capacity_bytes: 64 * 1024,
-                auxiliary_capacity_bytes: 32 * 1024,
-            });
+            let (device, budget, control) = mock_profile(
+                NativeExecutionConfig {
+                    weight_capacity_bytes: 4,
+                    tensor_capacity_bytes: 64 * 1024,
+                    auxiliary_capacity_bytes: 32 * 1024,
+                },
+                profile,
+            );
             let input = device.allocate_f32(len + 2).unwrap();
             let weight = device.allocate_f32(len + 2).unwrap();
             let output = device.allocate_f32(len + 2).unwrap();
@@ -1950,7 +2675,13 @@ fn rmsnorm_replays_resident_values_and_preserves_guarded_subviews_at_supported_w
                 device.wait(&submission).unwrap();
                 device.wait(&submission).unwrap();
                 let after = device.stats().unwrap();
-                let programs: &[Event] = if weighted {
+                let programs: &[Event] = if weighted && wide {
+                    assert!(std::ptr::eq(
+                        batch.payload::<NativeTripleBatch>().unwrap(),
+                        submission.payload::<NativeTripleBatch>().unwrap(),
+                    ));
+                    &[Event::Dispatch(4), Event::Dispatch(5), Event::Dispatch(5)]
+                } else if weighted {
                     &[Event::Dispatch(4), Event::Dispatch(5)]
                 } else {
                     &[Event::Dispatch(4)]
@@ -1974,10 +2705,14 @@ fn rmsnorm_replays_resident_values_and_preserves_guarded_subviews_at_supported_w
                 assert_eq!(bits(&actual), bits(&weight_values));
                 completed = Some(submission);
             }
-            assert_eq!(
-                control.lock().unwrap().groups,
-                vec![len.div_ceil(64) as u32; if weighted { 4 } else { 2 }]
-            );
+            let mut groups = vec![len.div_ceil(64) as u32];
+            if weighted {
+                groups.push(len.min(4096).div_ceil(64) as u32);
+                if wide {
+                    groups.push((len - 4096).div_ceil(64) as u32);
+                }
+            }
+            assert_eq!(control.lock().unwrap().groups, groups.repeat(2));
             // The final completion alone keeps the recorded parameter, scratch,
             // input, optional weight and output allocations alive.
             drop((
@@ -2017,6 +2752,24 @@ fn rmsnorm_read_only_input_weight_overlap_is_allowed_and_uses_submission_values(
         .rmsnorm(&output, &input, Some(&weight), 0.25)
         .unwrap();
     let batch = device.record(&commands).unwrap();
+    let pair = batch.payload::<NativePairBatch>().unwrap();
+    assert!(Arc::ptr_eq(
+        &pair.first,
+        &tensor.payload::<NativeTensor>().unwrap().allocation
+    ));
+    assert!(pair._second.is_none());
+    assert!(pair._third.is_none());
+    let [scratch, scalar] = pair
+        ._auxiliary
+        .each_ref()
+        .map(|allocation| NativeExecutionDevice::auxiliary_region(allocation));
+    assert_eq!(scratch.length, 12);
+    assert_eq!(scalar.length, 4);
+    let [normalize, multiply] = &pair.commands;
+    assert_eq!(normalize.bindings[0], scalar);
+    assert_eq!(normalize.bindings[2], scratch);
+    assert_eq!(multiply.bindings[1], scratch);
+    let mut completion = None;
     for values in [
         [91.0, 1.0, -2.0, 3.0, -4.0, 99.0, 99.0, 99.0, 92.0],
         [91.0, -4.0, 0.0, 2.0, -3.0, -99.0, -99.0, -99.0, 92.0],
@@ -2024,7 +2777,13 @@ fn rmsnorm_read_only_input_weight_overlap_is_allowed_and_uses_submission_values(
         device.write_f32(&tensor.full_view(), &values).unwrap();
         let expected = rmsnorm_oracle(&values[1..4], Some(&values[2..5]), 0.25);
         let events = event_count(&control);
-        device.wait(&device.submit(&batch).unwrap()).unwrap();
+        let token = device.submit(&batch).unwrap();
+        device.wait(&token).unwrap();
+        assert!(std::ptr::eq(
+            pair,
+            token.payload::<NativePairBatch>().unwrap()
+        ));
+        completion = Some(token);
         assert_eq!(
             &control.lock().unwrap().events[events..],
             &[Event::Dispatch(4), Event::Dispatch(5)]
@@ -2035,7 +2794,14 @@ fn rmsnorm_read_only_input_weight_overlap_is_allowed_and_uses_submission_values(
         assert_eq!(bits(&actual[5..8]), bits(&expected));
         assert_eq!(actual[8], values[8]);
     }
-    drop((commands, batch, input, weight, output, tensor, device));
+    drop((commands, batch, input, weight, output, tensor));
+    let live = device.stats().unwrap();
+    assert_eq!(live.tensor_live_bytes, 36);
+    assert_eq!(live.auxiliary_live_bytes, 16);
+    drop(completion);
+    assert_eq!(device.stats().unwrap().tensor_live_bytes, 0);
+    assert_eq!(device.stats().unwrap().auxiliary_live_bytes, 0);
+    drop(device);
     assert_eq!(budget.current_bytes(), 0);
 }
 
@@ -2359,6 +3125,70 @@ fn rope_oracle(x: &[f32], cos: &[f32], sin: &[f32], layout: RopeLayout, inverse:
 }
 
 #[test]
+fn compact_rope_matches_ordered_dispatch_and_retains_each_shared_owner_once() {
+    for (sin_index, x_index) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        let (device, budget, control) = mock(4, 80);
+        let tensors = [
+            device.allocate_f32(10).unwrap(),
+            device.allocate_f32(10).unwrap(),
+        ];
+        let mut commands = CommandList::new();
+        commands
+            .rope(
+                &tensors[x_index].view(5, 4).unwrap(),
+                &tensors[0].view(1, 2).unwrap(),
+                &tensors[sin_index].view(3, 2).unwrap(),
+                RopeLayout::SplitHalf,
+                true,
+            )
+            .unwrap();
+        let first = event_count(&control);
+        let batch = device.record(&commands).unwrap();
+        let compact = batch.payload::<NativeSingleBatch>().unwrap();
+        let owners = tensors
+            .each_ref()
+            .map(|tensor| &tensor.payload::<NativeTensor>().unwrap().allocation);
+        assert!(Arc::ptr_eq(&compact.first, owners[0]));
+        assert_eq!(compact._second.is_some(), sin_index != 0);
+        assert_eq!(
+            compact._third.is_some(),
+            x_index != 0 && x_index != sin_index
+        );
+        for owner in compact._second.iter().chain(&compact._third) {
+            assert!(Arc::ptr_eq(owner, owners[1]));
+        }
+        let ordered = device
+            .lower_plans([device.plan(&commands.commands()[0]).unwrap()])
+            .unwrap();
+        let expected = &ordered.commands[0];
+        let actual = &compact.commands[0];
+        assert_eq!(actual.program, expected.program);
+        assert_eq!(actual.scalars, expected.scalars);
+        assert_eq!(actual.groups, expected.groups);
+        assert_eq!(actual.bindings, expected.bindings);
+        assert_eq!(event_count(&control), first);
+        drop((ordered, commands, tensors));
+        let token = device.submit(&batch).unwrap();
+        drop(batch);
+        device.wait(&token).unwrap();
+        let live = device.stats().unwrap();
+        assert_eq!(
+            live.tensor_live_bytes,
+            if (sin_index, x_index) == (0, 0) {
+                40
+            } else {
+                80
+            }
+        );
+        assert_eq!(live.auxiliary_live_bytes, 0);
+        drop(token);
+        assert_eq!(device.stats().unwrap().tensor_live_bytes, 0);
+        drop(device);
+        assert_eq!(budget.current_bytes(), 0);
+    }
+}
+
+#[test]
 fn rope_replays_changed_coordinates_and_coefficients_with_guarded_layouts_and_tails() {
     for pairs in [1, 64, 65, 2048] {
         for layout in [RopeLayout::Interleaved, RopeLayout::SplitHalf] {
@@ -2469,6 +3299,7 @@ fn empty_rope_retains_validated_backing_owners_without_allocating_or_dispatching
     let events = event_count(&control);
     let batch = device.record(&commands).unwrap();
     assert_eq!(batch.len(), 1);
+    assert!(batch.payload::<NativeBatch>().unwrap().commands.is_empty());
     assert_eq!(device.stats().unwrap(), before);
     let completed = device.submit(&batch).unwrap();
     drop((commands, batch, x, cos, sin));
@@ -2784,6 +3615,98 @@ fn attention_oracle(
 }
 
 #[test]
+fn one_shot_attention_matches_replay_and_mixed_list_order() {
+    let (device, _, control) = mock(4, 64);
+    let config = attention_config(1, 1, 2, 2, 1, 2);
+    let q = [1., -2., -0.25, 0.5];
+    let k = [0.5, -1., 3., 0.25];
+    let v = [-1., 3., 2., 4.];
+    let expected = attention_oracle(&q, &k, &v, config);
+    let output = device.allocate_f32(4).unwrap().full_view();
+    let mut commands = attention_list(
+        &output,
+        &device.upload_f32(&q).unwrap().full_view(),
+        &device.upload_f32(&k).unwrap().full_view(),
+        &device.upload_f32(&v).unwrap().full_view(),
+        config,
+    );
+    let replay = device.record(&commands).unwrap();
+    let first = event_count(&control);
+    device.wait(&device.submit(&replay).unwrap()).unwrap();
+    let events = control.lock().unwrap().events[first..].to_vec();
+    assert_eq!(events.len(), 6);
+    drop(replay);
+
+    // A no-op forces general ordered lowering instead of the fixed plan.
+    for mixed in [false, true] {
+        if mixed {
+            let empty = output.view(4, 0).unwrap();
+            commands.swiglu(&empty, &empty, 0.).unwrap();
+        }
+        device.fill_f32(&output, f32::NAN).unwrap();
+        let before = device.stats().unwrap();
+        let mut start = None;
+        device
+            .execute_once(ExecutionRequest::Commands(&commands), &mut || {
+                assert!(start.replace(event_count(&control)).is_none());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            &control.lock().unwrap().events[start.unwrap()..],
+            events.as_slice()
+        );
+        let after = device.stats().unwrap();
+        assert_eq!(after.logical_submissions, before.logical_submissions + 1);
+        assert_eq!(after.completed_fences(), before.completed_fences() + 6);
+        assert_eq!(after.auxiliary_live_bytes, 0);
+        let mut actual = [0.; 4];
+        device.read_f32_scratch(&output, &mut actual).unwrap();
+        assert_eq!(bits(&actual), bits(&expected));
+    }
+}
+
+#[test]
+fn attention_recording_sizes_expansion_before_auxiliary_writes() {
+    let (device, _, control) = mock(4, 256);
+    let tensor = device.allocate_f32(44).unwrap();
+    let mut list = attention_list(
+        &tensor.view(0, 16).unwrap(),
+        &tensor.view(16, 16).unwrap(),
+        &tensor.view(32, 6).unwrap(),
+        &tensor.view(38, 6).unwrap(),
+        attention_config(2, 1, 3, 4, 1, 2),
+    );
+    let empty = tensor.view(44, 0).unwrap();
+    list.swiglu(&empty, &empty, 0.).unwrap();
+    list.rope(&empty, &empty, &empty, RopeLayout::SplitHalf, false)
+        .unwrap();
+    let mut plans: Vec<_> = list
+        .commands()
+        .iter()
+        .map(|cmd| device.plan(cmd).unwrap())
+        .collect();
+    let first = event_count(&control);
+    let PlannedCommand::Attention { config, .. } = &mut plans[0] else {
+        panic!("expected attention plan");
+    };
+    config.n_heads = usize::MAX;
+    assert!(device.lower_plans(plans).is_err());
+    assert!(matches!(
+        recording_vec::<NativeDispatch>(usize::MAX, "dispatch test"),
+        Err(ExecutionError::Device(DeviceError::Allocation { .. }))
+    ));
+    assert_eq!(event_count(&control), first);
+    assert_eq!(device.stats().unwrap().auxiliary_live_bytes, 0);
+    let recorded = device.record(&list).unwrap();
+    let batch = recorded.payload::<NativeBatch>().unwrap();
+    assert_eq!(batch.semantic_count, 3);
+    assert_eq!(batch.commands.len(), 24);
+    assert_eq!(batch.commands.capacity(), 24);
+    assert_eq!(device.stats().unwrap().auxiliary_live_bytes, 44);
+}
+
+#[test]
 fn attention_prefill_suffix_gqa_and_boundary_shapes_replay_without_future_reads() {
     for config in [
         attention_config(3, 0, 3, 2, 1, 4),
@@ -2843,11 +3766,12 @@ fn attention_prefill_suffix_gqa_and_boundary_shapes_replay_without_future_reads(
             device.stats().unwrap().auxiliary_live_bytes,
             (8 + 12 * query_end) as u64
         );
-        let native = batch.payload::<NativeBatch>().unwrap();
+        assert!(batch.payload::<NativeAttentionBatch>().is_some());
+        let commands = attention_commands(&batch);
         let (_, key_region) = device.tensor_region(&k_view, "key fixture").unwrap();
         let (_, value_region) = device.tensor_region(&v_view, "value fixture").unwrap();
         assert_eq!(
-            native.commands.len(),
+            commands.len(),
             config.n_query_positions * config.n_heads * 3
         );
         for query in 0..config.n_query_positions {
@@ -2855,9 +3779,9 @@ fn attention_prefill_suffix_gqa_and_boundary_shapes_replay_without_future_reads(
             let cache_bytes = ((visible - 1) * stride + config.head_dim) * 4;
             for head in 0..config.n_heads {
                 let first = (query * config.n_heads + head) * 3;
-                let score = &native.commands[first];
-                let softmax = &native.commands[first + 1];
-                let value = &native.commands[first + 2];
+                let score = &commands[first];
+                let softmax = &commands[first + 1];
+                let value = &commands[first + 2];
                 let head_offset =
                     (head / (config.n_heads / config.n_kv_heads)) * config.head_dim * 4;
                 assert_eq!(score.groups, visible.div_ceil(64) as u32);
@@ -3246,6 +4170,23 @@ fn attention_later_scalar_refusal_reclaims_shared_workspace_and_parameter() {
     let mut actual = [f32::NAN; 2];
     device.read_f32(&output.full_view(), &mut actual).unwrap();
     assert_eq!(actual, [91.0, 92.0]);
+    // Leave exactly enough room for standalone scratch, but not its scale.
+    // The failed recording must release scratch without poisoning the queue.
+    let occupied = device.allocate(AUXILIARY, &[0; 4]).unwrap();
+    let events = event_count(&control);
+    assert!(matches!(
+        device.record(&single),
+        Err(ExecutionError::Device(DeviceError::Allocation { .. }))
+    ));
+    assert_eq!(
+        &control.lock().unwrap().events[events..],
+        &[Event::Write(AUXILIARY, 4, 40)]
+    );
+    let refused = device.stats().unwrap();
+    assert!(!refused.poisoned);
+    assert_eq!(refused.auxiliary_live_bytes, 4);
+    assert_eq!(refused.dispatch_attempts, 0);
+    drop(occupied);
     let batch = device.record(&single).unwrap();
     device.wait(&device.submit(&batch).unwrap()).unwrap();
     device.read_f32(&output.full_view(), &mut actual).unwrap();
@@ -3261,6 +4202,55 @@ fn attention_later_scalar_refusal_reclaims_shared_workspace_and_parameter() {
     drop((single, twice, batch, output, q, k, v));
     assert_eq!(device.stats().unwrap().auxiliary_live_bytes, 0);
     drop(device);
+    assert_eq!(budget.current_bytes(), 0);
+}
+
+#[test]
+fn compact_attention_stops_at_a_late_failure_and_keeps_the_prior_completion() {
+    let (device, budget, control) = mock(4, 256);
+    let tensor = device.allocate_f32(44).unwrap();
+    let list = attention_list(
+        &tensor.view(0, 16).unwrap(),
+        &tensor.view(16, 16).unwrap(),
+        &tensor.view(32, 6).unwrap(),
+        &tensor.view(38, 6).unwrap(),
+        attention_config(2, 1, 3, 4, 1, 2),
+    );
+    let backing = &tensor.payload::<NativeTensor>().unwrap().allocation;
+    let owners = Arc::strong_count(backing);
+    let batch = device.record(&list).unwrap();
+    drop(list);
+    // The four disjoint tensor views need just one retained allocation.
+    assert_eq!(Arc::strong_count(backing), owners + 1);
+    let completed = device.submit(&batch).unwrap();
+    assert!(std::ptr::eq(
+        batch.payload::<NativeAttentionBatch>().unwrap(),
+        completed.payload::<NativeAttentionBatch>().unwrap()
+    ));
+    assert_eq!(Arc::strong_count(backing), owners + 1);
+    let before = device.stats().unwrap();
+    assert_eq!(before.dispatch_count, 24);
+    let first = event_count(&control);
+    // Fail softmax on the third head of the second query. Neither its value
+    // stage nor any dispatch for the final head may reach the transport.
+    control.lock().unwrap().fail_dispatch = Some(before.dispatch_count + 20);
+    assert!(device.submit(&batch).is_err());
+    let after = device.stats().unwrap();
+    assert!(after.poisoned);
+    assert_eq!(after.dispatch_attempts, before.dispatch_attempts + 20);
+    assert_eq!(after.dispatch_count, before.dispatch_count + 19);
+    assert_eq!(after.logical_submissions, 1);
+    assert_eq!(
+        &control.lock().unwrap().events[first..],
+        &[Event::Dispatch(7), Event::Dispatch(8), Event::Dispatch(9)].repeat(8)[..20]
+    );
+    assert!(device.submit(&batch).is_err());
+    drop((batch, tensor));
+    device.wait(&completed).unwrap();
+    assert_eq!(event_count(&control), first + 20);
+    drop((completed, device));
+    assert_eq!(control.lock().unwrap().quarantine.len(), 1);
+    control.lock().unwrap().quarantine.clear(); // Fake device work is now stopped.
     assert_eq!(budget.current_bytes(), 0);
 }
 
@@ -3327,9 +4317,9 @@ fn attention_f64_descriptors_stay_aligned_after_an_odd_auxiliary_word() {
         ))
         .unwrap();
     assert_eq!(device.stats().unwrap().auxiliary_live_bytes, 24);
-    let native = batch.payload::<NativeBatch>().unwrap();
-    assert_eq!(native.commands[0].bindings[2].offset, 8);
-    assert_eq!(native.commands[1].bindings[1].offset, 8);
+    let commands = attention_commands(&batch);
+    assert_eq!(commands[0].bindings[2].offset, 8);
+    assert_eq!(commands[1].bindings[1].offset, 8);
     device.wait(&device.submit(&batch).unwrap()).unwrap();
     let mut actual = [f32::NAN];
     device.read_f32(&output.full_view(), &mut actual).unwrap();
@@ -3527,18 +4517,26 @@ fn embedding_rows_use_exact_offsets_and_guards_and_retain_owned_weights_on_repla
             let after = device.stats().unwrap();
             assert_eq!(after.auxiliary_live_bytes, before.auxiliary_live_bytes + 4);
             assert_eq!(after.host_write_bytes, before.host_write_bytes + 4);
-            let native = batch.payload::<NativeBatch>().unwrap();
-            assert_eq!(native.commands.len(), 1);
+            let native = batch.payload::<NativeSingleBatch>().unwrap();
+            let [packed, dummy, dst] = native.commands[0].bindings;
             assert_eq!(
-                native.commands[0].bindings[0],
+                packed,
                 BufferRegion {
                     slot: WEIGHTS,
                     offset: 4 + (row * cols / 32 * 34) as u64,
                     length: (cols / 32 * 34) as u32
                 }
             );
+            assert_eq!((dummy.slot, dummy.length), (AUXILIARY, 4));
+            assert_eq!(
+                dst,
+                device
+                    .tensor_region(&output.view(1, cols).unwrap(), "embedding output")
+                    .unwrap()
+                    .1
+            );
             if cols == 96 && row == 1 {
-                assert_eq!(native.commands[0].bindings[0].offset % 4, 2);
+                assert_eq!(packed.offset % 4, 2);
             }
             batches.push(batch);
         }
@@ -3557,6 +4555,10 @@ fn embedding_rows_use_exact_offsets_and_guards_and_retain_owned_weights_on_repla
                 let events = event_count(&control);
                 let before = device.stats().unwrap();
                 let submitted = device.submit(batch).unwrap();
+                assert!(std::ptr::eq(
+                    batch.payload::<NativeSingleBatch>().unwrap(),
+                    submitted.payload::<NativeSingleBatch>().unwrap()
+                ));
                 device.wait(&submitted).unwrap();
                 assert_eq!(
                     &control.lock().unwrap().events[events..],

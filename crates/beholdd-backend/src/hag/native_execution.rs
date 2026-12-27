@@ -4,15 +4,17 @@
 //! arena and a bounded auxiliary arena for private scratch and immutable parameters.
 //! A logical batch executes in list order with one synchronous physical submission
 //! per overwrite linear/SwiGLU and two per scaled-add linear (matvec then add).
-//! The explicit Qwen3-VL independent row list is the only exception. It issues
-//! two or four same-weight overwrite dispatches in a single fenced submission,
-//! with up to 512 output elements per dispatch. Ordinary lists stay ordered.
+//! Explicit Qwen3-VL groups share a fence across independent overwrites:
+//! two or four same-weight linear rows, or four contiguous RMSNorm rows
+//! per stage (one normalization fence, then one weighting fence).
+//! Ordinary lists stay ordered.
 //! Unweighted RMSNorm uses one submission; weighted RMSNorm uses private resident
 //! scratch and a following pointwise multiply stage. Parameters are immutable, while input
 //! and weight tensor values are read when the recorded command executes.
 //! RoPE reads resident coefficients and updates disjoint coordinate pairs in place.
 //! Incremental causal attention reads resident caches without appending to them;
 //! each query/head uses ordered QK, stable softmax and PV dispatches with private scratch.
+//! Standalone attention records fixed geometry and emits one descriptor at a time.
 //! Q8_0 embedding lookup decodes one selected packed row in one submission, retaining
 //! a four-byte dummy for the unchanged three-descriptor ABI. Each batch shares one
 //! private workspace across its ordered operators and interns immutable scalar bits.
@@ -26,7 +28,7 @@
 //! The multimodal probe unifies those VL libraries and adds a bit-preserving
 //! device-local copy for handing a visual row to the language graph.
 //! All probe profiles can separately scan up to 65,536 resident F32 values for finiteness.
-//! Dispatches contain descriptors only; a deduplicated batch table retains ownership.
+//! Dispatches contain descriptors only; each batch retains its distinct allocations.
 //! Empty SwiGLU/RoPE are retained no-ops with no physical submission. Intermediate tensors stay
 //! resident: submit performs no adapter host data transfers. This is not an optimized
 //! serving backend, asynchronous executor, or complete model-operator implementation.
@@ -36,9 +38,11 @@
 //! hardware budget; only final successful queue cleanup does. Failed/uncertain work
 //! permanently disables reuse; HAG retains uncertain hardware allocations on cleanup.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use beholdd_format::GgmlType;
 pub use exec_hag::budget::MemoryBudget;
@@ -49,11 +53,18 @@ use exec_hag::linux::compute::{
 use super::kernels::kquant::KQuantKind;
 use super::kernels::{self, KernelKind};
 use crate::execution::{
-    sealed, Command, CommandList, EncodedWeight, ExecutionDevice, ExecutionError, ExecutionOwner,
-    F32Tensor, F32TensorView, FiniteCheck, FiniteCheckSpec, Gelu, LinearMode, PreparedWeight,
-    RecordedBatch, Submission, VisionOp,
+    sealed, Command, CommandList, EncodedWeight, ErasedResource, ExecutionDevice, ExecutionError,
+    ExecutionOwner, ExecutionRequest, F32Tensor, F32TensorView, FiniteCheck, FiniteCheckSpec, Gelu,
+    LinearMode, PreparedWeight, RecordedBatch, Submission, VisionOp,
 };
 use crate::{DeviceError, IncrementalAttentionConfig, RopeLayout, Weight};
+
+mod attention;
+#[cfg(test)]
+use attention::attention_commands;
+use attention::{AttentionDispatches, NativeAttentionBatch};
+mod rms_rows;
+use rms_rows::NativeRmsRows;
 
 #[path = "native_delta.rs"]
 pub mod delta;
@@ -79,10 +90,14 @@ const WEIGHTS: usize = 0;
 const TENSORS: usize = 1;
 const AUXILIARY: usize = 2;
 const DEFAULT_AUXILIARY_BYTES: u32 = 4096;
-// Shared immutable storage bounds tensor initialization independently of cache
-// capacity. This is not an additional per-tensor host allocation.
+// Shared by all queues, independent of cache capacity and vocabulary size.
 const F32_INIT_CHUNK_BYTES: usize = 64 * 1024;
 static F32_INIT_ZEROES: [u8; F32_INIT_CHUNK_BYTES] = [0; F32_INIT_CHUNK_BYTES];
+static F32_INIT_NANS: [[u8; 4]; F32_INIT_CHUNK_BYTES / 4] =
+    [f32::NAN.to_le_bytes(); F32_INIT_CHUNK_BYTES / 4];
+// Enough for one complete finite-status transfer. Larger transactional
+// reads use one fallible staging allocation and one transport operation.
+const INLINE_TRANSFER_BYTES: usize = 256;
 
 /// Explicit immutable kernel library and its matching admission rules.
 ///
@@ -105,6 +120,31 @@ pub enum NativeExecutionProfile {
 }
 
 impl NativeExecutionProfile {
+    // Per-token accounting must not rebuild and align a complete shader
+    // library. Cache only its size; opening a queue still validates and
+    // uploads the actual programs, and each arena is charged independently.
+    fn shader_bytes(self) -> Result<u64, ExecutionError> {
+        static DENSE: OnceLock<u64> = OnceLock::new();
+        static QWEN35: OnceLock<u64> = OnceLock::new();
+        static VL: OnceLock<u64> = OnceLock::new();
+        static VISION: OnceLock<u64> = OnceLock::new();
+        static MULTIMODAL: OnceLock<u64> = OnceLock::new();
+        let cache = match self {
+            Self::DenseQwen3 => &DENSE,
+            Self::Qwen35Probe => &QWEN35,
+            Self::Qwen3VlProbe => &VL,
+            Self::Qwen3VlVisionProbe => &VISION,
+            Self::Qwen3VlMultimodalProbe => &MULTIMODAL,
+        };
+        if let Some(&bytes) = cache.get() {
+            return Ok(bytes);
+        }
+        let programs = self.programs();
+        let references: Vec<_> = programs.iter().map(Vec::as_slice).collect();
+        let bytes = shader_library_bytes(&references).map_err(backend)?;
+        Ok(*cache.get_or_init(|| bytes))
+    }
+
     // Library counts are the actual program array lengths. Keep admission and
     // recording on the same immutable slot without materializing the library.
     fn finite_program(self) -> Option<usize> {
@@ -131,8 +171,8 @@ impl NativeExecutionProfile {
             max_elements: finite::NATIVE_FINITE_MAX_ELEMENTS,
             resident_tensor_bytes: u64::from(finite::NATIVE_FINITE_PACKET_BYTES),
             initialization_write_bytes: u64::from(finite::NATIVE_FINITE_PACKET_BYTES) + 16 + 256,
-            // Status words plus the transport's simultaneous encoded staging.
-            // Static pending template and recorder metadata are separate costs.
+            // Portable bound: status words plus optional endian conversion.
+            // Little-endian native reads use only the status words.
             host_scratch_bytes: 512,
             physical_dispatches: 1,
             logical_submissions: 1,
@@ -322,9 +362,7 @@ impl NativeExecutionConfig {
         profile: NativeExecutionProfile,
     ) -> Result<u64, ExecutionError> {
         self.validate()?;
-        let programs = profile.programs();
-        let references: Vec<_> = programs.iter().map(Vec::as_slice).collect();
-        let shader_bytes = shader_library_bytes(&references).map_err(backend)?;
+        let shader_bytes = profile.shader_bytes()?;
         [
             self.weight_capacity_bytes,
             self.tensor_capacity_bytes,
@@ -415,12 +453,14 @@ impl NativeRecordingFootprint {
         [
             arc::<Inner>(),
             array::<NativeTransport>(1)?,
-            mul(self.batches, arc::<NativeBatch>() + 2 * 64)?,
+            // Keep the previous per-batch grouping flag allowance even
+            // though grouped rows now have their own inline representation.
+            mul(self.batches, arc::<(NativeBatch, bool)>() + 2 * 64)?,
             array::<NativeDispatch>(dispatch_slots)?,
             array::<Arc<Allocation>>(retained_slots)?,
             mul(allocations, arc::<Allocation>())?,
-            // Encoded and prepared wrappers coexist during preparation. Counting
-            // both for every weight overestimates that one-at-a-time transition.
+            // Keep the existing two-wrapper allowance even though encoded and
+            // prepared handles now share a single native weight payload.
             mul(self.weight_allocations, 2 * arc::<NativeWeight>())?,
             mul(self.tensor_allocations, arc::<NativeTensor>())?,
             array::<Span>(free_spans)?,
@@ -435,7 +475,9 @@ impl NativeRecordingFootprint {
             // + 1 distinct keys fit inside the 2 * commands + 4 allowance.
             // Workspace zero staging belongs to the separate payload budget.
             array::<(u32, BufferRegion)>(command_slots)?,
-            arc::<CompletedSubmission>(),
+            // Retain the previous queue + recording wrapper allowance. A
+            // synchronous completion now shares the batch allocation itself.
+            arc::<(Arc<Inner>, RecordedBatch)>(),
         ]
         .into_iter()
         .try_fold(0, add)
@@ -543,6 +585,50 @@ impl NativeExecutionStats {
     }
 }
 
+/// Cumulative host wall time for one kind of synchronous transport call.
+/// Both counters saturate. Calls returning errors are included, but an
+/// unwinding transport cannot report its duration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeOperationTiming {
+    /// Number of calls that returned, including errors.
+    pub calls: u64,
+    /// Time spent inside the transport, not GPU-only kernel time.
+    pub elapsed: Duration,
+}
+
+impl NativeOperationTiming {
+    fn checked_sub(self, earlier: Self) -> Option<Self> {
+        Some(Self {
+            calls: self.calls.checked_sub(earlier.calls)?,
+            elapsed: self.elapsed.checked_sub(earlier.elapsed)?,
+        })
+    }
+}
+
+/// Optional cumulative timings shared by all handles to a native queue.
+/// Excludes queue opening, adapter staging, command lowering and lock waits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeExecutionTiming {
+    /// Physical submissions through synchronous completion, including transport
+    /// validation. An independent group sharing a fence contributes one call.
+    pub submissions: NativeOperationTiming,
+    /// Explicit nonempty transfers from the arena to the host.
+    pub reads: NativeOperationTiming,
+    /// Explicit nonempty transfers from the host to the arena.
+    pub writes: NativeOperationTiming,
+}
+
+impl NativeExecutionTiming {
+    /// Difference between snapshots of the same queue, or `None` on regression.
+    pub fn checked_sub(self, earlier: Self) -> Option<Self> {
+        Some(Self {
+            submissions: self.submissions.checked_sub(earlier.submissions)?,
+            reads: self.reads.checked_sub(earlier.reads)?,
+            writes: self.writes.checked_sub(earlier.writes)?,
+        })
+    }
+}
+
 /// An explicit, experimental `ExecutionDevice`; never selected as a CPU fallback.
 #[derive(Clone)]
 pub struct NativeExecutionDevice {
@@ -570,6 +656,7 @@ struct State {
     transport: Box<dyn Transport>,
     arenas: [Arena; 3],
     counters: NativeExecutionStats,
+    timing: Option<NativeExecutionTiming>,
     poisoned: bool,
 }
 
@@ -583,38 +670,140 @@ impl State {
         Ok(())
     }
 
+    fn write(&mut self, slot: usize, offset: u64, bytes: &[u8]) -> Result<(), ExecutionError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.transport_call(
+            |t| &mut t.writes,
+            |transport| transport.write(slot, offset, bytes),
+        )?;
+        self.counters.host_write_bytes = self
+            .counters
+            .host_write_bytes
+            .saturating_add(bytes.len() as u64);
+        if slot == WEIGHTS {
+            self.counters.uploaded_weight_bytes = self
+                .counters
+                .uploaded_weight_bytes
+                .saturating_add(bytes.len() as u64);
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, region: BufferRegion, bytes: &mut [u8]) -> Result<(), ExecutionError> {
+        debug_assert_eq!(bytes.len(), region.length as usize);
+        if !bytes.is_empty() {
+            self.transport_call(
+                |t| &mut t.reads,
+                |transport| transport.read(region.slot, region.offset, bytes),
+            )?;
+            self.counters.host_read_bytes = self
+                .counters
+                .host_read_bytes
+                .saturating_add(bytes.len() as u64);
+        }
+        Ok(())
+    }
+
+    // One queue lock covers the entire validated range. Count each successful
+    // prefix even if a later write poisons the queue.
+    fn fill_tensor(
+        &mut self,
+        base: u64,
+        byte_len: usize,
+        value: f32,
+    ) -> Result<(), ExecutionError> {
+        let custom;
+        let block: &[u8] = match value.to_bits() {
+            0 => &F32_INIT_ZEROES,
+            bits if bits == f32::NAN.to_bits() => F32_INIT_NANS.as_flattened(),
+            _ => {
+                // Preserve negative zero and noncanonical NaN payloads.
+                custom = [value.to_le_bytes(); 256];
+                custom.as_flattened()
+            }
+        };
+        for offset in (0..byte_len).step_by(block.len()) {
+            let count = (byte_len - offset).min(block.len());
+            self.write(TENSORS, base + offset as u64, &block[..count])?;
+        }
+        Ok(())
+    }
+
+    // Both one-shot work and replay enter with the queue locked. Every
+    // transport call waits for its fence. Only credit the complete batch.
+    fn submit_dispatches(&mut self, dispatches: Dispatches<'_>) -> Result<(), ExecutionError> {
+        match dispatches {
+            Dispatches::Independent(batch) => self.dispatch_independent_rows(
+                batch.program,
+                batch.weight_region,
+                &batch.rows[..batch.count],
+                batch.scalars,
+                batch.groups,
+            )?,
+            Dispatches::RmsRows(batch) => batch.submit(self)?,
+            Dispatches::Attention(plan) => plan.visit(|command| self.dispatch(&command))?,
+            Dispatches::Ordered(commands) => {
+                for command in commands {
+                    self.dispatch(command)?;
+                }
+            }
+        }
+        self.counters.logical_submissions = self.counters.logical_submissions.saturating_add(1);
+        Ok(())
+    }
+
+    fn dispatch(&mut self, command: &NativeDispatch) -> Result<(), ExecutionError> {
+        self.counters.dispatch_attempts = self.counters.dispatch_attempts.saturating_add(1);
+        self.transport_call(
+            |t| &mut t.submissions,
+            |transport| {
+                transport.dispatch(
+                    command.program,
+                    command.bindings,
+                    command.scalars,
+                    command.groups,
+                )
+            },
+        )?;
+        self.counters.dispatch_count = self.counters.dispatch_count.saturating_add(1);
+        Ok(())
+    }
+
     fn dispatch_independent_rows(
         &mut self,
-        commands: &[NativeDispatch],
+        program: usize,
+        shared: BufferRegion,
+        rows: &[[BufferRegion; 2]],
+        scalars: [u32; 2],
+        groups: u32,
     ) -> Result<(), ExecutionError> {
-        // Recording validated one immutable overwrite dispatch per row. Build
-        // the bounded descriptor array on the stack even on repeated replay.
-        if !matches!(commands.len(), 2 | 4) {
-            return Err(incompatible("independent linear row count"));
-        }
-        let first = &commands[0];
-        let mut rows = [[first.bindings[1], first.bindings[2]]; 4];
-        for (row, command) in rows.iter_mut().zip(commands) {
-            *row = [command.bindings[1], command.bindings[2]];
-        }
-        let count = commands.len() as u64;
+        let count = rows.len() as u64;
         self.counters.dispatch_attempts = self.counters.dispatch_attempts.saturating_add(count);
-        let result = self.transport.dispatch_independent_rows(
-            first.program,
-            first.bindings[0],
-            &rows[..commands.len()],
-            first.scalars,
-            first.groups,
-        );
         // An uncertain fence cannot be retried, including as serial dispatches.
-        self.observe(result)?;
+        self.transport_call(
+            |t| &mut t.submissions,
+            |transport| transport.dispatch_independent_rows(program, shared, rows, scalars, groups),
+        )?;
         self.counters.dispatch_count = self.counters.dispatch_count.saturating_add(count);
         self.counters.shared_fence_savings =
             self.counters.shared_fence_savings.saturating_add(count - 1);
         Ok(())
     }
 
-    fn observe<T>(&mut self, result: Result<T, ExecutionError>) -> Result<T, ExecutionError> {
+    fn transport_call<T>(
+        &mut self,
+        metric: fn(&mut NativeExecutionTiming) -> &mut NativeOperationTiming,
+        operation: impl FnOnce(&mut dyn Transport) -> Result<T, ExecutionError>,
+    ) -> Result<T, ExecutionError> {
+        // No clock reads unless the caller explicitly enabled timing.
+        let timer = self.timing.as_mut().map(|t| (metric(t), Instant::now()));
+        let result = operation(self.transport.as_mut());
+        if let Some((counter, start)) = timer {
+            counter.elapsed = counter.elapsed.saturating_add(start.elapsed());
+            counter.calls = counter.calls.saturating_add(1);
+        }
         if result.is_err() {
             self.poisoned = true;
         }
@@ -643,9 +832,7 @@ trait Transport: Send {
         _scalars: [u32; 2],
         _groups: u32,
     ) -> Result<u64, ExecutionError> {
-        Err(backend(
-            "transport does not support independent linear rows",
-        ))
+        Err(backend("transport does not support independent rows"))
     }
 }
 
@@ -691,7 +878,8 @@ impl Transport for NativeTransport {
         groups: u32,
     ) -> Result<u64, ExecutionError> {
         // SAFETY: recording admits only immutable VL overwrite kernels with
-        // identical weight and geometry. Each retained output is disjoint from
+        // identical shared weight or epsilon and geometry. Normalization and
+        // weighting are separately fenced. Each retained output is disjoint from
         // all reads and other writes. Up to eight wave64 groups cover each
         // row and the kernel masks its tail. Queue opening forbids tracing.
         unsafe {
@@ -814,29 +1002,318 @@ struct NativeDispatch {
     groups: u32,
 }
 
+impl NativeDispatch {
+    fn embedding(program: usize, bindings: [BufferRegion; 3], cols: u32, groups: u32) -> Self {
+        Self {
+            program,
+            bindings,
+            scalars: [cols, 1],
+            groups,
+        }
+    }
+
+    fn gelu(profile: NativeExecutionProfile, kind: Gelu, bindings: [BufferRegion; 3]) -> Self {
+        let count = bindings[2].length / 4;
+        Self {
+            program: match (profile, kind) {
+                (NativeExecutionProfile::Qwen3VlMultimodalProbe, Gelu::Tanh) => 16,
+                (NativeExecutionProfile::Qwen3VlMultimodalProbe, Gelu::Gaussian) => 17,
+                (_, Gelu::Tanh) => 2,
+                (_, Gelu::Gaussian) => 4,
+            },
+            bindings,
+            scalars: [count, 1],
+            groups: count.div_ceil(kernels::THREADS[0]),
+        }
+    }
+
+    // Always emit the matvec into scratch before adding to the old output.
+    fn scaled_add(mut self, scratch: BufferRegion, parameter: BufferRegion) -> [Self; 2] {
+        let add = Self {
+            program: 3,
+            bindings: [parameter, scratch, self.bindings[2]],
+            scalars: [self.scalars[1], 1],
+            groups: self.groups,
+        };
+        self.bindings[2] = scratch;
+        [self, add]
+    }
+
+    fn normalize(
+        profile: NativeExecutionProfile,
+        parameter: BufferRegion,
+        input: BufferRegion,
+        output: BufferRegion,
+    ) -> Result<Self, ExecutionError> {
+        Ok(Self {
+            program: 4,
+            bindings: [parameter, input, output],
+            scalars: [input.length / 4, 1],
+            groups: profile.wide_groups(input.length as usize / 4)?,
+        })
+    }
+
+    // Only the pointwise weighting may be sliced, never the reduction.
+    fn weight_slice(
+        weight: BufferRegion,
+        scratch: BufferRegion,
+        output: BufferRegion,
+        first: usize,
+    ) -> Result<Self, ExecutionError> {
+        let count = (output.length as usize / 4 - first).min(kernels::MAX_ELEMENTS);
+        let slice = |region: BufferRegion| BufferRegion {
+            slot: region.slot,
+            offset: region.offset + (first * 4) as u64,
+            length: (count * 4) as u32,
+        };
+        Ok(Self {
+            program: 5,
+            bindings: [slice(weight), slice(scratch), slice(output)],
+            scalars: [count as u32, 1],
+            groups: kernels::dispatch_groups(count)
+                .map_err(|message| ExecutionError::Shape(message.into()))?,
+        })
+    }
+
+    fn pointwise(
+        program: usize,
+        bindings: [BufferRegion; 3],
+        count: usize,
+        flags: u32,
+    ) -> Result<Option<Self>, ExecutionError> {
+        if count == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            program,
+            bindings,
+            scalars: [count as u32, flags],
+            groups: kernels::dispatch_groups(count)
+                .map_err(|message| ExecutionError::Shape(message.into()))?,
+        }))
+    }
+}
+
 struct NativeBatch {
     inner: Arc<Inner>,
     semantic_count: usize,
-    independent_rows: bool,
     commands: Vec<NativeDispatch>,
     // Every public/private allocation is retained once, including no-op operands.
     _retained: Vec<Arc<Allocation>>,
 }
 
+// Each of these records one semantic command. Disjoint views may share
+// storage. The first owner retains the queue and budget; multi-stage kernels
+// also retain a private workspace and immutable scalar through completion.
+type NativeSingleBatch = NativeInlineBatch<1, 0>;
+type NativePairBatch = NativeInlineBatch<2, 2>;
+type NativeTripleBatch = NativeInlineBatch<3, 2>;
+
+struct NativeInlineBatch<const N: usize, const A: usize> {
+    commands: [NativeDispatch; N],
+    first: Arc<Allocation>,
+    _second: Option<Arc<Allocation>>,
+    _third: Option<Arc<Allocation>>,
+    _auxiliary: [Arc<Allocation>; A],
+}
+
+impl<const N: usize, const A: usize> NativeInlineBatch<N, A> {
+    fn new(
+        commands: [NativeDispatch; N],
+        [first, second, third]: [Arc<Allocation>; 3],
+        auxiliary: [Arc<Allocation>; A],
+    ) -> Self {
+        let distinct_second = !Arc::ptr_eq(&first, &second);
+        let distinct_third = !Arc::ptr_eq(&first, &third) && !Arc::ptr_eq(&second, &third);
+        Self {
+            commands,
+            first,
+            _second: distinct_second.then_some(second),
+            _third: distinct_third.then_some(third),
+            _auxiliary: auxiliary,
+        }
+    }
+
+    fn view(&self, len: usize) -> Result<BatchView<'_>, ExecutionError> {
+        if len != 1 {
+            return Err(incompatible("recorded batch"));
+        }
+        Ok(BatchView {
+            inner: &self.first.inner,
+            dispatches: Dispatches::Ordered(&self.commands),
+        })
+    }
+}
+
+// One immutable transport descriptor for a whole group. Only the first
+// `count` rows are submitted. The weight and at most eight distinct tensor
+// allocations keep the queue alive through the last replay/completion.
+struct NativeRowBatch {
+    program: usize,
+    weight_region: BufferRegion,
+    scalars: [u32; 2],
+    groups: u32,
+    count: usize,
+    rows: [[BufferRegion; 2]; 4],
+    weight: Arc<Allocation>,
+    _tensors: [Option<Arc<Allocation>>; 8],
+}
+
+// The unchanged host forecast includes a batch, dispatch and retained slots.
+// All inline representations must fit within those allowances.
+const _: () = {
+    use std::mem::{align_of, size_of};
+    assert!(
+        size_of::<NativeSingleBatch>() + align_of::<NativeSingleBatch>()
+            <= size_of::<NativeBatch>()
+                + align_of::<NativeBatch>()
+                + size_of::<NativeDispatch>()
+                + size_of::<Arc<Allocation>>()
+    );
+    assert!(
+        size_of::<NativePairBatch>() + align_of::<NativePairBatch>()
+            <= size_of::<NativeBatch>()
+                + align_of::<NativeBatch>()
+                + 2 * size_of::<NativeDispatch>()
+                + 3 * size_of::<Arc<Allocation>>()
+    );
+    assert!(
+        size_of::<NativeTripleBatch>() + align_of::<NativeTripleBatch>()
+            <= size_of::<NativeBatch>()
+                + align_of::<NativeBatch>()
+                + 3 * size_of::<NativeDispatch>()
+                + 3 * size_of::<Arc<Allocation>>()
+    );
+    // One query/head, one shared tensor, scratch and scale is the smallest
+    // attention allowance in the expanded forecast.
+    assert!(
+        size_of::<NativeAttentionBatch>() + align_of::<NativeAttentionBatch>()
+            <= size_of::<NativeBatch>()
+                + align_of::<NativeBatch>()
+                + 3 * size_of::<NativeDispatch>()
+                + 3 * size_of::<Arc<Allocation>>()
+    );
+    // Even a two-row group with one shared tensor fits the conservative
+    // allowance of two dispatch slots per physical dispatch.
+    assert!(
+        size_of::<NativeRowBatch>() + align_of::<NativeRowBatch>()
+            <= size_of::<NativeBatch>()
+                + align_of::<NativeBatch>()
+                + 4 * size_of::<NativeDispatch>()
+                + 2 * size_of::<Arc<Allocation>>()
+    );
+};
+
+enum Dispatches<'a> {
+    Ordered(&'a [NativeDispatch]),
+    Attention(&'a AttentionDispatches),
+    Independent(&'a NativeRowBatch),
+    RmsRows(&'a NativeRmsRows),
+}
+
+// Lower once into the same concrete owner for both execution modes.
+// Only replayable recordings need to allocate and erase a batch handle.
+enum LoweredBatch {
+    Single(NativeSingleBatch),
+    Pair(NativePairBatch),
+    Triple(NativeTripleBatch),
+    Attention(NativeAttentionBatch),
+    Independent(NativeRowBatch),
+    RmsRows(NativeRmsRows),
+    Ordered(NativeBatch),
+}
+
+impl LoweredBatch {
+    fn dispatches(&self) -> Dispatches<'_> {
+        match self {
+            Self::Single(batch) => Dispatches::Ordered(&batch.commands),
+            Self::Pair(batch) => Dispatches::Ordered(&batch.commands),
+            Self::Triple(batch) => Dispatches::Ordered(&batch.commands),
+            Self::Attention(batch) => Dispatches::Attention(&batch.plan),
+            Self::Independent(batch) => Dispatches::Independent(batch),
+            Self::RmsRows(batch) => Dispatches::RmsRows(batch),
+            Self::Ordered(batch) => Dispatches::Ordered(&batch.commands),
+        }
+    }
+
+    fn into_recorded(self, owner: ExecutionOwner) -> RecordedBatch {
+        let (count, payload): (usize, ErasedResource) = match self {
+            Self::Single(batch) => (1, Arc::new(batch)),
+            Self::Pair(batch) => (1, Arc::new(batch)),
+            Self::Triple(batch) => (1, Arc::new(batch)),
+            Self::Attention(batch) => (1, Arc::new(batch)),
+            Self::Independent(batch) => (batch.count, Arc::new(batch)),
+            Self::RmsRows(batch) => (4, Arc::new(batch)),
+            Self::Ordered(batch) => (batch.semantic_count, Arc::new(batch)),
+        };
+        RecordedBatch::new(owner, count, payload)
+    }
+}
+
+struct BatchView<'a> {
+    inner: &'a Arc<Inner>,
+    dispatches: Dispatches<'a>,
+}
+
+impl<'a> BatchView<'a> {
+    fn recorded(batch: &'a RecordedBatch) -> Result<Self, ExecutionError> {
+        if let Some(single) = batch.payload::<NativeSingleBatch>() {
+            return single.view(batch.len());
+        }
+        if let Some(pair) = batch.payload::<NativePairBatch>() {
+            return pair.view(batch.len());
+        }
+        if let Some(attention) = batch.payload::<NativeAttentionBatch>() {
+            return attention.view(batch.len());
+        }
+        if let Some(triple) = batch.payload::<NativeTripleBatch>() {
+            return triple.view(batch.len());
+        }
+        if let Some(rows) = batch.payload::<NativeRmsRows>() {
+            if batch.len() != 4 {
+                return Err(incompatible("independent RMSNorm row count"));
+            }
+            return Ok(Self {
+                inner: rows.inner(),
+                dispatches: Dispatches::RmsRows(rows),
+            });
+        }
+        if let Some(rows) = batch.payload::<NativeRowBatch>() {
+            if !matches!(rows.count, 2 | 4) || rows.count != batch.len() {
+                return Err(incompatible("independent linear row count"));
+            }
+            return Ok(Self {
+                inner: &rows.weight.inner,
+                dispatches: Dispatches::Independent(rows),
+            });
+        }
+        let native = batch
+            .payload::<NativeBatch>()
+            .ok_or_else(|| incompatible("recorded batch"))?;
+        if native.semantic_count != batch.len() {
+            return Err(incompatible("recorded batch"));
+        }
+        Ok(Self {
+            inner: &native.inner,
+            dispatches: Dispatches::Ordered(&native.commands),
+        })
+    }
+}
+
 enum PlannedCommand {
-    Copy {
+    // Copy, scaled add and SwiGLU share [scalar, source, destination].
+    // Keep the parameter as a value until the entire list passes validation.
+    Pointwise {
+        program: usize,
         output: BufferRegion,
         input: BufferRegion,
+        parameter: f32,
         allocations: [Arc<Allocation>; 2],
     },
-    Add {
-        output: BufferRegion,
-        input: BufferRegion,
-        scale: f32,
-        allocations: [Arc<Allocation>; 2],
-    },
-    LayerNorm {
-        bindings: [BufferRegion; 3],
+    // No auxiliary descriptors. Empty operations retain their operands but
+    // must not submit anything, even in the middle of an ordered batch.
+    Direct {
+        command: Option<NativeDispatch>,
         allocations: [Arc<Allocation>; 3],
     },
     Gelu {
@@ -857,30 +1334,12 @@ enum PlannedCommand {
         allocations: [Arc<Allocation>; 3],
         scale: Option<f32>,
     },
-    SwiGlu {
-        gate: BufferRegion,
-        up: BufferRegion,
-        allocations: [Arc<Allocation>; 2],
-        limit: f32,
-    },
-    SigmoidGate {
-        output: BufferRegion,
-        input: BufferRegion,
-        gate: BufferRegion,
-        allocations: [Arc<Allocation>; 3],
-    },
     RmsNorm {
         output: BufferRegion,
         input: BufferRegion,
         allocations: [Arc<Allocation>; 2],
         weight: Option<(BufferRegion, Arc<Allocation>)>,
         eps: f32,
-    },
-    Rope {
-        bindings: [BufferRegion; 3],
-        allocations: [Arc<Allocation>; 3],
-        pairs: u32,
-        flags: u32,
     },
     Attention {
         output: BufferRegion,
@@ -893,6 +1352,31 @@ enum PlannedCommand {
 }
 
 impl PlannedCommand {
+    // Count physical dispatches after validation. A single causal attention
+    // command can expand to 24,576 descriptors; do not grow by doubling.
+    fn dispatch_count(&self) -> Result<usize, ExecutionError> {
+        Ok(match self {
+            Self::Direct { command, .. } => usize::from(command.is_some()),
+            Self::Pointwise { output, .. } => usize::from(output.length != 0),
+            Self::Linear { scale, .. } => 1 + usize::from(scale.is_some()),
+            Self::RmsNorm { input, weight, .. } => {
+                1 + if weight.is_some() {
+                    (input.length as usize / 4).div_ceil(kernels::MAX_ELEMENTS)
+                } else {
+                    0
+                }
+            }
+            Self::Gelu { .. } | Self::EmbeddingRow { .. } => 1,
+            Self::Attention { config, .. } => config
+                .n_query_positions
+                .checked_mul(config.n_heads)
+                .and_then(|heads| heads.checked_mul(3))
+                .ok_or_else(|| {
+                    ExecutionError::Shape("native attention dispatch count overflows".into())
+                })?,
+        })
+    }
+
     fn workspace_bytes(&self) -> Result<usize, ExecutionError> {
         Ok(match self {
             Self::Linear {
@@ -905,41 +1389,31 @@ impl PlannedCommand {
                 weight: Some(_),
                 ..
             } => input.length as usize,
-            Self::Attention { config, .. } => config
-                .query_start
-                .checked_add(config.n_query_positions)
-                .and_then(|end| end.checked_mul(12))
-                .and_then(|bytes| bytes.checked_add(4))
-                .ok_or_else(|| {
-                    ExecutionError::Shape("native attention workspace overflows".into())
-                })?,
+            Self::Attention { config, .. } => attention::workspace_bytes(config)?,
             _ => 0,
         })
     }
 
-    fn retain_operands(&self, resources: &mut RecordingResources) {
+    fn retain_operands(&self, resources: &mut RecordingResources) -> Result<(), ExecutionError> {
         let allocations: &[Arc<Allocation>] = match self {
-            Self::Copy { allocations, .. } | Self::Add { allocations, .. } => allocations,
-            Self::LayerNorm { allocations, .. } => allocations,
             Self::Gelu { allocations, .. } => allocations,
             Self::EmbeddingRow { allocations, .. }
-            | Self::SwiGlu { allocations, .. }
+            | Self::Pointwise { allocations, .. }
             | Self::RmsNorm { allocations, .. } => allocations,
-            Self::Linear { allocations, .. }
-            | Self::Rope { allocations, .. }
-            | Self::SigmoidGate { allocations, .. } => allocations,
+            Self::Linear { allocations, .. } | Self::Direct { allocations, .. } => allocations,
             Self::Attention { allocations, .. } => allocations,
         };
         for allocation in allocations {
-            resources.retain(Arc::clone(allocation));
+            resources.retain(Arc::clone(allocation))?;
         }
         if let Self::RmsNorm {
             weight: Some((_, allocation)),
             ..
         } = self
         {
-            resources.retain(Arc::clone(allocation));
+            resources.retain(Arc::clone(allocation))?;
         }
+        Ok(())
     }
 }
 
@@ -951,41 +1425,49 @@ struct RecordingResources {
 }
 
 impl RecordingResources {
-    fn new(
+    fn prepare(
         device: &NativeExecutionDevice,
         plans: &[PlannedCommand],
-    ) -> Result<Self, ExecutionError> {
-        // All commands and workspace arithmetic are validated before allocation.
-        let workspace_bytes = plans.iter().try_fold(0_usize, |bytes, plan| {
-            plan.workspace_bytes().map(|required| bytes.max(required))
-        })?;
+    ) -> Result<(Self, Vec<NativeDispatch>), ExecutionError> {
+        // Reserve host descriptors before writing any auxiliary GPU storage.
+        let mut workspace_bytes = 0;
+        let mut dispatches = 0_usize;
+        for plan in plans {
+            workspace_bytes = workspace_bytes.max(plan.workspace_bytes()?);
+            dispatches = dispatches
+                .checked_add(plan.dispatch_count()?)
+                .ok_or_else(|| {
+                    ExecutionError::Shape("native batch dispatch count overflows".into())
+                })?;
+        }
+        let commands = recording_vec(dispatches, "native dispatch descriptors")?;
         let mut resources = Self {
             workspace: None,
             parameters: Vec::new(),
             retained: Vec::new(),
         };
         for plan in plans {
-            plan.retain_operands(&mut resources);
+            plan.retain_operands(&mut resources)?;
         }
         if workspace_bytes != 0 {
-            let workspace = device.allocate(
-                AUXILIARY,
-                &zero_bytes(workspace_bytes, "native batch workspace")?,
-            )?;
+            reserve_entry(&mut resources.retained, "native workspace owner")?;
+            let workspace = device.allocate(AUXILIARY, &workspace_zeroes(workspace_bytes)?)?;
             resources.workspace = Some(NativeExecutionDevice::auxiliary_region(&workspace));
-            resources.retain(workspace);
+            resources.retained.push(workspace);
         }
-        Ok(resources)
+        Ok((resources, commands))
     }
 
-    fn retain(&mut self, allocation: Arc<Allocation>) {
+    fn retain(&mut self, allocation: Arc<Allocation>) -> Result<(), ExecutionError> {
         if !self
             .retained
             .iter()
             .any(|existing| Arc::ptr_eq(existing, &allocation))
         {
+            reserve_entry(&mut self.retained, "native operand owners")?;
             self.retained.push(allocation);
         }
+        Ok(())
     }
 
     fn parameter(
@@ -997,9 +1479,12 @@ impl RecordingResources {
         if let Some((_, region)) = self.parameters.iter().find(|(key, _)| *key == bits) {
             return Ok(*region);
         }
+        // This is a new private allocation, never a duplicate operand.
+        reserve_entry(&mut self.retained, "native parameter owner")?;
+        reserve_entry(&mut self.parameters, "native scalar table")?;
         let allocation = device.allocate(AUXILIARY, &bits.to_le_bytes())?;
         let region = NativeExecutionDevice::auxiliary_region(&allocation);
-        self.retain(allocation);
+        self.retained.push(allocation);
         self.parameters.push((bits, region));
         Ok(region)
     }
@@ -1016,9 +1501,30 @@ impl RecordingResources {
     }
 }
 
-struct CompletedSubmission {
-    inner: Arc<Inner>,
-    _batch: RecordedBatch,
+fn reserve_entry<T>(entries: &mut Vec<T>, purpose: &'static str) -> Result<(), ExecutionError> {
+    entries
+        .try_reserve(1)
+        .map_err(|_| DeviceError::Allocation {
+            device: BACKEND,
+            bytes: entries
+                .len()
+                .saturating_add(1)
+                .saturating_mul(std::mem::size_of::<T>()),
+            purpose,
+        })?;
+    Ok(())
+}
+
+fn recording_vec<T>(count: usize, purpose: &'static str) -> Result<Vec<T>, ExecutionError> {
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(count)
+        .map_err(|_| DeviceError::Allocation {
+            device: BACKEND,
+            bytes: count.saturating_mul(std::mem::size_of::<T>()),
+            purpose,
+        })?;
+    Ok(entries)
 }
 
 fn backend(error: impl fmt::Display) -> ExecutionError {
@@ -1064,6 +1570,16 @@ fn qwen3vl_matvec(kind: GgmlType) -> Option<(usize, usize)> {
     }
 }
 
+// Most RMSNorm, scaled-add and short attention recordings fit in the same
+// immutable zero buffer used by tensor initialization. Keep a single write
+// even for longer attention so transport failure semantics stay unchanged.
+fn workspace_zeroes(len: usize) -> Result<Cow<'static, [u8]>, ExecutionError> {
+    match F32_INIT_ZEROES.get(..len) {
+        Some(bytes) => Ok(Cow::Borrowed(bytes)),
+        None => zero_bytes(len, "native batch workspace").map(Cow::Owned),
+    }
+}
+
 fn zero_bytes(len: usize, purpose: &'static str) -> Result<Vec<u8>, ExecutionError> {
     let mut bytes = Vec::new();
     bytes
@@ -1075,6 +1591,21 @@ fn zero_bytes(len: usize, purpose: &'static str) -> Result<Vec<u8>, ExecutionErr
         })?;
     bytes.resize(len, 0);
     Ok(bytes)
+}
+
+// Keep small control packets off the heap. A transport may write a partial
+// result on failure, so even inline reads must stage before publishing F32s.
+fn with_transfer_staging(
+    len: usize,
+    purpose: &'static str,
+    transfer: impl FnOnce(&mut [u8]) -> Result<(), ExecutionError>,
+) -> Result<(), ExecutionError> {
+    if len <= INLINE_TRANSFER_BYTES {
+        transfer(&mut [0; INLINE_TRANSFER_BYTES][..len])
+    } else {
+        let mut storage = zero_bytes(len, purpose)?;
+        transfer(&mut storage)
+    }
 }
 
 fn overlaps(first: BufferRegion, second: BufferRegion) -> bool {
@@ -1206,14 +1737,6 @@ impl NativeExecutionDevice {
         Self::from_transport_with_profile(config, profile, Box::new(NativeTransport(queue)))
     }
 
-    #[cfg(test)]
-    fn from_transport(
-        config: NativeExecutionConfig,
-        transport: Box<dyn Transport>,
-    ) -> Result<Self, ExecutionError> {
-        Self::from_transport_with_profile(config, NativeExecutionProfile::DenseQwen3, transport)
-    }
-
     fn from_transport_with_profile(
         config: NativeExecutionConfig,
         profile: NativeExecutionProfile,
@@ -1237,6 +1760,7 @@ impl NativeExecutionDevice {
                         Arena::new(config.auxiliary_capacity_bytes),
                     ],
                     counters,
+                    timing: None,
                     poisoned: false,
                 }),
             }),
@@ -1261,16 +1785,33 @@ impl NativeExecutionDevice {
         Ok(state)
     }
 
-    /// Snapshot counters without touching GPU memory; available even after poisoning.
-    pub fn stats(&self) -> Result<NativeExecutionStats, ExecutionError> {
-        let state = match self.inner.state.lock() {
+    fn diagnostic_state(&self) -> MutexGuard<'_, State> {
+        match self.inner.state.lock() {
             Ok(state) => state,
             Err(poisoned) => {
                 let mut state = poisoned.into_inner();
                 state.poisoned = true;
                 state
             }
-        };
+        }
+    }
+
+    /// Start profiling subsequent transport calls on this queue and its clones.
+    /// Idempotent: repeated calls never discard previous measurements.
+    pub fn enable_timing(&self) -> Result<(), ExecutionError> {
+        self.state()?.timing.get_or_insert_default();
+        Ok(())
+    }
+
+    /// Snapshot timings without GPU access, even after a transport failure.
+    /// Returns `None` until [`Self::enable_timing`] is called.
+    pub fn timing(&self) -> Result<Option<NativeExecutionTiming>, ExecutionError> {
+        Ok(self.diagnostic_state().timing)
+    }
+
+    /// Snapshot counters without touching GPU memory; available even after poisoning.
+    pub fn stats(&self) -> Result<NativeExecutionStats, ExecutionError> {
+        let state = self.diagnostic_state();
         Ok(NativeExecutionStats {
             weight_live_bytes: state.arenas[WEIGHTS].live,
             tensor_live_bytes: state.arenas[TENSORS].live,
@@ -1293,20 +1834,7 @@ impl NativeExecutionDevice {
                     bytes: bytes.len(),
                     purpose: "native HAG arena range",
                 })?;
-            if !bytes.is_empty() {
-                let result = state.transport.write(slot, u64::from(span.offset), bytes);
-                state.observe(result)?;
-                state.counters.host_write_bytes = state
-                    .counters
-                    .host_write_bytes
-                    .saturating_add(bytes.len() as u64);
-                if slot == WEIGHTS {
-                    state.counters.uploaded_weight_bytes = state
-                        .counters
-                        .uploaded_weight_bytes
-                        .saturating_add(bytes.len() as u64);
-                }
-            }
+            state.write(slot, u64::from(span.offset), bytes)?;
             span
         };
         Ok(Arc::new(Allocation {
@@ -1330,17 +1858,7 @@ impl NativeExecutionDevice {
             // Keep one reservation and the queue lock for the complete operation.
             // A failed write retains the entire range under the existing poison
             // policy; no partially initialized tensor owner can escape.
-            for offset in (0..byte_len).step_by(F32_INIT_CHUNK_BYTES) {
-                let count = (byte_len - offset).min(F32_INIT_CHUNK_BYTES);
-                let result = state.transport.write(
-                    TENSORS,
-                    u64::from(span.offset) + offset as u64,
-                    &F32_INIT_ZEROES[..count],
-                );
-                state.observe(result)?;
-                state.counters.host_write_bytes =
-                    state.counters.host_write_bytes.saturating_add(count as u64);
-            }
+            state.fill_tensor(u64::from(span.offset), byte_len, 0.0)?;
             span
         };
         Ok(Arc::new(Allocation {
@@ -1409,6 +1927,20 @@ impl NativeExecutionDevice {
         ))
     }
 
+    fn read_region(
+        &self,
+        source: &F32TensorView,
+        len: usize,
+    ) -> Result<BufferRegion, ExecutionError> {
+        let (_, region) = self.tensor_region(source, "host-read tensor view")?;
+        if len != source.len() {
+            return Err(ExecutionError::Shape(
+                "native host read length does not match tensor view".into(),
+            ));
+        }
+        Ok(region)
+    }
+
     fn plan_image(&self, op: &VisionOp) -> Result<PlannedCommand, ExecutionError> {
         op.validate()?;
         let permitted = match self.profile() {
@@ -1430,7 +1962,9 @@ impl NativeExecutionDevice {
                 if overlaps(output, input) {
                     return Err(backend("native row copy requires disjoint views"));
                 }
-                Ok(PlannedCommand::Copy {
+                Ok(PlannedCommand::Pointwise {
+                    program: 18,
+                    parameter: 0.0, // HAG requires a nonempty dummy; copy never reads it.
                     output,
                     input,
                     allocations: [out.allocation.clone(), operand.allocation.clone()],
@@ -1443,10 +1977,11 @@ impl NativeExecutionDevice {
                         "scaled add requires disjoint views of at most 4096 elements",
                     ));
                 }
-                Ok(PlannedCommand::Add {
+                Ok(PlannedCommand::Pointwise {
+                    program: 3,
                     output,
                     input,
-                    scale: *scale,
+                    parameter: *scale,
                     allocations: [out.allocation.clone(), operand.allocation.clone()],
                 })
             }
@@ -1456,8 +1991,18 @@ impl NativeExecutionDevice {
                 if overlaps(output, input) || overlaps(output, params) || overlaps(input, params) {
                     return Err(backend("native LayerNorm requires disjoint views"));
                 }
-                Ok(PlannedCommand::LayerNorm {
-                    bindings: [input, params, output],
+                Ok(PlannedCommand::Direct {
+                    command: Some(NativeDispatch {
+                        program: if self.profile() == NativeExecutionProfile::Qwen3VlMultimodalProbe
+                        {
+                            15
+                        } else {
+                            1
+                        },
+                        scalars: [output.length / 4, 1],
+                        bindings: [input, params, output],
+                        groups: 1,
+                    }),
                     allocations: [
                         x.allocation.clone(),
                         ab.allocation.clone(),
@@ -1656,15 +2201,19 @@ impl NativeExecutionDevice {
                     "native HAG refuses overlapping RoPE coordinate/coefficient views at record time",
                 ));
             }
-            return Ok(PlannedCommand::Rope {
-                bindings: [cos_region, sin_region, x_region],
+            let flags = u32::from(*layout == RopeLayout::SplitHalf) | (u32::from(*inverse) << 1);
+            return Ok(PlannedCommand::Direct {
+                command: NativeDispatch::pointwise(
+                    6,
+                    [cos_region, sin_region, x_region],
+                    cos.len(),
+                    1 + flags,
+                )?,
                 allocations: [
                     Arc::clone(&cos_tensor.allocation),
                     Arc::clone(&sin_tensor.allocation),
                     Arc::clone(&x_tensor.allocation),
                 ],
-                pairs: cos.len() as u32,
-                flags: u32::from(*layout == RopeLayout::SplitHalf) | (u32::from(*inverse) << 1),
             });
         }
         if let Command::RmsNorm {
@@ -1751,10 +2300,13 @@ impl NativeExecutionDevice {
                         .into(),
                 ));
             }
-            return Ok(PlannedCommand::SigmoidGate {
-                output: out_region,
-                input: in_region,
-                gate: gate_region,
+            return Ok(PlannedCommand::Direct {
+                command: NativeDispatch::pointwise(
+                    16,
+                    [gate_region, in_region, out_region],
+                    input.len(),
+                    1,
+                )?,
                 allocations: [
                     Arc::clone(&out.allocation),
                     Arc::clone(&src.allocation),
@@ -1780,14 +2332,15 @@ impl NativeExecutionDevice {
                     "native HAG refuses overlapping SwiGLU gate/up views at record time",
                 ));
             }
-            return Ok(PlannedCommand::SwiGlu {
-                gate: gate_region,
-                up: up_region,
+            return Ok(PlannedCommand::Pointwise {
+                program: 2,
+                output: gate_region,
+                input: up_region,
                 allocations: [
                     Arc::clone(&gate_tensor.allocation),
                     Arc::clone(&up_tensor.allocation),
                 ],
-                limit: *limit,
+                parameter: *limit,
             });
         }
         let Command::Linear {
@@ -1801,14 +2354,22 @@ impl NativeExecutionDevice {
                 "native HAG does not implement this operation; no CPU fallback",
             ));
         };
-        let scale = match *mode {
+        self.plan_linear(output, input, weight, *mode)
+    }
+
+    // This is also the direct recording path. Validate all handles and
+    // physical extents here, without first cloning them into a Command.
+    fn plan_linear(
+        &self,
+        output: &F32TensorView,
+        input: &F32TensorView,
+        weight: &PreparedWeight,
+        mode: LinearMode,
+    ) -> Result<PlannedCommand, ExecutionError> {
+        Command::validate_linear(output, input, weight, mode)?;
+        let scale = match mode {
             LinearMode::Overwrite => None,
-            LinearMode::ScaledAdd { scale } if scale.is_finite() => Some(scale),
-            LinearMode::ScaledAdd { .. } => {
-                return Err(ExecutionError::Shape(
-                    "native scaled-add multiplier must be finite".into(),
-                ));
-            }
+            LinearMode::ScaledAdd { scale } => Some(scale),
         };
         let packed = self.validate_weight(
             weight.owner(),
@@ -1823,11 +2384,6 @@ impl NativeExecutionDevice {
         )?;
         let (input_tensor, input_region) = self.tensor_region(input, "linear input tensor")?;
         let (output_tensor, output_region) = self.tensor_region(output, "linear output tensor")?;
-        if input.len() != packed.cols || output.len() != packed.rows {
-            return Err(ExecutionError::Shape(
-                "native linear input/output lengths do not match packed weight".into(),
-            ));
-        }
         if overlaps(input_region, output_region) {
             return Err(backend(
                 "native HAG refuses overlapping linear input/output views at record time",
@@ -1870,6 +2426,340 @@ impl NativeExecutionDevice {
         }
     }
 
+    fn lower_request(&self, request: ExecutionRequest<'_>) -> Result<LoweredBatch, ExecutionError> {
+        match request {
+            ExecutionRequest::Commands(commands) => {
+                if let Some(owner) = commands.owner() {
+                    self.inner.owner.require(owner, "command list")?;
+                }
+                if commands.has_independent_rows() {
+                    if matches!(commands.commands().first(), Some(Command::RmsNorm { .. })) {
+                        return self
+                            .lower_rms_rows(commands.commands())
+                            .map(LoweredBatch::RmsRows);
+                    }
+                    return self.lower_rows(commands.len(), |i| self.plan(&commands.commands()[i]));
+                }
+                if let [command] = commands.commands() {
+                    let plan = {
+                        let _state = self.state()?;
+                        self.plan(command)?
+                    };
+                    return self.lower_single_plan(plan);
+                }
+                let mut plans = recording_vec(commands.len(), "native command plans")?;
+                {
+                    let _state = self.state()?;
+                    for command in commands.commands() {
+                        plans.push(self.plan(command)?);
+                    }
+                }
+                self.lower_plans(plans).map(LoweredBatch::Ordered)
+            }
+            ExecutionRequest::Linear {
+                output,
+                input,
+                weight,
+                mode,
+            } => {
+                let plan = {
+                    let _state = self.state()?;
+                    self.plan_linear(output, input, weight, mode)?
+                };
+                self.lower_single_plan(plan)
+            }
+            ExecutionRequest::IndependentLinearRows {
+                weight,
+                inputs,
+                outputs,
+            } => {
+                if inputs.len() != outputs.len() {
+                    return Err(incompatible("independent linear row count"));
+                }
+                self.lower_rows(inputs.len(), |i| {
+                    self.plan_linear(&outputs[i], &inputs[i], weight, LinearMode::Overwrite)
+                })
+            }
+        }
+    }
+
+    // Independent overwrites have no parameters, workspace or ordered
+    // lowering. Bound the temporary plan by the only admitted group sizes.
+    fn lower_rows(
+        &self,
+        count: usize,
+        plan: impl Fn(usize) -> Result<PlannedCommand, ExecutionError>,
+    ) -> Result<LoweredBatch, ExecutionError> {
+        // The caller's operands keep every planned allocation alive.
+        // Release the queue lock before assembling the immutable recording.
+        let state = self.state()?;
+        match count {
+            2 => {
+                let plans = [plan(0)?, plan(1)?];
+                drop(state);
+                self.pack_rows(&plans)
+            }
+            4 => {
+                let plans = [plan(0)?, plan(1)?, plan(2)?, plan(3)?];
+                drop(state);
+                self.pack_rows(&plans)
+            }
+            _ => Err(incompatible("independent linear row count")),
+        }
+    }
+
+    fn pack_rows(&self, plans: &[PlannedCommand]) -> Result<LoweredBatch, ExecutionError> {
+        validate_independent_rows(self.profile(), plans)?;
+        let PlannedCommand::Linear {
+            command: first,
+            allocations,
+            ..
+        } = &plans[0]
+        else {
+            return Err(incompatible("independent linear overwrite"));
+        };
+        let weight = &allocations[0];
+        let mut rows = [[first.bindings[1], first.bindings[2]]; 4];
+        let mut tensors: [Option<Arc<Allocation>>; 8] = Default::default();
+        let mut retained = 0;
+        for (row, plan) in rows.iter_mut().zip(plans) {
+            let PlannedCommand::Linear {
+                command,
+                allocations: [packed, input, output],
+                ..
+            } = plan
+            else {
+                return Err(incompatible("independent linear overwrite"));
+            };
+            if !Arc::ptr_eq(weight, packed) {
+                return Err(incompatible("independent linear weight owner"));
+            }
+            *row = [command.bindings[1], command.bindings[2]];
+            for allocation in [input, output] {
+                if !tensors[..retained]
+                    .iter()
+                    .flatten()
+                    .any(|other| Arc::ptr_eq(other, allocation))
+                {
+                    tensors[retained] = Some(Arc::clone(allocation));
+                    retained += 1;
+                }
+            }
+        }
+        Ok(LoweredBatch::Independent(NativeRowBatch {
+            program: first.program,
+            weight_region: first.bindings[0],
+            scalars: first.scalars,
+            groups: first.groups,
+            count: plans.len(),
+            rows,
+            weight: Arc::clone(weight),
+            _tensors: tensors,
+        }))
+    }
+
+    // As in RecordingResources, reserve scratch first and release the queue
+    // lock before any owner can drop on scalar or descriptor failure.
+    fn lower_with_scratch<const N: usize>(
+        &self,
+        allocations: [Arc<Allocation>; 3],
+        bytes: usize,
+        value: f32,
+        lower: impl FnOnce(BufferRegion, BufferRegion) -> Result<[NativeDispatch; N], ExecutionError>,
+    ) -> Result<NativeInlineBatch<N, 2>, ExecutionError> {
+        let scratch = self.allocate(AUXILIARY, &workspace_zeroes(bytes)?)?;
+        let scalar = self.allocate(AUXILIARY, &value.to_le_bytes())?;
+        let commands = lower(
+            Self::auxiliary_region(&scratch),
+            Self::auxiliary_region(&scalar),
+        )?;
+        Ok(NativeInlineBatch::new(
+            commands,
+            allocations,
+            [scratch, scalar],
+        ))
+    }
+
+    fn lower_single_plan(&self, plan: PlannedCommand) -> Result<LoweredBatch, ExecutionError> {
+        let (command, allocations) = match plan {
+            PlannedCommand::EmbeddingRow {
+                program,
+                weight,
+                output,
+                allocations: [packed, dst],
+                cols,
+                groups,
+            } => {
+                let dummy = self.allocate(AUXILIARY, &0_f32.to_le_bytes())?;
+                let bindings = [weight, Self::auxiliary_region(&dummy), output];
+                (
+                    NativeDispatch::embedding(program, bindings, cols, groups),
+                    [packed, dst, dummy],
+                )
+            }
+            PlannedCommand::Gelu {
+                output,
+                kind,
+                allocations: [dst],
+            } => {
+                // Even this unary operator needs two disjoint dummy SRDs.
+                let a = self.allocate(AUXILIARY, &0_f32.to_le_bytes())?;
+                let b = self.allocate(AUXILIARY, &1_f32.to_le_bytes())?;
+                let bindings = [
+                    Self::auxiliary_region(&a),
+                    Self::auxiliary_region(&b),
+                    output,
+                ];
+                (
+                    NativeDispatch::gelu(self.profile(), kind, bindings),
+                    [dst, a, b],
+                )
+            }
+            PlannedCommand::Attention {
+                output,
+                q,
+                k,
+                v,
+                config,
+                allocations,
+            } => {
+                return self
+                    .lower_attention([output, q, k, v], config, allocations)
+                    .map(LoweredBatch::Attention);
+            }
+            PlannedCommand::Linear {
+                command,
+                allocations,
+                scale: None,
+            }
+            | PlannedCommand::Direct {
+                command: Some(command),
+                allocations,
+            } => (command, allocations),
+            PlannedCommand::Linear {
+                command,
+                allocations,
+                scale: Some(scale),
+            } => {
+                return self
+                    .lower_with_scratch(
+                        allocations,
+                        command.bindings[2].length as usize,
+                        scale,
+                        |scratch, parameter| Ok(command.scaled_add(scratch, parameter)),
+                    )
+                    .map(LoweredBatch::Pair);
+            }
+            PlannedCommand::RmsNorm {
+                output,
+                input,
+                weight: Some((weight, owner)),
+                eps,
+                allocations: [src, dst],
+            } => {
+                let len = input.length as usize / 4;
+                let stages = |scratch, parameter| {
+                    Ok::<_, ExecutionError>([
+                        NativeDispatch::normalize(self.profile(), parameter, input, scratch)?,
+                        NativeDispatch::weight_slice(weight, scratch, output, 0)?,
+                    ])
+                };
+                if len <= kernels::MAX_ELEMENTS {
+                    return self
+                        .lower_with_scratch([src, dst, owner], input.length as usize, eps, stages)
+                        .map(LoweredBatch::Pair);
+                }
+                // The wider Qwen35 profile still needs just one extra
+                // pointwise slice. Never silently truncate a future profile.
+                if len > 2 * kernels::MAX_ELEMENTS {
+                    return Err(incompatible("native inline RMSNorm width"));
+                }
+                return self
+                    .lower_with_scratch(
+                        [src, dst, owner],
+                        input.length as usize,
+                        eps,
+                        |scratch, parameter| {
+                            let [norm, first] = stages(scratch, parameter)?;
+                            let tail = NativeDispatch::weight_slice(
+                                weight,
+                                scratch,
+                                output,
+                                kernels::MAX_ELEMENTS,
+                            )?;
+                            Ok([norm, first, tail])
+                        },
+                    )
+                    .map(LoweredBatch::Triple);
+            }
+            PlannedCommand::RmsNorm {
+                output,
+                input,
+                weight: None,
+                eps,
+                allocations: [src, dst],
+            } => {
+                let scalar = self.allocate(AUXILIARY, &eps.to_le_bytes())?;
+                let command = NativeDispatch::normalize(
+                    self.profile(),
+                    Self::auxiliary_region(&scalar),
+                    input,
+                    output,
+                )?;
+                (command, [src, dst, scalar])
+            }
+            PlannedCommand::Pointwise {
+                program,
+                output,
+                input,
+                parameter,
+                allocations: [dst, src],
+            } if output.length != 0 => {
+                // One immutable scalar, so there is nothing to intern. The
+                // planning lock has already been released before allocation.
+                let scalar = self.allocate(AUXILIARY, &parameter.to_le_bytes())?;
+                let command = NativeDispatch::pointwise(
+                    program,
+                    [Self::auxiliary_region(&scalar), input, output],
+                    output.length as usize / 4,
+                    1,
+                )?
+                .ok_or_else(|| incompatible("empty pointwise output"))?;
+                (command, [dst, src, scalar])
+            }
+            plan => return self.lower_plans([plan]).map(LoweredBatch::Ordered),
+        };
+        Ok(LoweredBatch::Single(NativeSingleBatch::new(
+            [command],
+            allocations,
+            [],
+        )))
+    }
+
+    // The planning lock is released before lowering or dropping any owners.
+    fn lower_plans(
+        &self,
+        plans: impl AsRef<[PlannedCommand]> + IntoIterator<Item = PlannedCommand>,
+    ) -> Result<NativeBatch, ExecutionError> {
+        let semantic_count = plans.as_ref().len();
+        let (mut resources, mut native) = RecordingResources::prepare(self, plans.as_ref())?;
+        let capacity = native.capacity();
+        for plan in plans {
+            self.lower(plan, &mut native, &mut resources)?;
+        }
+        debug_assert_eq!(
+            native.capacity(),
+            capacity,
+            "dispatch forecast was too small"
+        );
+        Ok(NativeBatch {
+            inner: Arc::clone(&self.inner),
+            semantic_count,
+            commands: native,
+            _retained: resources.retained,
+        })
+    }
+
     // No queue guard is held here: a failed allocation may drop newly created
     // Allocation owners, whose Drop must reacquire the mutex to reclaim spans.
     fn lower(
@@ -1882,61 +2772,30 @@ impl NativeExecutionDevice {
         // its workspace before reading it, and submit fences each dispatch before
         // the next operator may reuse that workspace. Parameters never overlap it.
         match plan {
-            PlannedCommand::Copy { output, input, .. } => {
-                // A single four-byte dummy descriptor is shared by all row copies
-                // in the batch. Only the shader touches the payload.
-                let dummy = resources.parameter(self, 0.)?;
-                commands.push(NativeDispatch {
-                    program: 18,
-                    bindings: [dummy, input, output],
-                    scalars: [output.length / 4, 1],
-                    groups: kernels::dispatch_groups(output.length as usize / 4)
-                        .map_err(backend)?,
-                });
-            }
-            PlannedCommand::Add {
+            PlannedCommand::Direct { command, .. } => commands.extend(command),
+            PlannedCommand::Pointwise {
+                program,
                 output,
                 input,
-                scale,
+                parameter,
                 ..
             } => {
-                let parameter = resources.parameter(self, scale)?;
-                commands.push(NativeDispatch {
-                    program: 3,
-                    bindings: [parameter, input, output],
-                    scalars: [output.length / 4, 1],
-                    groups: kernels::dispatch_groups(output.length as usize / 4)
-                        .map_err(backend)?,
-                });
-            }
-            PlannedCommand::LayerNorm { bindings, .. } => {
-                commands.push(NativeDispatch {
-                    program: if self.profile() == NativeExecutionProfile::Qwen3VlMultimodalProbe {
-                        15
-                    } else {
-                        1
-                    },
-                    scalars: [bindings[2].length / 4, 1],
-                    bindings,
-                    groups: 1,
-                });
+                if output.length != 0 {
+                    let scalar = resources.parameter(self, parameter)?;
+                    commands.extend(NativeDispatch::pointwise(
+                        program,
+                        [scalar, input, output],
+                        output.length as usize / 4,
+                        1,
+                    )?);
+                }
             }
             PlannedCommand::Gelu { output, kind, .. } => {
                 // HAG requires three disjoint, nonempty descriptors even for
                 // an in-place unary operator. The two dummies are never read.
                 let a = resources.parameter(self, 0.)?;
                 let b = resources.parameter(self, 1.)?;
-                commands.push(NativeDispatch {
-                    program: match (self.profile(), kind) {
-                        (NativeExecutionProfile::Qwen3VlMultimodalProbe, Gelu::Tanh) => 16,
-                        (NativeExecutionProfile::Qwen3VlMultimodalProbe, Gelu::Gaussian) => 17,
-                        (_, Gelu::Tanh) => 2,
-                        (_, Gelu::Gaussian) => 4,
-                    },
-                    bindings: [a, b, output],
-                    scalars: [output.length / 4, 1],
-                    groups: (output.length / 4).div_ceil(kernels::THREADS[0]),
-                });
+                commands.push(NativeDispatch::gelu(self.profile(), kind, [a, b, output]));
             }
             PlannedCommand::EmbeddingRow {
                 program,
@@ -1947,12 +2806,12 @@ impl NativeExecutionDevice {
                 ..
             } => {
                 let dummy = resources.parameter(self, 0.0)?;
-                commands.push(NativeDispatch {
+                commands.push(NativeDispatch::embedding(
                     program,
-                    bindings: [weight, dummy, output],
-                    scalars: [cols, 1],
+                    [weight, dummy, output],
+                    cols,
                     groups,
-                });
+                ));
             }
             PlannedCommand::Attention {
                 output,
@@ -1962,130 +2821,23 @@ impl NativeExecutionDevice {
                 config,
                 ..
             } => {
-                let end = config.query_start + config.n_query_positions;
                 let scale = resources.parameter(self, config.scale)?;
-                let workspace = resources.workspace_region(end * 12 + 4)?;
-                let stride = config.n_kv_heads * config.head_dim;
-                let group = config.n_heads / config.n_kv_heads;
-                let region = |base: BufferRegion, offset: usize, length: usize| BufferRegion {
-                    slot: base.slot,
-                    offset: base.offset + offset as u64,
-                    length: length as u32,
-                };
-                // Arena offsets are four-byte aligned. Padding keeps scores
-                // aligned to eight bytes; probabilities follow the maximum score
-                // extent, so they remain disjoint for every query in this command.
-                let scores_padding = ((workspace.offset + 7) & !7) - workspace.offset;
-                let probabilities_offset = scores_padding as usize + end * 8;
-                for query in 0..config.n_query_positions {
-                    let visible = config.query_start + query + 1;
-                    let scores_region = region(workspace, scores_padding as usize, visible * 8);
-                    let probabilities_region = region(workspace, probabilities_offset, visible * 4);
-                    let visible_groups = kernels::attention_dispatch_groups(visible)
-                        .map_err(|message| ExecutionError::Shape(message.into()))?;
-                    for head in 0..config.n_heads {
-                        let query_offset = (query * config.n_heads + head) * config.head_dim * 4;
-                        let cache_offset = (head / group) * config.head_dim * 4;
-                        // Stop at this head's final visible key, excluding future
-                        // cache positions even if their public allocation is larger.
-                        let cache_bytes = ((visible - 1) * stride + config.head_dim) * 4;
-                        commands.push(NativeDispatch {
-                            program: 7,
-                            bindings: [
-                                region(q, query_offset, config.head_dim * 4),
-                                region(k, cache_offset, cache_bytes),
-                                scores_region,
-                            ],
-                            scalars: [config.head_dim as u32, stride as u32],
-                            groups: visible_groups,
-                        });
-                        commands.push(NativeDispatch {
-                            program: 8,
-                            bindings: [scale, scores_region, probabilities_region],
-                            scalars: [visible as u32, 1],
-                            // One wave preserves the ordered max/sum passes,
-                            // then writes probabilities at lane + 64*k.
-                            groups: 1,
-                        });
-                        commands.push(NativeDispatch {
-                            program: 9,
-                            bindings: [
-                                probabilities_region,
-                                region(v, cache_offset, cache_bytes),
-                                region(output, query_offset, config.head_dim * 4),
-                            ],
-                            scalars: [visible as u32, stride as u32],
-                            groups: kernels::dispatch_groups(config.head_dim)
-                                .map_err(|message| ExecutionError::Shape(message.into()))?,
-                        });
-                    }
-                }
+                let workspace = resources.workspace_region(attention::workspace_bytes(&config)?)?;
+                AttentionDispatches::new([output, q, k, v], config, workspace, scale)?.visit(
+                    |command| {
+                        commands.push(command);
+                        Ok(())
+                    },
+                )?;
             }
-            PlannedCommand::Rope {
-                bindings,
-                pairs,
-                flags,
-                ..
-            } => {
-                if pairs != 0 {
-                    commands.push(NativeDispatch {
-                        program: 6,
-                        bindings,
-                        scalars: [pairs, 1 + flags],
-                        groups: kernels::dispatch_groups(pairs as usize)
-                            .map_err(|message| ExecutionError::Shape(message.into()))?,
-                    });
-                }
-            }
-            PlannedCommand::Linear {
-                mut command, scale, ..
-            } => {
+            PlannedCommand::Linear { command, scale, .. } => {
                 if let Some(scale) = scale {
                     let parameter = resources.parameter(self, scale)?;
-                    let output_region = command.bindings[2];
-                    let scratch = resources.workspace_region(output_region.length as usize)?;
-                    command.bindings[2] = scratch;
-                    let len = command.scalars[1];
-                    let groups = command.groups;
-                    commands.push(command);
-                    commands.push(NativeDispatch {
-                        program: 3,
-                        bindings: [parameter, scratch, output_region],
-                        scalars: [len, 1],
-                        groups,
-                    });
+                    let scratch =
+                        resources.workspace_region(command.bindings[2].length as usize)?;
+                    commands.extend(command.scaled_add(scratch, parameter));
                 } else {
                     commands.push(command);
-                }
-            }
-            PlannedCommand::SwiGlu {
-                gate, up, limit, ..
-            } => {
-                if gate.length != 0 {
-                    let parameter = resources.parameter(self, limit)?;
-                    commands.push(NativeDispatch {
-                        program: 2,
-                        bindings: [parameter, up, gate],
-                        scalars: [gate.length / 4, 1],
-                        groups: kernels::dispatch_groups(gate.length as usize / 4)
-                            .map_err(|message| ExecutionError::Shape(message.into()))?,
-                    });
-                }
-            }
-            PlannedCommand::SigmoidGate {
-                output,
-                input,
-                gate,
-                ..
-            } => {
-                if input.length != 0 {
-                    commands.push(NativeDispatch {
-                        program: 16,
-                        bindings: [gate, input, output],
-                        scalars: [input.length / 4, 1],
-                        groups: kernels::dispatch_groups(input.length as usize / 4)
-                            .map_err(|message| ExecutionError::Shape(message.into()))?,
-                    });
                 }
             }
             PlannedCommand::RmsNorm {
@@ -2096,42 +2848,33 @@ impl NativeExecutionDevice {
                 ..
             } => {
                 let parameter = resources.parameter(self, eps)?;
-                let scalars = [input.length / 4, 1];
-                let groups = self.inner.profile.wide_groups(input.length as usize / 4)?;
                 if let Some((weight_region, _)) = weight {
                     let scratch = resources.workspace_region(input.length as usize)?;
-                    commands.push(NativeDispatch {
-                        program: 4,
-                        bindings: [parameter, input, scratch],
-                        scalars,
-                        groups,
-                    });
+                    commands.push(NativeDispatch::normalize(
+                        self.profile(),
+                        parameter,
+                        input,
+                        scratch,
+                    )?);
                     // Normalization is one full-width reduction. Only the
                     // following pointwise multiply is sliced to the unchanged
                     // 4096-element shader limit; each slice has exact extents.
                     let len = input.length as usize / 4;
                     for first in (0..len).step_by(kernels::MAX_ELEMENTS) {
-                        let count = (len - first).min(kernels::MAX_ELEMENTS);
-                        let slice = |region: BufferRegion| BufferRegion {
-                            slot: region.slot,
-                            offset: region.offset + (first * 4) as u64,
-                            length: (count * 4) as u32,
-                        };
-                        commands.push(NativeDispatch {
-                            program: 5,
-                            bindings: [slice(weight_region), slice(scratch), slice(output)],
-                            scalars: [count as u32, 1],
-                            groups: kernels::dispatch_groups(count)
-                                .map_err(|message| ExecutionError::Shape(message.into()))?,
-                        });
+                        commands.push(NativeDispatch::weight_slice(
+                            weight_region,
+                            scratch,
+                            output,
+                            first,
+                        )?);
                     }
                 } else {
-                    commands.push(NativeDispatch {
-                        program: 4,
-                        bindings: [parameter, input, output],
-                        scalars,
-                        groups,
-                    });
+                    commands.push(NativeDispatch::normalize(
+                        self.profile(),
+                        parameter,
+                        input,
+                        output,
+                    )?);
                 }
             }
         }
@@ -2220,7 +2963,7 @@ impl ExecutionDevice for NativeExecutionDevice {
     }
 
     fn prepare_weight(&self, weight: &EncodedWeight) -> Result<PreparedWeight, ExecutionError> {
-        let packed = self.validate_weight(
+        self.validate_weight(
             weight.owner(),
             weight.payload(),
             (
@@ -2232,14 +2975,7 @@ impl ExecutionDevice for NativeExecutionDevice {
             "encoded weight",
         )?;
         let _state = self.state()?;
-        Ok(PreparedWeight::new(
-            self.inner.owner,
-            weight.kind(),
-            weight.rows(),
-            weight.cols(),
-            weight.byte_len(),
-            Arc::new(packed.clone()),
-        ))
+        Ok(weight.as_prepared())
     }
 
     fn allocate_f32(&self, len: usize) -> Result<F32Tensor, ExecutionError> {
@@ -2266,123 +3002,169 @@ impl ExecutionDevice for NativeExecutionDevice {
                 "native host write length does not match tensor view".into(),
             ));
         }
-        let mut bytes = zero_bytes(region.length as usize, "native host write staging")?;
-        for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
-            *chunk = value.to_le_bytes();
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: f32 consists of four initialized bytes with no padding.
+            // The shared byte view covers the same slice and the synchronous
+            // transport does not retain it. Native byte order matches HAG.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    values.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(values),
+                )
+            };
+            self.state()?.write(region.slot, region.offset, bytes)
         }
-        let mut state = self.state()?;
-        if !bytes.is_empty() {
-            let result = state.transport.write(region.slot, region.offset, &bytes);
-            state.observe(result)?;
-            state.counters.host_write_bytes = state
-                .counters
-                .host_write_bytes
-                .saturating_add(bytes.len() as u64);
+        #[cfg(target_endian = "big")]
+        {
+            with_transfer_staging(
+                region.length as usize,
+                "native host write staging",
+                |bytes| {
+                    for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+                        *chunk = value.to_le_bytes();
+                    }
+                    self.state()?.write(region.slot, region.offset, bytes)
+                },
+            )
         }
-        Ok(())
+    }
+
+    fn fill_f32(&self, destination: &F32TensorView, value: f32) -> Result<(), ExecutionError> {
+        let (_, region) = self.tensor_region(destination, "host-fill tensor view")?;
+        self.state()?
+            .fill_tensor(region.offset, region.length as usize, value)
     }
 
     fn read_f32(&self, source: &F32TensorView, values: &mut [f32]) -> Result<(), ExecutionError> {
-        let (_, region) = self.tensor_region(source, "host-read tensor view")?;
-        if values.len() != source.len() {
-            return Err(ExecutionError::Shape(
-                "native host read length does not match tensor view".into(),
-            ));
-        }
-        let mut bytes = zero_bytes(region.length as usize, "native host read staging")?;
-        let mut state = self.state()?;
-        if !bytes.is_empty() {
-            let result = state.transport.read(region.slot, region.offset, &mut bytes);
-            state.observe(result)?;
-            state.counters.host_read_bytes = state
-                .counters
-                .host_read_bytes
-                .saturating_add(bytes.len() as u64);
-        }
-        for (value, chunk) in values.iter_mut().zip(bytes.as_chunks::<4>().0) {
-            *value = f32::from_le_bytes(*chunk);
-        }
-        Ok(())
+        let region = self.read_region(source, values.len())?;
+        with_transfer_staging(
+            region.length as usize,
+            "native host read staging",
+            |bytes| {
+                self.state()?.read(region, bytes)?;
+                for (value, chunk) in values.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                    *value = f32::from_le_bytes(*chunk);
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[cfg(target_endian = "little")]
+    fn read_f32_scratch(
+        &self,
+        source: &F32TensorView,
+        scratch: &mut [f32],
+    ) -> Result<(), ExecutionError> {
+        let region = self.read_region(source, scratch.len())?;
+        let len = std::mem::size_of_val(scratch);
+        // SAFETY: the caller lends this entire initialized slice exclusively.
+        // f32 has no padding, and every bit pattern (including a partial
+        // transfer on error) is valid. The byte borrow ends with this read.
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast::<u8>(), len) };
+        self.state()?.read(region, bytes)
     }
 
     fn record(&self, commands: &CommandList) -> Result<RecordedBatch, ExecutionError> {
-        if let Some(owner) = commands.owner() {
-            self.inner.owner.require(owner, "command list")?;
-        }
-        let plans = {
-            let _state = self.state()?;
-            commands
-                .commands()
-                .iter()
-                .map(|command| self.plan(command))
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        let independent_rows = commands.has_independent_rows();
-        if independent_rows {
-            validate_independent_rows(self.profile(), &plans)?;
-        }
-        let mut resources = RecordingResources::new(self, &plans)?;
-        let mut native = Vec::new();
-        for plan in plans {
-            self.lower(plan, &mut native, &mut resources)?;
-        }
-        Ok(RecordedBatch::new(
-            self.inner.owner,
-            commands.len(),
-            Arc::new(NativeBatch {
-                inner: Arc::clone(&self.inner),
-                semantic_count: commands.len(),
-                independent_rows,
-                commands: native,
-                _retained: resources.retained,
-            }),
-        ))
+        Ok(self
+            .lower_request(ExecutionRequest::Commands(commands))?
+            .into_recorded(self.inner.owner))
+    }
+
+    fn record_linear(
+        &self,
+        output: &F32TensorView,
+        input: &F32TensorView,
+        weight: &PreparedWeight,
+        mode: LinearMode,
+    ) -> Result<RecordedBatch, ExecutionError> {
+        Ok(self
+            .lower_request(ExecutionRequest::Linear {
+                output,
+                input,
+                weight,
+                mode,
+            })?
+            .into_recorded(self.inner.owner))
+    }
+
+    fn record_independent_linear_rows(
+        &self,
+        weight: &PreparedWeight,
+        inputs: &[F32TensorView],
+        outputs: &[F32TensorView],
+    ) -> Result<RecordedBatch, ExecutionError> {
+        Ok(self
+            .lower_request(ExecutionRequest::IndependentLinearRows {
+                weight,
+                inputs,
+                outputs,
+            })?
+            .into_recorded(self.inner.owner))
+    }
+
+    fn execute_once(
+        &self,
+        request: ExecutionRequest<'_>,
+        before_submit: &mut dyn FnMut() -> Result<(), ExecutionError>,
+    ) -> Result<(), ExecutionError> {
+        let batch = self.lower_request(request)?;
+        before_submit()?;
+        // The callback can itself use or poison the device. Recheck readiness,
+        // and release the lock before dropping any retained arena allocations.
+        let mut state = self.state()?;
+        state.submit_dispatches(batch.dispatches())
     }
 
     fn submit(&self, batch: &RecordedBatch) -> Result<Submission, ExecutionError> {
         self.inner.owner.require(batch.owner(), "recorded batch")?;
-        let native = batch
-            .payload::<NativeBatch>()
-            .ok_or_else(|| incompatible("recorded batch"))?;
-        if !Arc::ptr_eq(&self.inner, &native.inner) || native.semantic_count != batch.len() {
+        let native = BatchView::recorded(batch)?;
+        if !Arc::ptr_eq(&self.inner, native.inner) {
             return Err(incompatible("recorded batch"));
         }
-        {
-            let mut state = self.state()?;
-            if native.independent_rows {
-                state.dispatch_independent_rows(&native.commands)?;
-            } else {
-                for command in &native.commands {
-                    state.counters.dispatch_attempts =
-                        state.counters.dispatch_attempts.saturating_add(1);
-                    let result = state.transport.dispatch(
-                        command.program,
-                        command.bindings,
-                        command.scalars,
-                        command.groups,
-                    );
-                    state.observe(result)?;
-                    state.counters.dispatch_count = state.counters.dispatch_count.saturating_add(1);
-                }
-            }
-            state.counters.logical_submissions =
-                state.counters.logical_submissions.saturating_add(1);
-        }
-        Ok(Submission::new(
-            self.inner.owner,
-            Arc::new(CompletedSubmission {
-                inner: Arc::clone(&self.inner),
-                _batch: batch.clone(),
-            }),
-        ))
+        self.state()?.submit_dispatches(native.dispatches)?;
+        Ok(batch.completed_submission())
     }
 
     fn wait(&self, submission: &Submission) -> Result<(), ExecutionError> {
         self.inner.owner.require(submission.owner(), "submission")?;
-        let completed = submission
-            .payload::<CompletedSubmission>()
+        let inner = submission
+            .payload::<NativeSingleBatch>()
+            .map(|single| &single.first.inner)
+            .or_else(|| {
+                submission
+                    .payload::<NativePairBatch>()
+                    .map(|pair| &pair.first.inner)
+            })
+            .or_else(|| {
+                submission
+                    .payload::<NativeAttentionBatch>()
+                    .map(NativeAttentionBatch::inner)
+            })
+            .or_else(|| {
+                submission
+                    .payload::<NativeTripleBatch>()
+                    .map(|triple| &triple.first.inner)
+            })
+            .or_else(|| {
+                submission
+                    .payload::<NativeRowBatch>()
+                    .map(|rows| &rows.weight.inner)
+            })
+            .or_else(|| {
+                submission
+                    .payload::<NativeRmsRows>()
+                    .map(NativeRmsRows::inner)
+            })
+            .or_else(|| {
+                submission
+                    .payload::<NativeBatch>()
+                    .map(|batch| &batch.inner)
+            })
             .ok_or_else(|| incompatible("submission"))?;
-        if !Arc::ptr_eq(&self.inner, &completed.inner) {
+        if !Arc::ptr_eq(&self.inner, inner) {
             return Err(incompatible("submission"));
         }
         // submit already waited every native fence. Repeated waits replay this known
@@ -2405,6 +3187,23 @@ mod native_vision_tests;
 #[cfg(test)]
 mod profile_tests {
     use super::*;
+
+    #[test]
+    fn cached_profile_charge_matches_the_actual_shader_library() {
+        for profile in [
+            NativeExecutionProfile::DenseQwen3,
+            NativeExecutionProfile::Qwen35Probe,
+            NativeExecutionProfile::Qwen3VlProbe,
+            NativeExecutionProfile::Qwen3VlVisionProbe,
+            NativeExecutionProfile::Qwen3VlMultimodalProbe,
+        ] {
+            let programs = profile.programs();
+            let references: Vec<_> = programs.iter().map(Vec::as_slice).collect();
+            let expected = shader_library_bytes(&references).unwrap();
+            assert_eq!(profile.shader_bytes().unwrap(), expected);
+            assert_eq!(profile.shader_bytes().unwrap(), expected);
+        }
+    }
 
     #[test]
     fn finite_profile_metadata_uses_real_library_without_opening_a_device() {
@@ -2669,8 +3468,7 @@ mod profile_tests {
                 )
                 .unwrap();
                 let recorded = device.record(&list).unwrap();
-                let batch = recorded.payload::<NativeBatch>().unwrap();
-                assert_eq!(batch.commands.len(), 1);
+                let batch = recorded.payload::<NativeSingleBatch>().unwrap();
                 let command = &batch.commands[0];
                 assert_eq!(command.program, program);
                 assert_eq!(command.scalars, [cols as u32, rows as u32]);
@@ -2721,7 +3519,7 @@ mod profile_tests {
             let before = device.stats().unwrap();
             if kind == 12 {
                 let recorded = device.record(&list).unwrap();
-                let batch = recorded.payload::<NativeBatch>().unwrap();
+                let batch = recorded.payload::<NativeSingleBatch>().unwrap();
                 assert_eq!(batch.commands.len(), 1);
                 let command = &batch.commands[0];
                 assert_eq!(command.program, 10);
@@ -2755,6 +3553,9 @@ mod profile_tests {
         .unwrap();
         let before = device.stats().unwrap();
         assert!(device.record(&list).is_err());
+        assert!(device
+            .execute_once(ExecutionRequest::Commands(&list), &mut || unreachable!())
+            .is_err());
         assert_eq!(device.stats().unwrap(), before);
 
         // The rejected gate must leave the VL finite-status shader usable.
@@ -2899,7 +3700,7 @@ mod profile_tests {
             )
             .unwrap();
             let recorded = device.record(&list).unwrap();
-            let native = recorded.payload::<NativeBatch>().unwrap();
+            let native = recorded.payload::<NativePairBatch>().unwrap();
             assert_eq!(native.commands.len(), 2);
             assert_eq!(native.commands[0].program, program);
             assert_eq!(native.commands[0].scalars, [17408, 3]);
@@ -2929,7 +3730,7 @@ mod profile_tests {
             let mut list = CommandList::new();
             list.embedding_row(&output.full_view(), &weight, 2).unwrap();
             let recorded = device.record(&list).unwrap();
-            let native = recorded.payload::<NativeBatch>().unwrap();
+            let native = recorded.payload::<NativeSingleBatch>().unwrap();
             assert_eq!(native.commands.len(), 1);
             let command = &native.commands[0];
             assert_eq!(command.program, program);
@@ -2975,18 +3776,31 @@ mod profile_tests {
                 )
                 .unwrap();
                 let recorded = device.record(&list).unwrap();
-                let native = recorded.payload::<NativeBatch>().unwrap();
+                let Dispatches::Ordered(commands) =
+                    BatchView::recorded(&recorded).unwrap().dispatches
+                else {
+                    panic!("expected ordered RMSNorm");
+                };
+                assert_eq!(recorded.payload::<NativeSingleBatch>().is_some(), !weighted);
                 assert_eq!(
-                    native.commands.len(),
+                    recorded.payload::<NativePairBatch>().is_some(),
+                    weighted && len <= 4096
+                );
+                assert_eq!(
+                    recorded.payload::<NativeTripleBatch>().is_some(),
+                    weighted && len > 4096
+                );
+                assert_eq!(
+                    commands.len(),
                     1 + if weighted { len.div_ceil(4096) } else { 0 }
                 );
-                let norm = &native.commands[0];
+                let norm = &commands[0];
                 assert_eq!(norm.program, 4);
                 assert_eq!(norm.scalars, [len as u32, 1]);
                 assert_eq!(norm.groups, len.div_ceil(64) as u32);
                 assert_eq!(norm.bindings[1].length, len as u32 * 4);
                 assert_eq!(norm.bindings[2].length, len as u32 * 4);
-                for (slice, command) in native.commands[1..].iter().enumerate() {
+                for (slice, command) in commands[1..].iter().enumerate() {
                     let first = slice * 4096;
                     let count = (len - first).min(4096);
                     assert_eq!(command.program, 5);

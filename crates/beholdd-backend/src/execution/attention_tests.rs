@@ -387,7 +387,11 @@ fn invalid_attention_append_preserves_owner_commands_and_storage() {
                 )
                 .unwrap();
         }
-        let state = (commands.owner, commands.len(), commands.commands.capacity());
+        let state = |list: &CommandList| {
+            assert!(matches!(list.commands, CommandStorage::Inline(_)));
+            (list.owner, list.len())
+        };
+        let before = state(&commands);
         for cfg in invalid {
             assert!(commands
                 .incremental_causal_attention(
@@ -398,10 +402,7 @@ fn invalid_attention_append_preserves_owner_commands_and_storage() {
                     cfg
                 )
                 .is_err());
-            assert_eq!(
-                (commands.owner, commands.len(), commands.commands.capacity()),
-                state
-            );
+            assert_eq!(state(&commands), before);
         }
         let views = [
             output.full_view(),
@@ -415,10 +416,7 @@ fn invalid_attention_append_preserves_owner_commands_and_storage() {
             assert!(commands
                 .incremental_causal_attention(&bad[0], &bad[1], &bad[2], &bad[3], valid)
                 .is_err());
-            assert_eq!(
-                (commands.owner, commands.len(), commands.commands.capacity()),
-                state
-            );
+            assert_eq!(state(&commands), before);
         }
     }
     assert_bits(&read(&device, &output.full_view()), &[91.0, 92.0]);
@@ -488,13 +486,16 @@ fn attention_checks_each_owner_and_rejects_forged_metadata_before_recording() {
             commands
                 .incremental_causal_attention(&good[0], &good[1], &good[2], &good[3], config())
                 .unwrap();
-            commands.commands.push(Command::IncrementalCausalAttention {
-                output: views[0].clone(),
-                q: views[1].clone(),
-                k_cache: views[2].clone(),
-                v_cache: views[3].clone(),
-                config: config(),
-            });
+            commands
+                .commands
+                .try_push(Command::IncrementalCausalAttention {
+                    output: views[0].clone(),
+                    q: views[1].clone(),
+                    k_cache: views[2].clone(),
+                    v_cache: views[3].clone(),
+                    config: config(),
+                })
+                .unwrap();
             assert!(
                 device.record(&commands).is_err(),
                 "accepted operand {index}, corruption {corruption}"
@@ -509,9 +510,12 @@ fn attention_checks_each_owner_and_rejects_forged_metadata_before_recording() {
     commands
         .incremental_causal_attention(&good[0], &good[1], &good[2], &good[3], config())
         .unwrap();
-    if let Command::IncrementalCausalAttention { config, .. } = &mut commands.commands[0] {
-        config.scale = f32::NAN;
-    }
+    let CommandStorage::Inline(Some(Command::IncrementalCausalAttention { config, .. })) =
+        &mut commands.commands
+    else {
+        panic!("expected a single attention command");
+    };
+    config.scale = f32::NAN;
     assert!(device.record(&commands).is_err());
     assert!(other.record(&commands).is_err());
 }

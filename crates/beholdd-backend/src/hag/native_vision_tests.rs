@@ -9,8 +9,15 @@ fn region(device: &NativeExecutionDevice, view: &F32TensorView) -> BufferRegion 
 }
 
 fn native(batch: &RecordedBatch) -> &[NativeDispatch] {
-    let result = batch.payload::<NativeBatch>().unwrap();
-    for op in &result.commands {
+    let Dispatches::Ordered(commands) = BatchView::recorded(batch).unwrap().dispatches else {
+        panic!("expected an ordered vision recording")
+    };
+    assert_disjoint(commands);
+    commands
+}
+
+fn assert_disjoint(commands: &[NativeDispatch]) {
+    for op in commands {
         for i in 0..3 {
             assert!(op.bindings[i].length > 0);
             for j in 0..i {
@@ -18,7 +25,6 @@ fn native(batch: &RecordedBatch) -> &[NativeDispatch] {
             }
         }
     }
-    &result.commands
 }
 
 fn refused(device: &NativeExecutionDevice, list: &CommandList) {
@@ -112,6 +118,44 @@ fn isolated_program_ids_and_f16_admission_leave_text_profiles_unchanged() {
 }
 
 #[test]
+fn standalone_gelu_retains_both_dummy_descriptors_and_the_exact_output_view() {
+    for (profile, tanh, gaussian) in [(VISION, 2, 4), (MULTIMODAL, 16, 17)] {
+        let device = recorder(profile);
+        for (kind, program) in [(Gelu::Tanh, tanh), (Gelu::Gaussian, gaussian)] {
+            let storage = device.allocate_f32(67).unwrap();
+            let dst = storage.view(1, 65).unwrap();
+            let mut list = CommandList::new();
+            list.gelu(&dst, kind).unwrap();
+            let before = device.stats().unwrap();
+            let batch = device.record(&list).unwrap();
+            assert!(batch.payload::<NativeSingleBatch>().is_some());
+            let [op] = native(&batch) else {
+                panic!("expected one GELU dispatch")
+            };
+            assert_eq!((op.program, op.scalars, op.groups), (program, [65, 1], 2));
+            let [zero, one, output] = op.bindings;
+            assert_eq!((zero.slot, zero.offset, zero.length), (AUXILIARY, 0, 4));
+            assert_eq!((one.slot, one.offset, one.length), (AUXILIARY, 4, 4));
+            assert_eq!(output, region(&device, &dst));
+            drop((list, dst, storage));
+            let live = device.stats().unwrap();
+            assert_eq!(live.host_write_bytes - before.host_write_bytes, 8);
+            assert_eq!(
+                (live.tensor_live_bytes, live.auxiliary_live_bytes),
+                (67 * 4, 8)
+            );
+            assert_eq!((live.host_read_bytes, live.dispatch_attempts), (0, 0));
+            drop(batch);
+            let retired = device.stats().unwrap();
+            assert_eq!(
+                (retired.tensor_live_bytes, retired.auxiliary_live_bytes),
+                (0, 0)
+            );
+        }
+    }
+}
+
+#[test]
 fn full_affine_row_unary_dummies_and_partial_wave_dispatches_are_disjoint() {
     let device = recorder(VISION);
     let n = 4608;
@@ -187,7 +231,9 @@ fn every_image_head_sees_all_frame_rows_without_padding_or_neighbor_heads() {
         let mut list = CommandList::new();
         list.image_attention(&dst, &q, &k, &v, heads).unwrap();
         let batch = device.record(&list).unwrap();
-        let ops = native(&batch);
+        assert!(batch.payload::<NativeAttentionBatch>().is_some());
+        let ops = attention_commands(&batch);
+        assert_disjoint(&ops);
         assert_eq!(ops.len(), 3 * heads);
         for (head, sequence) in ops.chunks_exact(3).enumerate() {
             let [score, softmax, value] = sequence else {

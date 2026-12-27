@@ -18,6 +18,7 @@ const DUMMY_OFFSET: u32 = 4;
 const STATUS_OFFSET: u32 = 16;
 const STATUS_WORDS: usize = 64;
 const STATUS_BYTES: u32 = 256;
+const _: () = assert!(STATUS_BYTES as usize <= INLINE_TRANSFER_BYTES);
 const GUARDS: [u32; 4] = [0, 8, 12, 272];
 static PENDING_STATUSES: [f32; STATUS_WORDS] = [f32::from_bits(0xffff_ffff); STATUS_WORDS];
 
@@ -107,16 +108,16 @@ impl NativeFiniteCheck {
         self.stats
     }
 
-    /// No input or packet ownership escapes this method; the recording retains
-    /// both allocations until the fence and status read have completed.
-    fn record(&self, input: &F32TensorView) -> Result<RecordedBatch, ExecutionError> {
+    /// Validate both regions before any status I/O. This descriptor is only
+    /// used synchronously while the checker and input are borrowed.
+    fn command(&self, input: &F32TensorView) -> Result<NativeDispatch, ExecutionError> {
         require(
             (1..=NATIVE_FINITE_MAX_ELEMENTS).contains(&input.len()),
             "native finite input must contain 1..=65536 elements",
         )?;
-        let (source, source_region) = self.device.tensor_region(input, "finite-check input")?;
+        let (_, source_region) = self.device.tensor_region(input, "finite-check input")?;
         let packet_view = self.packet.full_view();
-        let (packet, packet_region) = self
+        let (_, packet_region) = self
             .device
             .tensor_region(&packet_view, "finite-check private packet")?;
         let dummy = BufferRegion {
@@ -135,29 +136,12 @@ impl NativeFiniteCheck {
             !overlaps(source_region, packet_region),
             "finite-check input must not overlap the private packet",
         )?;
-        let mut commands = Vec::new();
-        commands.try_reserve_exact(1).map_err(backend)?;
-        commands.push(NativeDispatch {
+        Ok(NativeDispatch {
             program: self.program,
             bindings: [source_region, dummy, status],
             scalars: [input.len() as u32, 1],
             groups: 1,
-        });
-        let mut retained = Vec::new();
-        retained.try_reserve_exact(2).map_err(backend)?;
-        retained.push(Arc::clone(&source.allocation));
-        retained.push(Arc::clone(&packet.allocation));
-        Ok(RecordedBatch::new(
-            self.device.inner.owner,
-            1,
-            Arc::new(NativeBatch {
-                inner: Arc::clone(&self.device.inner),
-                semantic_count: 1,
-                independent_rows: false,
-                commands,
-                _retained: retained,
-            }),
-        ))
+        })
     }
 
     /// Checks only the supplied view. Success does not describe any other tensor
@@ -175,7 +159,7 @@ impl NativeFiniteCheck {
         control: &mut dyn FnMut() -> Result<(), ExecutionError>,
     ) -> Result<(), ExecutionError> {
         drop(self.device.state()?);
-        let batch = self.record(input)?;
+        let command = self.command(input)?;
         let pending = self
             .stats
             .pending_writes
@@ -207,12 +191,15 @@ impl NativeFiniteCheck {
         self.stats.pending_writes = pending;
         self.stats.pending_write_bytes = pending_bytes;
         control()?;
-        let completion = self.device.submit(&batch)?;
-        self.device.wait(&completion)?;
+        // Submission waits for the native fence. The input view and checker
+        // own both ranges through readback; no replayable batch is needed.
+        self.device
+            .state()?
+            .submit_dispatches(Dispatches::Ordered(std::slice::from_ref(&command)))?;
         control()?;
         let mut words = [0.0_f32; STATUS_WORDS];
         control()?;
-        self.device.read_f32(&status, &mut words)?;
+        self.device.read_f32_scratch(&status, &mut words)?;
         self.stats.status_reads = reads;
         self.stats.status_read_bytes = bytes;
         for (lane, word) in words.into_iter().enumerate() {
@@ -225,10 +212,6 @@ impl NativeFiniteCheck {
         }
         control()?;
         self.stats.accepted_checks = accepted;
-        // Explicit retirement here documents that wait alone does not release
-        // the retained input/private allocation. Error paths use the same RAII.
-        drop(completion);
-        drop(batch);
         Ok(())
     }
 
@@ -471,7 +454,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_layout_status_only_io_and_retained_lifetime() {
+    fn exact_layout_status_only_io_and_borrowed_lifetime() {
         let (device, evidence) = mock(NativeExecutionProfile::Qwen35Probe, 512 * 1024);
         let prefix = device.allocate_f32(3).unwrap();
         let input = device.allocate_f32(NATIVE_FINITE_MAX_ELEMENTS + 2).unwrap();
@@ -514,18 +497,27 @@ mod tests {
         assert_eq!(owner.stats().status_read_bytes, 1280);
         assert_eq!(owner.stats().pending_writes, 5);
         assert_eq!(owner.stats().pending_write_bytes, 1280);
-        let batch = owner.record(&input.view(1, 65).unwrap()).unwrap();
-        assert_eq!(batch.payload::<NativeBatch>().unwrap()._retained.len(), 2);
+        let view = input.view(1, 65).unwrap();
+        let source = Arc::downgrade(&input.payload::<NativeTensor>().unwrap().allocation);
+        let packet = Arc::downgrade(&owner.packet.payload::<NativeTensor>().unwrap().allocation);
         drop(input);
-        drop(owner);
         drop(prefix);
-        let retained = ((NATIVE_FINITE_MAX_ELEMENTS + 2) * 4) as u64 + 276;
-        assert_eq!(device.stats().unwrap().tensor_live_bytes, retained);
-        let completion = device.submit(&batch).unwrap();
-        drop(batch);
-        assert_eq!(device.stats().unwrap().tensor_live_bytes, retained);
-        device.wait(&completion).unwrap();
-        drop(completion);
+        let mut polls = 0;
+        owner
+            .check_controlled(&view, &mut || {
+                polls += 1;
+                assert!(device.inner.state.try_lock().is_ok());
+                assert_eq!(source.strong_count(), 1);
+                assert_eq!(packet.strong_count(), 1);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(polls, 5);
+        drop(view);
+        assert_eq!(source.strong_count(), 0);
+        assert_eq!(device.stats().unwrap().tensor_live_bytes, 276);
+        drop(owner);
+        assert_eq!(packet.strong_count(), 0);
         assert_eq!(device.stats().unwrap().tensor_live_bytes, 0);
         drop(device);
         assert_eq!(evidence.lock().unwrap().drops, 1);
@@ -604,6 +596,10 @@ mod tests {
                 before.dispatch_count + u64::from(stop > 2)
             );
             assert_eq!(
+                after.logical_submissions,
+                before.logical_submissions + u64::from(stop > 2)
+            );
+            assert_eq!(
                 after.host_read_bytes,
                 before.host_read_bytes + if stop == 5 { 256 } else { 0 }
             );
@@ -643,6 +639,9 @@ mod tests {
             assert!(owner.check(&input.full_view()).is_err());
             assert!(device.stats().unwrap().poisoned);
             let before = device.stats().unwrap();
+            assert_eq!(before.dispatch_attempts, u64::from(failure != 2));
+            assert_eq!(before.dispatch_count, u64::from(failure == 1));
+            assert_eq!(before.logical_submissions, before.dispatch_count);
             assert!(owner.check(&input.full_view()).is_err());
             assert!(owner.diagnostic_read_guards().is_err());
             assert_eq!(device.stats().unwrap(), before);
