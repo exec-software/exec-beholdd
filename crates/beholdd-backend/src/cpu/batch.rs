@@ -8,6 +8,7 @@ type Decoder = fn(&[u8], &mut [f32]);
 
 fn decoder(kind: GgmlType) -> Option<(usize, Decoder)> {
     match kind.0 {
+        8 => Some((kquant::q8_0::BYTES, kquant::q8_0::dequant)),
         12 => Some((kquant::q4_k::BYTES, kquant::q4_k::dequant)),
         13 => Some((kquant::q5_k::BYTES, kquant::q5_k::dequant)),
         14 => Some((kquant::q6_k::BYTES, kquant::q6_k::dequant)),
@@ -26,7 +27,7 @@ pub(super) fn width(kind: GgmlType) -> usize {
 
 impl Cpu {
     /// Extra reduction sums across all workers, in addition to the one decoded
-    /// 256-element block per worker already included in MATVEC_SCRATCH_BYTES.
+    /// block (at most 256 elements) per worker included in MATVEC_SCRATCH_BYTES.
     pub const BATCH_ACCUMULATOR_BYTES: u64 =
         (Self::MAX_WORKER_THREADS * MAX_MATVEC_BATCH * std::mem::size_of::<f32>()) as u64;
 
@@ -69,6 +70,12 @@ fn project<const N: usize>(
     decode: Decoder,
     workers: usize,
 ) {
+    // Select once per projection so the block loop keeps fixed-size arrays
+    // even for Q8_0 rows that are not a multiple of a K-quant super-block.
+    let project_rows = match w.kind.0 {
+        8 => project_rows::<N, { kquant::q8_0::ELEMS }>,
+        _ => project_rows::<N, { kquant::QK_K }>,
+    };
     let row_bytes = w.bytes.len() / w.rows;
     let inputs: [&[f32]; N] = std::array::from_fn(|p| &x[p * w.cols..(p + 1) * w.cols]);
     let mut outputs = y.chunks_exact_mut(w.rows);
@@ -96,7 +103,7 @@ fn project<const N: usize>(
     });
 }
 
-fn project_rows<const N: usize>(
+fn project_rows<const N: usize, const BLOCK: usize>(
     mut output: [&mut [f32]; N],
     input: [&[f32]; N],
     packed: &[u8],
@@ -104,7 +111,6 @@ fn project_rows<const N: usize>(
     stride: usize,
     decode: Decoder,
 ) {
-    const BLOCK: usize = kquant::QK_K;
     let mut block = [0.0; BLOCK];
     for (row, bytes) in packed.chunks_exact(row_bytes).enumerate() {
         let mut sums = [0.0_f32; N];
@@ -135,21 +141,22 @@ mod tests {
     #[test]
     fn packed_tiles_match_independent_matvecs_bit_for_bit() {
         let cpu = Cpu::new();
-        let (rows, cols) = (11, 3 * kquant::QK_K);
-        let x: Vec<_> = (0..MAX_MATVEC_BATCH * cols)
-            .map(|i| ((i * 251 % 317) as f32 - 130.0) / 237.0)
-            .collect();
-        for id in [12, 13, 14, 23] {
+        let rows = 11;
+        for (id, blocks) in [(8, 1), (8, 3), (8, 9), (12, 3), (13, 3), (14, 3), (23, 3)] {
             let kind = GgmlType(id);
             assert_eq!(cpu.matvec_batch_width(kind), MAX_MATVEC_BATCH);
-            let (_, stride) = kquant::block_geometry(id).unwrap();
-            let mut bytes: Vec<_> = (0..rows * 3 * stride)
+            let (elements, stride) = kquant::block_geometry(id).unwrap();
+            let cols = blocks * elements;
+            let x: Vec<_> = (0..MAX_MATVEC_BATCH * cols)
+                .map(|i| ((i * 251 % 317) as f32 - 130.0) / 237.0)
+                .collect();
+            let mut bytes: Vec<_> = (0..rows * blocks * stride)
                 .map(|i| (i * 37 + i / 71) as u8)
                 .collect();
             for block in bytes.chunks_exact_mut(stride) {
                 match id {
                     14 => block[stride - 2..].copy_from_slice(&[1, 0x22]),
-                    23 => block[..2].copy_from_slice(&[3, 0x2d]),
+                    8 | 23 => block[..2].copy_from_slice(&[3, 0x2d]),
                     _ => block[..4].copy_from_slice(&[3, 0x2d, 2, 0x23]),
                 }
             }
@@ -225,6 +232,28 @@ mod tests {
             (w, 9, 9 * 256, 9),
             (w, 2, 511, 2),
             (w, 2, 512, 3),
+            (
+                Weight {
+                    bytes: &bytes[..kquant::q8_0::BYTES - 1],
+                    kind: GgmlType(8),
+                    rows: 1,
+                    cols: 32,
+                },
+                2,
+                64,
+                2,
+            ),
+            (
+                Weight {
+                    bytes: &bytes[..kquant::q8_0::BYTES],
+                    kind: GgmlType(8),
+                    rows: 2,
+                    cols: 16,
+                },
+                2,
+                32,
+                4,
+            ),
             (
                 Weight {
                     bytes: &bytes[1..],

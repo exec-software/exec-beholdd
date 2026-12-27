@@ -4,7 +4,7 @@
 //! marks to letter runs. Phi-4 Mini uses the ordered GPT-4o case and mark rules.
 //!
 //! Token pieces are bytes, not independently valid UTF-8 strings. In particular, one
-//! Unicode scalar may be split across several tokens. Use [`Qwen2Tokenizer::decode_bytes`]
+//! Unicode scalar may be split across several tokens. Use [`Qwen2Tokenizer::append_token_bytes`]
 //! while streaming, and validate UTF-8 only after complete pieces have been joined.
 
 mod gpt4o;
@@ -47,6 +47,12 @@ struct SpecialToken {
     kind: TokenKind,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Merge {
+    rank: u32,
+    result: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreTokenizer {
     Qwen2,
@@ -69,8 +75,11 @@ enum PreTokenizer {
 pub struct Qwen2Tokenizer {
     pretokenizer: PreTokenizer,
     tokens: Vec<Token>,
-    token_to_id: HashMap<String, u32>,
-    merge_ranks: HashMap<(u32, u32), usize>,
+    // Only Pixtral looks up whole pretokens at runtime. All other profiles
+    // need just the single-byte alphabet and prevalidated pair transitions.
+    whole_tokens: HashMap<String, u32>,
+    byte_ids: Box<[Option<u32>; 256]>,
+    merges: HashMap<(u32, u32), Merge>,
     specials: Vec<SpecialToken>,
     bos_token_id: Option<u32>,
     eos_token_id: u32,
@@ -122,7 +131,10 @@ impl Qwen2Tokenizer {
         tokens
             .try_reserve_exact(token_values.len())
             .map_err(|error| anyhow!("cannot allocate tokenizer vocabulary: {error}"))?;
-        let mut token_to_id = HashMap::new();
+        // Borrow metadata during validation; the index is not part of the
+        // ordinary resident tokenizer. Phi's extra spelling lives as long as it.
+        let mut phi_spelling = String::new();
+        let mut token_to_id: HashMap<&str, u32> = HashMap::new();
         token_to_id
             .try_reserve(token_values.len())
             .map_err(|error| anyhow!("cannot allocate tokenizer token index: {error}"))?;
@@ -150,7 +162,7 @@ impl Qwen2Tokenizer {
                 _ => bail!("unsupported GGUF token type {token_type} at ID {id}"),
             };
             let owned = clone_string(text, "token text")?;
-            if token_to_id.insert(owned.clone(), id).is_some() {
+            if token_to_id.insert(text, id).is_some() {
                 bail!("duplicate tokenizer token text at ID {id}: {text:?}");
             }
             if matches!(
@@ -194,20 +206,18 @@ impl Qwen2Tokenizer {
                 == Some(5809)
             && matches!(tokens.get(5809), Some(token) if token.text == "\u{fffd}" && matches!(token.kind, TokenKind::Control))
         {
-            let spelling = "\u{fffd}"
-                .bytes()
-                .map(|b| byte_to_unicode()[b as usize])
-                .collect();
+            phi_spelling.extend("\u{fffd}".bytes().map(|b| byte_to_unicode()[b as usize]));
             anyhow::ensure!(
-                token_to_id.insert(spelling, 5809).is_none(),
+                token_to_id.insert(&phi_spelling, 5809).is_none(),
                 "ambiguous byte spelling for Phi-4 replacement token"
             );
         }
         let merge_values = required_array(meta, "tokenizer.ggml.merges")?;
-        let mut merge_ranks = HashMap::new();
-        merge_ranks
+        let mut merges = HashMap::new();
+        merges
             .try_reserve(merge_values.len())
             .map_err(|error| anyhow!("cannot allocate tokenizer merge table: {error}"))?;
+        let mut merged = String::new();
         for (rank, value) in merge_values.iter().enumerate() {
             let merge = value_str(value, "tokenizer.ggml.merges", rank)?;
             let (left, right) = merge.split_once(' ').ok_or_else(|| {
@@ -222,12 +232,56 @@ impl Qwen2Tokenizer {
             let &right_id = token_to_id
                 .get(right)
                 .ok_or_else(|| anyhow!("merge {rank} references unknown right token {right:?}"))?;
-            let merged = format!("{left}{right}");
-            if !token_to_id.contains_key(&merged) {
-                bail!("merge {rank} produces unknown token {merged:?}");
-            }
-            if merge_ranks.insert((left_id, right_id), rank).is_some() {
+            merged.clear();
+            merged
+                .try_reserve(merge.len())
+                .context("reserving BPE merge text")?;
+            merged.push_str(left);
+            merged.push_str(right);
+            let &declared = token_to_id
+                .get(merged.as_str())
+                .ok_or_else(|| anyhow!("merge {rank} produces unknown token {merged:?}"))?;
+            // A BPE symbol that reaches 5809 through byte merges still has
+            // its reversible spelling. A literal U+FFFD in a subsequent rule
+            // names that same ID, but is not the text to concatenate.
+            let result = if !phi_spelling.is_empty() && (left == "\u{fffd}" || right == "\u{fffd}")
+            {
+                merged.clear();
+                merged.push_str(if left_id == 5809 { &phi_spelling } else { left });
+                merged.push_str(if right_id == 5809 {
+                    &phi_spelling
+                } else {
+                    right
+                });
+                *token_to_id.get(merged.as_str()).with_context(|| {
+                    format!("merge {rank} produces unknown byte spelling {merged:?}")
+                })?
+            } else {
+                declared
+            };
+            let transition = Merge {
+                rank: u32::try_from(rank)?,
+                result,
+            };
+            if merges.insert((left_id, right_id), transition).is_some() {
                 bail!("duplicate tokenizer merge pair at rank {rank}: {merge:?}");
+            }
+        }
+
+        // Metadata may omit bytes that this model never encounters. Keep
+        // rejection lazy, including for synthetic and restricted vocabularies.
+        let byte_ids = Box::new(byte_to_unicode().map(|ch| {
+            let mut buf = [0; 4];
+            let spelling: &str = ch.encode_utf8(&mut buf);
+            token_to_id.get(spelling).copied()
+        }));
+        let mut whole_tokens = HashMap::new();
+        if pretokenizer == PreTokenizer::Pixtral {
+            whole_tokens
+                .try_reserve(token_to_id.len())
+                .context("reserving Pixtral token index")?;
+            for (text, id) in token_to_id {
+                whole_tokens.insert(clone_string(text, "Pixtral token text")?, id);
             }
         }
 
@@ -253,8 +307,9 @@ impl Qwen2Tokenizer {
         Ok(Self {
             pretokenizer,
             tokens,
-            token_to_id,
-            merge_ranks,
+            whole_tokens,
+            byte_ids,
+            merges,
             specials,
             bos_token_id,
             eos_token_id,
@@ -309,33 +364,46 @@ impl Qwen2Tokenizer {
     pub fn decode_bytes(&self, ids: &[u32], render_special: bool) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         for &id in ids {
-            let token = self
-                .tokens
-                .get(usize::try_from(id).context("token ID does not fit usize")?)
-                .ok_or_else(|| anyhow!("token ID {id} is outside the vocabulary"))?;
-            match token.kind {
-                TokenKind::Normal => {
-                    bytes
-                        .try_reserve(token.text.len())
-                        .map_err(|error| anyhow!("cannot allocate decoded bytes: {error}"))?;
-                    for character in token.text.chars() {
-                        let byte = unicode_to_byte(character).ok_or_else(|| {
-                            anyhow!(
-                                "normal token ID {id} contains non-GPT-2 character {character:?}"
-                            )
-                        })?;
-                        bytes.push(byte);
-                    }
-                }
-                TokenKind::Byte => bytes.push(parse_byte_token(&token.text, id)?),
-                TokenKind::UserDefined => append_utf8(&mut bytes, &token.text)?,
-                TokenKind::Unknown | TokenKind::Control if render_special => {
-                    append_utf8(&mut bytes, &token.text)?;
-                }
-                TokenKind::Unknown | TokenKind::Control | TokenKind::Unused => {}
-            }
+            self.append_token_bytes(id, render_special, &mut bytes)?;
         }
         Ok(bytes)
+    }
+
+    /// Append one token's raw bytes using the same rendering policy as [`Self::decode_bytes`].
+    /// On error the original bytes and length of `output` are preserved.
+    pub fn append_token_bytes(
+        &self,
+        id: u32,
+        render_special: bool,
+        output: &mut Vec<u8>,
+    ) -> Result<()> {
+        let token = self
+            .tokens
+            .get(usize::try_from(id).context("token ID does not fit usize")?)
+            .ok_or_else(|| anyhow!("token ID {id} is outside the vocabulary"))?;
+        match token.kind {
+            TokenKind::Normal => {
+                let start = output.len();
+                output
+                    .try_reserve(token.text.len())
+                    .map_err(|error| anyhow!("cannot allocate decoded bytes: {error}"))?;
+                let reverse = unicode_to_byte();
+                for character in token.text.chars() {
+                    let Some(&Some(byte)) = reverse.get(character as usize) else {
+                        output.truncate(start);
+                        bail!("normal token ID {id} contains non-GPT-2 character {character:?}");
+                    };
+                    output.push(byte);
+                }
+            }
+            TokenKind::Byte => append_bytes(output, &[parse_byte_token(&token.text, id)?])?,
+            TokenKind::UserDefined => append_bytes(output, token.text.as_bytes())?,
+            TokenKind::Unknown | TokenKind::Control if render_special => {
+                append_bytes(output, token.text.as_bytes())?;
+            }
+            TokenKind::Unknown | TokenKind::Control | TokenKind::Unused => {}
+        }
+        Ok(())
     }
 
     /// Decode token IDs and require the complete result to be valid UTF-8.
@@ -423,75 +491,50 @@ impl Qwen2Tokenizer {
     }
 
     fn encode_plain(&self, text: &str, output: &mut Vec<u32>) -> Result<()> {
+        // Each pretoken can emit at most one ID per input byte. Use the tail
+        // of the caller's output as the merge workspace, never crossing a
+        // pretoken or an already emitted special token.
+        let mut whole = String::new();
         for word in bpe_words(text, self.pretokenizer) {
-            let byte_map = byte_to_unicode();
-            // Pixtral prefers the whole byte-encoded pretoken when present,
-            // even if its merge ranks would choose a different decomposition.
             if self.pretokenizer == PreTokenizer::Pixtral {
-                let encoded: String = word.bytes().map(|b| byte_map[usize::from(b)]).collect();
-                if let Some(&id) = self.token_to_id.get(&encoded) {
+                let map = byte_to_unicode();
+                whole.clear();
+                whole.extend(word.bytes().map(|b| map[usize::from(b)]));
+                if let Some(&id) = self.whole_tokens.get(&whole) {
                     if matches!(self.tokens[id as usize].kind, TokenKind::Normal) {
                         output.push(id);
                         continue;
                     }
                 }
             }
-            let mut symbols = Vec::new();
-            symbols
-                .try_reserve(word.len())
-                .map_err(|error| anyhow!("cannot allocate BPE symbols: {error}"))?;
-            for &byte in word.as_bytes() {
-                let character = byte_map[usize::from(byte)];
-                let mut encoded = String::new();
-                encoded.push(character);
-                let id = *self.token_to_id.get(&encoded).ok_or_else(|| {
+            let start = output.len();
+            for byte in word.bytes() {
+                let id = self.byte_ids[usize::from(byte)].ok_or_else(|| {
                     anyhow!("tokenizer vocabulary is missing byte token {byte:#04x}")
                 })?;
-                symbols.push(Symbol { text: encoded, id });
+                output.push(id);
             }
-
             loop {
-                let mut best: Option<(usize, usize)> = None;
-                for index in 0..symbols.len().saturating_sub(1) {
-                    let Some(&rank) = self
-                        .merge_ranks
-                        .get(&(symbols[index].id, symbols[index + 1].id))
-                    else {
+                // Equal ranks must merge leftmost first. A merge can enable a
+                // higher-priority pair on either side, so reconsider both.
+                let mut best: Option<(usize, Merge)> = None;
+                for (index, pair) in output[start..].windows(2).enumerate() {
+                    let Some(&merge) = self.merges.get(&(pair[0], pair[1])) else {
                         continue;
                     };
-                    if best.is_none_or(|(best_rank, best_index)| {
-                        rank < best_rank || (rank == best_rank && index < best_index)
-                    }) {
-                        best = Some((rank, index));
+                    if best.is_none_or(|(_, prev)| merge.rank < prev.rank) {
+                        best = Some((start + index, merge));
                     }
                 }
-                let Some((_, index)) = best else {
+                let Some((index, merge)) = best else {
                     break;
                 };
-                let right = symbols.remove(index + 1);
-                symbols[index]
-                    .text
-                    .try_reserve(right.text.len())
-                    .map_err(|error| anyhow!("cannot allocate merged BPE token: {error}"))?;
-                symbols[index].text.push_str(&right.text);
-                symbols[index].id =
-                    *self.token_to_id.get(&symbols[index].text).ok_or_else(|| {
-                        anyhow!("BPE merge produced unknown token {:?}", symbols[index].text)
-                    })?;
+                output[index] = merge.result;
+                output.remove(index + 1);
             }
-            output
-                .try_reserve(symbols.len())
-                .map_err(|error| anyhow!("cannot grow token output: {error}"))?;
-            output.extend(symbols.into_iter().map(|symbol| symbol.id));
         }
         Ok(())
     }
-}
-
-#[derive(Debug)]
-struct Symbol {
-    text: String,
-    id: u32,
 }
 
 fn required_str<'a>(
@@ -564,11 +607,11 @@ fn clone_string(value: &str, description: &str) -> Result<String> {
     Ok(cloned)
 }
 
-fn append_utf8(output: &mut Vec<u8>, value: &str) -> Result<()> {
+fn append_bytes(output: &mut Vec<u8>, value: &[u8]) -> Result<()> {
     output
         .try_reserve(value.len())
         .map_err(|error| anyhow!("cannot allocate decoded bytes: {error}"))?;
-    output.extend_from_slice(value.as_bytes());
+    output.extend_from_slice(value);
     Ok(())
 }
 
@@ -607,11 +650,16 @@ fn byte_to_unicode() -> &'static [char; 256] {
     })
 }
 
-fn unicode_to_byte(character: char) -> Option<u8> {
-    byte_to_unicode()
-        .iter()
-        .position(|&candidate| candidate == character)
-        .and_then(|index| u8::try_from(index).ok())
+fn unicode_to_byte() -> &'static [Option<u8>; 0x200] {
+    // Each byte maps to itself or to U+0100 plus a byte-sized offset.
+    static MAP: OnceLock<[Option<u8>; 0x200]> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut map = [None; 0x200];
+        for (byte, &character) in (0u8..=u8::MAX).zip(byte_to_unicode()) {
+            map[character as usize] = Some(byte);
+        }
+        map
+    })
 }
 
 fn is_letter(character: char) -> bool {
@@ -801,8 +849,6 @@ mod tests {
             extra_merges: &[(String, String)],
             identity: Option<(&str, &str)>,
         ) -> Result<Self> {
-            static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
             let mut tokens = byte_to_unicode()
                 .iter()
                 .map(char::to_string)
@@ -813,8 +859,22 @@ mod tests {
                 tokens.push(format!("{left}{right}"));
                 merges.push(format!("{left} {right}"));
             }
+            Self::with_vocabulary(pre, identity, tokens, merges, None)
+        }
+
+        fn with_vocabulary(
+            pre: &str,
+            identity: Option<(&str, &str)>,
+            mut tokens: Vec<String>,
+            merges: Vec<String>,
+            unknown: Option<u32>,
+        ) -> Result<Self> {
+            static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             tokens.push("<eos>".to_owned());
             let mut token_types = vec![u32::try_from(TOKEN_NORMAL)?; tokens.len()];
+            if let Some(id) = unknown {
+                token_types[id as usize] = u32::try_from(TOKEN_CONTROL)?;
+            }
             *token_types
                 .last_mut()
                 .context("fixture vocabulary is empty")? = u32::try_from(TOKEN_CONTROL)?;
@@ -825,7 +885,10 @@ mod tests {
             bytes.extend_from_slice(&3u32.to_le_bytes());
             bytes.extend_from_slice(&0u64.to_le_bytes());
             let fields = if identity.is_some() { 12_u64 } else { 10 };
-            bytes.extend_from_slice(&fields.to_le_bytes());
+            bytes.extend_from_slice(&(fields + u64::from(unknown.is_some())).to_le_bytes());
+            if let Some(id) = unknown {
+                push_u32_metadata(&mut bytes, "tokenizer.ggml.unknown_token_id", id);
+            }
             if let Some((arch, name)) = identity {
                 push_string_metadata(&mut bytes, "general.architecture", arch);
                 push_string_metadata(&mut bytes, "general.name", name);
@@ -900,12 +963,13 @@ mod tests {
 
     #[test]
     fn gpt2_byte_map_round_trips_every_byte() {
+        let reverse = unicode_to_byte();
         for byte in 0u8..=u8::MAX {
-            assert_eq!(
-                unicode_to_byte(byte_to_unicode()[usize::from(byte)]),
-                Some(byte)
-            );
+            let character = byte_to_unicode()[usize::from(byte)];
+            assert_eq!(reverse[character as usize], Some(byte));
         }
+        assert_eq!(reverse.iter().flatten().count(), 256);
+        assert_eq!(reverse[' ' as usize], None);
     }
 
     #[test]
@@ -923,13 +987,73 @@ mod tests {
 
     #[test]
     fn pixtral_can_choose_a_whole_pretoken_before_applying_merge_ranks() -> Result<()> {
-        let file = TokenizerFixture::build()?;
+        let file = TokenizerFixture::with_identity("pixtral", &[], Some(("nemotron_h", "test")))?;
         let mut tokenizer = Qwen2Tokenizer::from_gguf(&Gguf::open(&file.path)?)?;
-        tokenizer.merge_ranks.clear();
-        tokenizer.pretokenizer = PreTokenizer::Pixtral;
+        tokenizer.merges.clear();
+        assert_eq!(tokenizer.whole_tokens.len(), tokenizer.vocab_len());
         assert_eq!(tokenizer.encode("ab", false)?, [256, 257]);
         tokenizer.pretokenizer = PreTokenizer::Dbrx;
         assert_eq!(tokenizer.encode("ab", false)?, [97, 98, 257]);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_bpe_uses_rank_then_leftmost_pair_and_respects_pretoken_boundaries() -> Result<()> {
+        let extra = [
+            ("a".into(), "a".into()),
+            ("aa".into(), "a".into()),
+            ("ab".into(), "ab".into()),
+            ("1".into(), "2".into()),
+        ];
+        let file = TokenizerFixture::with_profile("qwen2", &extra)?;
+        let mut tokenizer = Qwen2Tokenizer::from_gguf(&Gguf::open(&file.path)?)?;
+        let eos = tokenizer.eos_token_id();
+        assert_eq!(tokenizer.whole_tokens.capacity(), 0);
+        assert_eq!(tokenizer.encode("aaa", false)?, [258, eos]);
+        assert_eq!(tokenizer.encode("aaaa", false)?, [257, 257, eos]);
+        assert_eq!(tokenizer.encode("aab", false)?, [97, 256, eos]);
+        assert_eq!(tokenizer.encode("abab", false)?, [259, eos]);
+        assert_eq!(tokenizer.encode("12", false)?, [49, 50, eos]);
+        assert_eq!(tokenizer.encode("ab<eos>ab", true)?, [256, eos, 256, eos]);
+        tokenizer.byte_ids[usize::from(b'b')] = None;
+        assert!(tokenizer
+            .encode("ab", false)
+            .unwrap_err()
+            .to_string()
+            .contains("0x62"));
+        assert_eq!(tokenizer.encode("aaa", false)?, [258, eos]);
+        Ok(())
+    }
+
+    #[test]
+    fn phi_replacement_alias_keeps_its_byte_spelling_through_intermediate_merges() -> Result<()> {
+        let alphabet = byte_to_unicode();
+        let [a, b, c] = [alphabet[0xef], alphabet[0xbf], alphabet[0xbd]];
+        let spelling = format!("{a}{b}{c}");
+        let mut tokens: Vec<_> = alphabet.iter().map(char::to_string).collect();
+        tokens.push(format!("{a}{b}"));
+        tokens.push(format!("{spelling}!"));
+        tokens.push("�!".into());
+        tokens.extend((tokens.len()..5809).map(|i| format!("unused-{i}")));
+        tokens.push("�".into());
+        for operand in [spelling.as_str(), "�"] {
+            let file = TokenizerFixture::with_vocabulary(
+                "dbrx",
+                Some(("phi3", "Phi 4 Reasoning Plus")),
+                tokens.clone(),
+                vec![
+                    format!("{a} {b}"),
+                    format!("{a}{b} {c}"),
+                    format!("{operand} !"),
+                ],
+                Some(5809),
+            )?;
+            let tokenizer = Qwen2Tokenizer::from_gguf(&Gguf::open(&file.path)?)?;
+            let eos = tokenizer.eos_token_id();
+            assert_eq!(tokenizer.encode("�!", false)?, [257, eos]);
+            assert_eq!(tokenizer.encode("�!", true)?, [5809, 33, eos]);
+            assert_eq!(tokenizer.decode(&[257], false)?, "�!");
+        }
         Ok(())
     }
 
@@ -1119,8 +1243,9 @@ mod tests {
                     kind: TokenKind::Normal,
                 },
             ],
-            token_to_id: HashMap::new(),
-            merge_ranks: HashMap::new(),
+            whole_tokens: HashMap::new(),
+            byte_ids: Box::new([None; 256]),
+            merges: HashMap::new(),
             specials: Vec::new(),
             bos_token_id: None,
             eos_token_id: 0,
@@ -1133,9 +1258,8 @@ mod tests {
         assert!(tokenizer.decode(&[0], false).is_err());
     }
 
-    #[test]
-    fn token_kinds_follow_gguf_decode_semantics() {
-        let tokenizer = Qwen2Tokenizer {
+    fn decode_fixture() -> Qwen2Tokenizer {
+        Qwen2Tokenizer {
             pretokenizer: PreTokenizer::Qwen2,
             tokens: vec![
                 Token {
@@ -1158,9 +1282,14 @@ mod tests {
                     text: "<0xF0>".into(),
                     kind: TokenKind::Byte,
                 },
+                Token {
+                    text: "ab".into(),
+                    kind: TokenKind::Normal,
+                },
             ],
-            token_to_id: HashMap::new(),
-            merge_ranks: HashMap::new(),
+            whole_tokens: HashMap::new(),
+            byte_ids: Box::new([None; 256]),
+            merges: HashMap::new(),
             specials: Vec::new(),
             bos_token_id: None,
             eos_token_id: 0,
@@ -1168,7 +1297,12 @@ mod tests {
             add_bos_token: false,
             add_eos_token: false,
             chat_template: None,
-        };
+        }
+    }
+
+    #[test]
+    fn token_kinds_follow_gguf_decode_semantics() {
+        let tokenizer = decode_fixture();
         assert_eq!(
             tokenizer.decode_bytes(&[0, 1, 2, 3, 4], false).unwrap(),
             b"<user>\xf0"
@@ -1178,6 +1312,38 @@ mod tests {
             b"<unk><control><user>\xf0"
         );
         assert!(parse_byte_token("not-a-byte", 9).is_err());
+    }
+
+    #[test]
+    fn appending_tokens_preserves_existing_bytes_and_special_policy() -> Result<()> {
+        let tokenizer = decode_fixture();
+        let mut output = b"prefix:\xff".to_vec();
+        for id in 0..=5 {
+            tokenizer.append_token_bytes(id, false, &mut output)?;
+        }
+        assert_eq!(output, b"prefix:\xff<user>\xf0ab");
+        for id in 0..=5 {
+            tokenizer.append_token_bytes(id, true, &mut output)?;
+        }
+        assert_eq!(output, b"prefix:\xff<user>\xf0ab<unk><control><user>\xf0ab");
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_token_appends_leave_no_partial_bytes() {
+        let mut tokenizer = decode_fixture();
+        let mut output = b"prefix:\xf0".to_vec();
+        tokenizer.tokens[4].text = "<0xGG>".into();
+        for id in [u32::MAX, 4] {
+            assert!(tokenizer.append_token_bytes(id, true, &mut output).is_err());
+            assert_eq!(output, b"prefix:\xf0");
+        }
+        // A gap inside the table and a scalar beyond it, both after valid bytes.
+        for malformed in ["ab ", "ab𐍈"] {
+            tokenizer.tokens[5].text = malformed.into();
+            assert!(tokenizer.append_token_bytes(5, false, &mut output).is_err());
+            assert_eq!(output, b"prefix:\xf0");
+        }
     }
 
     #[test]
