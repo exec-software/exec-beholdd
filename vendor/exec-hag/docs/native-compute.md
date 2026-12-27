@@ -47,7 +47,11 @@ non-executable. No mapping is GPU RWX.
 Each submission waits synchronously for one fence. The serial calls issue one
 dispatch and independent rows share one fence across two or four dispatches.
 A valid fence, completed finite wait, healthy context and intact guards are
-required before reuse. Uncertain submission, completion or cleanup and caught
+required before reuse. Every completion checks the full front page, alignment
+padding and rear page of all three slots. The queue reuses one 8-KiB stack
+buffer for these reads, compares each region in bulk and locates the first
+bad byte on a mismatch. No guard checks are sampled or deferred.
+Uncertain submission, completion or cleanup and caught
 submission panics permanently poison the queue. Later reads, writes and
 dispatches refuse.
 Uncertain resources retain the complete ownership and budget chain until process

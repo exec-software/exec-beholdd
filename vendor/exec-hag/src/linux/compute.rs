@@ -815,32 +815,19 @@ impl ComputeQueue {
     }
 
     fn check_guards(&mut self) -> Result<(), ProbeError> {
+        // The rear guard includes at most one page minus one byte of
+        // alignment padding. Reuse one bounded buffer for every region.
+        let mut scratch = [0; 2 * PAGE as usize];
         for (slot, size) in self.sizes.into_iter().enumerate() {
             let buffer = &mut self.session.resources_mut().buffers[slot + 2];
-            let mut prefix = [0; PAGE as usize];
-            buffer.read(0, &mut prefix)?;
+            let prefix = &mut scratch[..PAGE as usize];
+            buffer.read(0, prefix)?;
+            verify_guard(slot, 0, prefix)?;
             let tail_start = PAGE + u64::from(size);
-            let mut suffix = vec![0; (buffer.size_bytes() - tail_start) as usize];
-            buffer.read(tail_start, &mut suffix)?;
-            let guards = prefix
-                .into_iter()
-                .enumerate()
-                .map(|(index, byte)| (index as u64, byte))
-                .chain(
-                    suffix
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, byte)| (tail_start + index as u64, byte)),
-                );
-            for (offset, actual) in guards {
-                if actual != CANARY {
-                    return Err(ProbeError::GuardCorruption {
-                        slot,
-                        offset,
-                        actual,
-                    });
-                }
-            }
+            let tail_len = guarded_slot_bytes(size) - tail_start;
+            let suffix = &mut scratch[..tail_len as usize];
+            buffer.read(tail_start, suffix)?;
+            verify_guard(slot, tail_start, suffix)?;
         }
         Ok(())
     }
@@ -849,6 +836,24 @@ impl ComputeQueue {
     pub fn close(mut self) -> Result<(), ProbeError> {
         self.session.close()
     }
+}
+
+// Compare the complete range in bulk. Only a corrupt range needs a
+// byte-by-byte search for the first offending address.
+fn verify_guard(slot: usize, start: u64, bytes: &[u8]) -> Result<(), ProbeError> {
+    static EXPECTED: [u8; 2 * PAGE as usize] = [CANARY; 2 * PAGE as usize];
+    if bytes == &EXPECTED[..bytes.len()] {
+        return Ok(());
+    }
+    let index = bytes
+        .iter()
+        .position(|&byte| byte != CANARY)
+        .ok_or_else(|| invalid("guard comparison disagreed with byte scan"))?;
+    Err(ProbeError::GuardCorruption {
+        slot,
+        offset: start + index as u64,
+        actual: bytes[index],
+    })
 }
 
 /// Check immutable library geometry and report its page-rounded shader charge.

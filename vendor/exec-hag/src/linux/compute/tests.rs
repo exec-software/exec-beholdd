@@ -1677,6 +1677,27 @@ fn uncertain_dispatch_poison_is_persistent_and_has_no_replay_or_early_cleanup() 
 }
 
 #[test]
+fn bulk_guard_check_preserves_first_bad_byte_across_padding_and_page_edges() {
+    for size in [1, 17, 4095, 4096, 4097, MAX_SLOT_BYTES - 1, MAX_SLOT_BYTES] {
+        let start = TEST_PAGE + u64::from(size);
+        let len = (guarded_slot_bytes(size) - start) as usize;
+        let mut tail = vec![CANARY; len];
+        verify_guard(1, start, &tail).unwrap();
+        for index in [0, 31, 32, 63, 64, len / 2, len - 1] {
+            tail[len - 1] = 0x11;
+            tail[index] = 0x22;
+            assert!(matches!(
+                verify_guard(1, start, &tail),
+                Err(ProbeError::GuardCorruption { slot: 1, offset, actual: 0x22 })
+                    if offset == start + index as u64
+            ));
+            tail[index] = CANARY;
+            tail[len - 1] = CANARY;
+        }
+    }
+}
+
+#[test]
 fn corruption_of_front_guard_alignment_padding_or_back_guard_poisons_queue() {
     for fault in [Fault::FrontGuard, Fault::Padding, Fault::RearGuard] {
         let Fixture {
