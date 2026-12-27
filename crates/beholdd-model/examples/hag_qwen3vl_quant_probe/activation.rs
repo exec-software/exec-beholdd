@@ -139,10 +139,8 @@ fn run(
             check(start)?;
             let mut commands = CommandList::new();
             commands.swiglu(&g.view(offset, SLICE)?, &u.view(offset, SLICE)?, 0.)?;
-            let batch = device.record(&commands)?;
-            ensure!(batch.len() == 1, "expected one SwiGLU command");
-            check(start)?;
-            device.wait(&device.submit(&batch)?)?;
+            ensure!(commands.len() == 1, "expected one SwiGLU command");
+            device.execute_once(ExecutionRequest::Commands(&commands), &mut poll)?;
             check(start)?;
         }
         device
@@ -150,8 +148,8 @@ fn run(
             .context("checking activated gate")?;
         actual_gate.fill(f32::NAN);
         actual_up.fill(f32::NAN);
-        device.read_f32(&gate, &mut actual_gate)?;
-        device.read_f32(&up, &mut actual_up)?;
+        device.read_f32_scratch(&gate, &mut actual_gate)?;
+        device.read_f32_scratch(&up, &mut actual_up)?;
         errors
             .observe(&actual_gate, &actual_up, case, tolerance)
             .with_context(|| format!("activation pass {pass}"))?;

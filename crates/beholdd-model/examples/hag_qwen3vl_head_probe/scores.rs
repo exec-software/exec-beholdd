@@ -18,7 +18,19 @@ impl Scores {
     }
 
     pub(super) fn report(&self, report: &mut Value, tolerance: Option<Tolerance>) -> Result<()> {
-        ensure!(self.compared == STEPS * ROWS, "incomplete score comparison");
+        self.report_rows(report, tolerance, STEPS)
+    }
+
+    pub(super) fn report_rows(
+        &self,
+        report: &mut Value,
+        tolerance: Option<Tolerance>,
+        rows: usize,
+    ) -> Result<()> {
+        ensure!(
+            rows > 0 && rows.checked_mul(ROWS) == Some(self.compared),
+            "incomplete score comparison"
+        );
         report["finite_bitwise_matches"] = json!(self.bitwise);
         if let Some(tolerance) = tolerance {
             report["score_comparison"] = json!({

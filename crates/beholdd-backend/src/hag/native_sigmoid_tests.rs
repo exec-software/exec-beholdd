@@ -205,10 +205,8 @@ fn probe_slot16_has_exact_subview_bindings_groups_and_retained_operands() {
         assert_eq!(device.stats().unwrap(), before);
         assert_eq!(event_count(&evidence), events);
         assert_eq!(batch.len(), 1);
-        let native = batch.payload::<NativeBatch>().unwrap();
-        assert_eq!(native.semantic_count, 1);
-        assert_eq!(native.commands.len(), 1);
-        assert_eq!(native._retained.len(), 3);
+        let native = batch.payload::<NativeSingleBatch>().unwrap();
+        assert!(native._second.is_some() && native._third.is_some());
         let command = &native.commands[0];
         assert_eq!(command.program, 16);
         assert_eq!(command.bindings, expected);

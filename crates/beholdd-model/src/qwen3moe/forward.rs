@@ -316,8 +316,8 @@ fn project_tile(
 }
 
 impl Qwen3Moe {
-    fn prefill_width(&self, device: &dyn Device, kind: GgmlType, positions: usize) -> usize {
-        if self.architecture == QwenArchitecture::Qwen3VlText && positions > 1 {
+    fn prefill_width(device: &dyn Device, kind: GgmlType, positions: usize) -> usize {
+        if positions > 1 {
             device
                 .matvec_batch_width(kind)
                 .clamp(1, beholdd_backend::MAX_MATVEC_BATCH)
@@ -1235,7 +1235,7 @@ impl Qwen3Moe {
             }
             let storage = self.load_bound(weights, bound, label)?;
             let weight = storage.weight();
-            let tile = self.prefill_width(device, weight.kind, n_positions);
+            let tile = Self::prefill_width(device, weight.kind, n_positions);
             for first in (0..n_positions).step_by(tile) {
                 let end = first + tile.min(n_positions - first);
                 project_tile(
@@ -1363,7 +1363,7 @@ impl Qwen3Moe {
         {
             let tile = match streamed.as_ref() {
                 Some(run) => run.width(n_positions),
-                None => self.prefill_width(device, layer.wo.tensor.kind(), n_positions),
+                None => Self::prefill_width(device, layer.wo.tensor.kind(), n_positions),
             };
             let len = checked_product(tile, dim, "attention projection tile")?;
             let mut projected = zeroed_f32(len, "attention projection scratch")?;
@@ -1433,7 +1433,7 @@ impl Qwen3Moe {
                     Some(run) => run.width(n_positions),
                     None => [gate, up, down]
                         .into_iter()
-                        .map(|bound| self.prefill_width(device, bound.tensor.kind(), n_positions))
+                        .map(|bound| Self::prefill_width(device, bound.tensor.kind(), n_positions))
                         .min()
                         .unwrap(),
                 };
@@ -3919,13 +3919,8 @@ mod tests {
     }
 
     #[test]
-    fn vl_cached_prefill_matches_scalar_through_partial_tiles_and_single_token_decode() {
-        let dir = tempdir("vl-prefill-remainder");
-        let path = dir.join("tiny-qwen3.gguf");
-        write_tiny_dense_checkpoint(&path, true, 2);
-        let checkpoint = Gguf::open(&path).unwrap();
-        let mut model = QwenModel::load(&checkpoint).unwrap().core;
-        let source = ResidentSource::new(&checkpoint);
+    fn cached_prefill_matches_scalar_through_partial_tiles_and_single_token_decode() {
+        let dir = tempdir("prefill-remainder");
         let probe = ProbeCpu {
             inner: Cpu::new(),
             gate: Arc::default(),
@@ -3933,57 +3928,81 @@ mod tests {
             batches: Mutex::default(),
         };
         let tokens = [0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 1];
-        for count in [9, 11] {
-            model.architecture = QwenArchitecture::Qwen3;
-            let scalar = model
-                .greedy_decode(&probe, &source, &tokens[..count], 3, false)
-                .unwrap();
-            assert!(probe.batches.lock().unwrap().is_empty());
-            model.architecture = QwenArchitecture::Qwen3VlText;
-            let batched = model
-                .greedy_decode(&probe, &source, &tokens[..count], 3, false)
-                .unwrap();
-            assert_eq!(scalar, batched);
-            // Q/K/V, attention output, gate/up/down per layer. A one-row
-            // remainder and later generation steps always use matvec.
-            let mut widths = std::mem::take(&mut *probe.batches.lock().unwrap());
-            widths.sort_unstable();
-            let mut expected = vec![8; 7 * model.layers.len()];
-            if count == 11 {
-                expected.splice(..0, vec![3; 7 * model.layers.len()]);
+        for arch in [
+            QwenArchitecture::Qwen3,
+            QwenArchitecture::Qwen3VlText,
+            QwenArchitecture::Qwen3Moe,
+        ] {
+            let dense = arch != QwenArchitecture::Qwen3Moe;
+            let path = dir.join(format!("{arch:?}.gguf"));
+            write_tiny_qwen_checkpoint(&path, true, 2, dense);
+            let checkpoint = Gguf::open(&path).unwrap();
+            let mut model = QwenModel::load(&checkpoint).unwrap().core;
+            // The tiny VL text fixture uses the same dense weights as Qwen3.
+            model.architecture = arch;
+            let source = ResidentSource::new(&checkpoint);
+            for count in [9, 11] {
+                // Ordinary CPU uses matvec on f32. The probe advertises tiles.
+                let scalar = model
+                    .greedy_decode(&probe.inner, &source, &tokens[..count], 3, false)
+                    .unwrap();
+                let batched = model
+                    .greedy_decode(&probe, &source, &tokens[..count], 3, false)
+                    .unwrap();
+                assert_eq!(scalar, batched);
+                assert!(scalar
+                    .step_logits
+                    .iter()
+                    .zip(&batched.step_logits)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+                // All layers batch Q/K/V and O; only dense ones batch gate/up/down.
+                // A one-row remainder and later generation steps always use matvec.
+                let projections = model.layers.len() * if dense { 7 } else { 4 };
+                let mut widths = std::mem::take(&mut *probe.batches.lock().unwrap());
+                widths.sort_unstable();
+                let mut expected = vec![8; projections];
+                if count == 11 {
+                    expected.splice(..0, vec![3; projections]);
+                }
+                assert_eq!(widths, expected, "{arch:?}, {count} positions");
             }
-            assert_eq!(widths, expected);
         }
         std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
-    fn only_vl_prefill_uses_bounded_projection_and_dense_ffn_tiles() {
-        let dir = tempdir("vl-prefill-tile");
-        let path = dir.join("tiny-qwen3.gguf");
-        write_tiny_dense_checkpoint(&path, true, 2);
-        let checkpoint = Gguf::open(&path).unwrap();
-        let mut model = QwenModel::load(&checkpoint).unwrap().core;
+    fn prefill_scratch_is_bounded_and_only_dense_ffns_tile() {
+        let dir = tempdir("prefill-tile");
         let cpu = Cpu::new();
-        // Keep the tiny geometry fixed and vary only the architecture for
-        // scheduling and memory planning. No VL checkpoint is needed here.
-        for positions in [1, 2, 7, 8, 9, 16] {
-            model.architecture = QwenArchitecture::Qwen3;
-            assert_eq!(model.prefill_width(&cpu, GgmlType(14), positions), 1);
-            let plain = model.greedy_decode_buffer_bytes(positions, 1).unwrap();
-
-            model.architecture = QwenArchitecture::Qwen3VlText;
-            let tile = positions.min(beholdd_backend::MAX_MATVEC_BATCH);
-            assert_eq!(model.prefill_width(&cpu, GgmlType(14), positions), tile);
-            assert_eq!(model.prefill_width(&cpu, GgmlType(0), positions), 1);
-            let vl = model.greedy_decode_buffer_bytes(positions, 1).unwrap();
-            let extra = (tile - 1) * (model.cfg.dim + 2 * model.cfg.expert_ff) * 4;
-            let sums = if tile > 1 {
-                Cpu::BATCH_ACCUMULATOR_BYTES
-            } else {
-                0
-            };
-            assert_eq!(vl - plain, extra as u64 + sums);
+        for dense in [false, true] {
+            let path = dir.join(format!("dense-{dense}.gguf"));
+            write_tiny_qwen_checkpoint(&path, true, 2, dense);
+            let checkpoint = Gguf::open(&path).unwrap();
+            let model = QwenModel::load(&checkpoint).unwrap().core;
+            let bytes = |n| model.greedy_decode_buffer_bytes(n, 1).unwrap();
+            // Once the tile is full only per-position data (KV, hidden
+            // vectors, etc.) grows. Isolate this linear cost from tile scratch.
+            let max = beholdd_backend::MAX_MATVEC_BATCH;
+            let per_position = bytes(max + 1) - bytes(max);
+            let tiled_elements = model.cfg.dim + if dense { 2 * model.cfg.expert_ff } else { 0 };
+            for positions in [1, 2, 7, 8, 9, 16] {
+                let tile = positions.min(max);
+                for kind in [GgmlType(8), GgmlType(14)] {
+                    assert_eq!(Qwen3Moe::prefill_width(&cpu, kind, positions), tile);
+                }
+                assert_eq!(Qwen3Moe::prefill_width(&cpu, GgmlType(0), positions), 1);
+                let vectors = (tile - 1) * tiled_elements * 4;
+                let sums = if tile > 1 {
+                    Cpu::BATCH_ACCUMULATOR_BYTES
+                } else {
+                    0
+                };
+                assert_eq!(
+                    bytes(positions),
+                    bytes(1) + (positions - 1) as u64 * per_position + vectors as u64 + sums,
+                    "dense={dense}, {positions} positions"
+                );
+            }
         }
         std::fs::remove_dir_all(dir).ok();
     }

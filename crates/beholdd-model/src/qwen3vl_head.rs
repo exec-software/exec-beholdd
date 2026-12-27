@@ -45,7 +45,7 @@ pub struct HeadMemory {
     pub tensor_bytes: u64,
     /// Largest single range requested from the weight source.
     pub source_tile_bytes: u64,
-    /// One host score vector, reused as the unwritten-row sentinel.
+    /// One private host score vector for validated readback.
     pub score_bytes: u64,
 }
 
@@ -359,7 +359,7 @@ impl PreparedHead<'_> {
         self.device.write_f32(&self.input, normalized)?;
         control()?;
         // Detect skipped rows even if a previous projection returned valid scores.
-        self.device.write_f32(&self.output, &scores)?;
+        self.device.fill_f32(&self.output, f32::NAN)?;
         match &self.execution {
             Execution::Streamed(source) => {
                 let rows = self.plan.geometry();
@@ -391,7 +391,7 @@ impl PreparedHead<'_> {
             }
         }
         control()?;
-        self.device.read_f32(&self.output, &mut scores)?;
+        self.device.read_f32_scratch(&self.output, &mut scores)?;
         ensure!(
             scores.iter().all(|x| x.is_finite()),
             "nonfinite or unwritten output score"

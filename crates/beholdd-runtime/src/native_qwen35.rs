@@ -98,22 +98,26 @@ fn verify_tokenizer(tokenizer: &Qwen2Tokenizer) -> Result<()> {
 /// Detokenization policy used only after the pinned OpenMythos owner is loaded.
 /// The scheduler owns EOG stopping and usage; this second guard also prevents a
 /// stop token from escaping if it is accidentally handed to the emitter.
-pub(super) fn output_bytes(
+pub(super) fn append_output_bytes(
     token: u32,
-    mut decode: impl FnMut(u32, bool) -> Result<Vec<u8>>,
-) -> Result<Vec<u8>> {
+    output: &mut Vec<u8>,
+    decode: impl FnOnce(u32, bool, &mut Vec<u8>) -> Result<()>,
+) -> Result<()> {
     if EOG.contains(&token) {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    if let Some((_, expected)) = PROTOCOL_DELIMITERS.iter().find(|(id, _)| *id == token) {
-        let bytes = decode(token, true)?;
-        ensure!(
-            bytes == expected.as_bytes(),
-            "OpenMythos generated protocol delimiter changed during detokenization"
-        );
-        return Ok(bytes);
+    // Only the newly appended bytes belong to this token; output can start
+    // with the previous token's unfinished UTF-8 prefix.
+    let start = output.len();
+    let delimiter = PROTOCOL_DELIMITERS.iter().find(|(id, _)| *id == token);
+    decode(token, delimiter.is_some(), output)?;
+    if let Some((_, expected)) = delimiter {
+        if &output[start..] != expected.as_bytes() {
+            output.truncate(start);
+            anyhow::bail!("OpenMythos generated protocol delimiter changed during detokenization");
+        }
     }
-    decode(token, false)
+    Ok(())
 }
 
 fn require_pinned_digest(digest: [u8; 32]) -> Result<()> {

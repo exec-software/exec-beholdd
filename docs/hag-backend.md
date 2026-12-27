@@ -13,6 +13,14 @@ Measured editor prompt requirements and the next capacity work are tracked in
 Native OpenMythos/Qwen3.5 development and its separate qualification gates are
 tracked in [OpenMythos native HAG development](hag-openmythos.md). The existing
 OpenMythos profiles still use llama.cpp/Vulkan until those gates pass.
+The [experimental Qwen3-VL text owner](qwen3vl-hag-coverage.md#experimental-text-serving)
+has its own `hag-qwen3vl` feature and model setting. It streams packed tiles
+on every chunk, supports optional device prefixes and is pending numerical
+and lifecycle qualification. The dense profile's results do not apply to it.
+The [GPU operator checks](#gpu-synthetic-checks) cover synthetic inputs only.
+The separate [Qwen3-VL decode profile](qwen3vl-hag-coverage.md#gpu-decode-results)
+measures synchronous queue time and compares two guard-check implementations
+on a pinned text checkpoint.
 
 ## What works now
 
@@ -77,6 +85,43 @@ passed; CPU remains the default and broader serving coverage is separate. The
 Vulkan feature remains separate and is not pulled in by `hag`.
 Vulkan/HIP/ROCm shader compilers are not required for a HAG build.
 
+## GPU synthetic checks
+
+On 2026-12-27, five separate release-mode checks passed on GC 11.5.1
+(`1002:1586`, `/dev/dri/renderD128`, Linux 7.0.0-48-generic). Each ran
+under the development supervisor with a 3 GiB process limit, no swap,
+a 90°C cutoff and a 90-second inner timeout. The largest reported process
+memory peak was 16.5 MiB. The read-only crash watcher covered 17:46:46
+through 17:47:47 UTC and stopped with zero captures. No GPU fault, reset
+or OOM appeared in the kernel journal. Each HAG budget returned to zero.
+
+| Check | Fenced dispatches | Result |
+| --- | ---: | --- |
+| Resident BF16 → Q8_0 | 6 | All 12 final rows exact over three rounds; no intermediate transfer |
+| Finite checker | 839 | 422 accepts, 414 expected numerical refusals, 5 expected cancellations |
+| Q5_K and IQ4_XS | 32 | 1,544 bitwise matches in 16 cases |
+| One-shot SwiGLU and finite checks | 12 | 24,576 outputs within tolerance; all up inputs unchanged |
+| One-shot attention and finite checks | 296 | 12,288 outputs within tolerance across two prefill positions and one cached position |
+
+For the last two rows the preselected per-value limit was
+`2e-5 + 2e-5 * abs(reference)`. Maximum absolute errors were
+`1.90735e-6` and `9.53675e-7`, respectively. Neither used 1% of its
+allowed error on any value. No checkpoint, serving path or throughput
+measurement was involved.
+
+The working tree was based on `08e763d3db7f` with uncommitted changes.
+The following SHA-256 identities distinguish this run from the base commit.
+The source digest hashes the concatenated `sha256sum` lines for the two
+root Cargo files and all files under `crates/` and `vendor/` in bytewise
+repository-relative path order. It matched on both machines.
+
+```text
+caaee415c9605e816dda57ce397ba083943be30f8f772a8672eb275af2e9d6aa  source
+954119261883467c063f39f1b336cf2f90a2478a91b270556c5059eb6f5004bd  hag_execution_probe
+d7075261a5bcffb7b9496cca9ae9ab4718e5547e4afa737b54e282648e218d5a  hag_finite_probe
+2dffafa6c799f97457a2918a89e247642f5e23f50153c2c1be20272a14074ada  hag_qwen3vl_quant_probe
+```
+
 ## Explicit experimental HAG serving
 
 `NativeRuntime` now selects each configured model's `ExecutionBackend::Cpu` or
@@ -87,7 +132,7 @@ positive HAG allocation budget. It accepts only `fit_policy: exact`,
 means one-at-a-time preparation reads: all prepared weights remain GPU-resident,
 with no `FullyResidentSource` host copy and no fallback to CPU or Vulkan.
 
-The current serving implementation exposes `hag.context_capacity` from **1 through
+The dense serving implementation exposes `hag.context_capacity` from **1 through
 16384 evaluated positions**, defaulting to **2048**, with 4096 vocabulary rows
 per tile, and the qualified dense Qwen3 geometry: 28 layers, width 1024, FFN 3072,
 16 query/8 KV heads of width 128, vocabulary 151936, Q8_0 matrices and F32 norms,
@@ -688,7 +733,7 @@ upload or host trigonometry occurs during submission.
 `IncrementalCausalAttention` owns query, output and complete position-major K/V
 views plus a copied configuration. Native admission requires 1..256 coordinates
 per head, 1..32 query/KV heads with integral GQA grouping, KV width at most 4096,
-1..256 query positions and cache positions, positive finite scale, and checked
+1..256 query positions, 1..16,384 cache positions, positive finite scale, and checked
 `query_start + query_count <= cache_positions`. Exact shapes, owners and view
 extents are validated before allocation. Output must be disjoint from Q/K/V, and
 Q/K overlap is refused; read-only Q/V and K/V overlap is allowed. Every query/head
@@ -739,8 +784,68 @@ The auxiliary arena retains immutable parameters and one scratch workspace per
 batch allocated during recording. Parameters are deduplicated by exact F32 bits;
 workspace sizing takes the maximum command requirement, preserving attention's
 disjoint aligned score/probability regions. Each batch retains distinct allocation
-owners once, separately from its compact physical dispatch descriptors. Four-byte-aligned logical reservations are reclaimed only after
-every owning handle, batch and submission releases them.
+owners once, separately from its compact physical dispatch descriptors.
+Four-byte-aligned logical reservations are reclaimed only after every
+owning handle, batch and submission releases them.
+
+Native preparation reuses the validated encoded weight payload. A command
+list keeps its first operation inline; streamed linears can skip the list
+entirely. `ExecutionDevice::execute_once` accepts a borrowed list, a linear
+application or an explicit independent row group. The default records,
+checks control, submits and waits. Native HAG uses the same validation and
+lowering as reusable recording, but keeps the concrete batch on the stack
+through the last synchronous fence. Only reusable recordings allocate an
+erased batch handle and return a completion token. Scratch and parameter
+reservations still apply in either mode.
+
+The pre-submit callback runs once after successful lowering with no queue
+lock held. Cancellation can leave auxiliary writes in the counters, but
+does not issue a dispatch. The adapter checks queue health again after the
+callback. Both modes use the same dispatch loop, failure quarantine and
+logical completion accounting. The finite checker borrows its input and
+private packet through a single synchronous dispatch and status read,
+keeping all five control boundaries.
+
+Single overwrites, nonempty RoPE and gates, LayerNorm, GELU, embedding
+lookups, row copies,
+residual adds and unweighted RMSNorm store one dispatch and its distinct
+allocation owners inline.
+Scaled linear projections and weighted RMSNorm through 4,096 elements
+store both ordered dispatches inline, retaining the scratch and scalar
+until the final completion is released. Wider Qwen35 weighted norms store
+three inline dispatches: one reduction and two slices of the multiply.
+Independent row groups store one weight descriptor and the validated
+input/output pairs for replay.
+
+Standalone text and image attention retain fixed geometry, the tensor
+owners, workspace and scale. Replay emits one descriptor at a time under
+the queue lock. At the 256-query, 32-head limit this removes a list of
+24,576 descriptors, not any of the dispatches or fences. Each prefix
+still ends at the last visible key. A transport error stops replay at the
+failing stage and poisons the queue.
+
+For general ordered recordings the adapter counts physical dispatches
+before allocating auxiliary storage. It reserves the descriptor vector
+once, using the same attention generator to append three entries per
+query and head and none for empty operations. Planning and descriptor
+reservations can report an allocation error. The conservative recording
+forecast still allows for vector growth; these changes do not relax
+device admission limits.
+
+On little-endian hosts, F32 writes pass the input bytes directly to the
+synchronous transport. Private score, activation and finite-status buffers
+use `read_f32_scratch` to receive bytes directly. An error can leave scratch
+partially written, so callers discard it before sampling or publication.
+Ordinary `read_f32` remains transactional: up to 256 bytes use stack staging
+and larger reads use a fallible allocation. Big-endian hosts retain explicit
+conversion. Each nonempty transfer still issues one transport operation.
+Tensor fills are separate:
+positive zero and the standard NaN sentinel each use a shared immutable
+64 KiB block. Other F32 patterns use at most 1 KiB of stack storage and
+preserve signed zero and NaN payloads. A fill holds one queue lock, counts
+only successfully written bytes and poisons the queue on transport failure.
+Scratch initialization borrows the zero block through 64 KiB. Larger
+workspaces retain the single-write allocation path.
 
 `NativeExecutionConfig::allocation_bytes()` reports the page-rounded queue charge,
 including both guard pages around each arena and the shader/IB pages, without
@@ -750,8 +855,11 @@ logical arena reclamation does not release the queue's preallocated hardware
 charge. HAG initialization uses one fixed 4-KiB staging page. Checkpoint staging,
 other host allocations and driver-private memory remain outside that GPU charge.
 
-Clones serialize complete synchronous batches; each physical dispatch has its
-own fence. Numerical intermediates remain in GTT, and submission performs no
+Clones serialize complete synchronous batches. Each physical dispatch has its
+own fence except for explicitly grouped [projection rows](qwen3vl-hag-coverage.md#sharing-fences-across-independent-rows)
+or [weighted RMSNorm rows](qwen3vl-hag-coverage.md#four-head-normalization).
+The latter still wait between normalization and weighting.
+Numerical intermediates remain in GTT, and submission performs no
 adapter tensor transfers. Payload tracing is refused. Uncertain completion or
 cleanup poisons the queue and retains hardware ownership; this does not provide
 asynchronous retirement, cancellation isolation or device-loss recovery. Larger

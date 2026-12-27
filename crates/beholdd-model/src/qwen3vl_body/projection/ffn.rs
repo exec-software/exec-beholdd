@@ -3,11 +3,11 @@
 
 use super::*;
 use crate::qwen3vl_body::FeedForwardStats;
-use beholdd_backend::execution::{CommandList, ExecutionError, FiniteCheck};
+use beholdd_backend::execution::{CommandList, ExecutionRequest, FiniteCheck};
 
 const ACTIVATION_ELEMENTS: usize = 4096;
 
-/// Keep three F32 views per token and one private poison/readback buffer.
+/// Keep three F32 views per token and one private down readback buffer.
 /// The original input is dead after both projections and becomes the down
 /// destination. Every view is local to this call, including on cancellation.
 #[allow(clippy::too_many_arguments)]
@@ -54,10 +54,9 @@ pub(in crate::qwen3vl_body) fn feed_forward(
         .checked_add(tokens as u64)
         .context("FFN completed row counter overflow")?;
     control()?;
-    let len = ff.max(output.len());
     let mut scratch = Vec::new();
-    scratch.try_reserve_exact(len)?;
-    scratch.resize(len, f32::NAN);
+    scratch.try_reserve_exact(output.len())?;
+    scratch.resize(output.len(), f32::NAN);
     let mut hidden = Vec::new();
     let mut gates = Vec::new();
     let mut ups = Vec::new();
@@ -65,11 +64,11 @@ pub(in crate::qwen3vl_body) fn feed_forward(
         rows.try_reserve_exact(tokens)?;
     }
     for row in input.chunks_exact(dim) {
-        let (x, g) = gate.views(device, row, &scratch[..ff], control)?;
+        let (x, g) = gate.views(device, row, control)?;
         control()?;
         let u = device.allocate_f32(ff)?.full_view();
         control()?;
-        device.write_f32(&u, &scratch[..ff])?;
+        device.fill_f32(&u, f32::NAN)?;
         hidden.push(x);
         gates.push(g);
         ups.push(u);
@@ -90,17 +89,11 @@ pub(in crate::qwen3vl_body) fn feed_forward(
     }
     for row in &hidden {
         control()?;
-        device.write_f32(row, &scratch[..dim])?;
+        device.fill_f32(row, f32::NAN)?;
     }
     project(down, device, source, &gates, &hidden, stats, control)
         .context("streaming resident FFN down")?;
-    down.publish(
-        device,
-        &hidden,
-        &mut scratch[..output.len()],
-        output,
-        control,
-    )?;
+    down.publish(device, &hidden, &mut scratch, output, control)?;
     progress.completed_rows = completed;
     Ok(())
 }
@@ -148,19 +141,7 @@ pub(in crate::qwen3vl_body) fn check_row(
             .finite_checks
             .checked_add(1)
             .context("FFN finite check counter overflow")?;
-        // Keep the caller's original cancellation error across the backend's
-        // typed control boundary, including its final post-status callback.
-        let mut cancelled = None;
-        let result = device.check_finite(checker, &view, &mut || {
-            control().map_err(|error| {
-                cancelled = Some(error);
-                ExecutionError::Shape("resident FFN finite check interrupted".into())
-            })
-        });
-        if let Some(error) = cancelled {
-            return Err(error);
-        }
-        result?;
+        crate::execution::check_finite(device, checker, &view, control)?;
         progress.finite_checks = next;
     }
     Ok(())
@@ -183,10 +164,7 @@ pub(in crate::qwen3vl_body) fn activate(
         {
             let mut commands = CommandList::new();
             commands.swiglu(&gate.view(start, count)?, &up.view(start, count)?, 0.0)?;
-            let batch = device.record(&commands)?;
-            control()?;
-            let submission = device.submit(&batch)?;
-            device.wait(&submission)?;
+            crate::execution::execute_once(device, ExecutionRequest::Commands(&commands), control)?;
         }
         progress.swiglu_dispatches = next;
         control()?;

@@ -967,13 +967,13 @@ pub(super) fn publish_after_cleanup<T>(
     Ok(output)
 }
 
-struct RequestSession<'a> {
+pub(super) struct RequestSession<'a> {
     healthy: &'a AtomicBool,
     active: bool,
     phases: &'a Recorder,
 }
 impl<'a> RequestSession<'a> {
-    fn new(
+    pub(super) fn new(
         healthy: &'a AtomicBool,
         phases: &'a Recorder,
         reset: impl FnOnce() -> Result<()>,
@@ -988,7 +988,7 @@ impl<'a> RequestSession<'a> {
         Ok(session)
     }
 
-    fn finish<T>(
+    pub(super) fn finish<T>(
         mut self,
         result: Result<T>,
         reset: impl FnOnce() -> Result<()>,

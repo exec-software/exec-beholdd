@@ -1,29 +1,33 @@
-//! Full text graph with resident activations and a private three-position KV
-//! cache. Both schedules compare two complete vocabulary rows to the CPU reference.
+//! Full text graph with resident activations and a private bounded KV cache.
+//! Compare every vocabulary row to an independently executed CPU reference.
 //! Only explicit native execution can request a non-bitwise score comparison.
 
 pub(super) mod cached;
+mod decode;
 
 use super::*;
 use beholdd_backend::{
     execution::CpuExecutionDevice, hag::native_execution::NativeExecutionConfig,
 };
+use beholdd_memory::{StreamingSource, WeightSource};
 use beholdd_model::qwen3vl_vision::{encoder::VisionFeatures, ResidentVisionFeatures};
 use beholdd_model::{
     qwen3vl_body::{ResidentPlan, ResidentStats, TextMemory, TextPlan},
     DecodeOutput, GenerationFinishReason,
 };
 use scores::{Scores, Tolerance};
-use std::cell::Cell;
+use std::{cell::Cell, sync::Arc};
 
 const VL: NativeExecutionProfile = NativeExecutionProfile::Qwen3VlProbe;
 const CEILING: u64 = 8 * MIB;
 const CAPACITY: usize = 3;
 const KV: u64 = 884_736;
+const NORM_READS: u64 = 36 * 4 + 1;
+const NORM_BYTES: u64 = 4 * (36 * (2 * 4096 + 2 * 128) + 4096);
 const MEMORY: TextMemory = TextMemory {
     packed_bytes: TILE,
     // KV, 145 F32 norms, shared B2 activation storage and checker.
-    tensor_bytes: KV + 1_232_896 + 870_912 + 276,
+    tensor_bytes: KV + NORM_BYTES + 870_912 + 276,
     source_tile_bytes: TILE,
     host_row_bytes: SCORES + 262_144,
 };
@@ -39,19 +43,36 @@ pub(super) struct Inputs {
     pub(super) projector: PathBuf,
     pub(super) native: Option<Target>,
     pub(super) batch_rows: bool,
+    batch_heads: bool,
+    prefetch_next_tile: bool,
+    decode_profile: bool,
 }
 
 fn inputs(args: &[OsString], trace: Option<&OsStr>) -> Result<(Inputs, bool)> {
-    match args.first().and_then(|s| s.to_str()) {
-        Some("--cpu-cached" | "--native-cached") => Ok((
-            parse_modes(args, trace, "--cpu-cached", "--native-cached")?,
-            true,
-        )),
-        _ => Ok((
-            parse_modes(args, trace, "--cpu-resident", "--native-resident")?,
-            false,
-        )),
-    }
+    // Strip only here, not in parse_modes: vision and unified use that parser too.
+    let (args, prefetch_next_tile) = match args {
+        [rest @ .., flag] if flag == "--prefetch-next-tile" => (rest, true),
+        _ => (args, false),
+    };
+    let (args, batch_heads) = match args {
+        [rest @ .., flag] if flag == "--batch-heads" => (rest, true),
+        _ => (args, false),
+    };
+    let (cpu, gpu, cached) = match args.first().and_then(|s| s.to_str()) {
+        Some("--cpu-decode" | "--native-decode") => ("--cpu-decode", "--native-decode", true),
+        Some("--cpu-cached" | "--native-cached") => ("--cpu-cached", "--native-cached", true),
+        _ => ("--cpu-resident", "--native-resident", false),
+    };
+    let mut opts = parse_modes(args, trace, cpu, gpu)?;
+    opts.decode_profile = cpu == "--cpu-decode";
+    ensure!(!batch_heads || opts.decode_profile, USAGE);
+    opts.batch_heads = batch_heads;
+    ensure!(
+        !opts.decode_profile || opts.batch_rows,
+        "decode profile requires --batch-rows"
+    );
+    opts.prefetch_next_tile = prefetch_next_tile;
+    Ok((opts, cached))
 }
 
 pub(super) fn parse_modes(
@@ -90,6 +111,9 @@ pub(super) fn parse_modes(
         projector: projector.into(),
         native,
         batch_rows,
+        batch_heads: false,
+        prefetch_next_tile: false,
+        decode_profile: false,
     })
 }
 
@@ -103,6 +127,7 @@ pub(super) const IMAGE_DECODER_SAVED: u64 = 6 * OVERWRITE_TILES; // B4 + B4
 // prefill and after the single cached row. Only score rows and 256-byte
 // statuses are read back. No activation or cache payloads are transferred.
 fn schedule(plan: &ResidentPlan, charge: u64, pinned: u64) -> Result<[NativeExecutionStats; 3]> {
+    let forecast = plan.hag_forecast(charge, PROMPT_IDS.len())?;
     // Pinning moves one read of each selected tile into preparation. The
     // first score breaks even. The second score skips that payload once.
     pinned_stages(
@@ -110,6 +135,7 @@ fn schedule(plan: &ResidentPlan, charge: u64, pinned: u64) -> Result<[NativeExec
         MEMORY.tensor_bytes,
         pinned,
         if plan.row_batching() { TEXT_SAVED } else { 0 },
+        |_| 0,
         [
             (0, 0, pinned, 4_221_988 + pinned, 0),
             (13_622, 25_899, 4_791_452_160, 4_816_546_416, 728_064),
@@ -121,22 +147,26 @@ fn schedule(plan: &ResidentPlan, charge: u64, pinned: u64) -> Result<[NativeExec
                 1_456_128,
             ),
         ],
-        |n| plan.hag_expected(charge, PROMPT_IDS.len(), n),
+        forecast,
     )
 }
 
-pub(super) fn pinned_stages(
+pub(super) fn pinned_stages<const N: usize>(
     charge: u64,
     tensor_bytes: u64,
     pinned: u64,
     prefill_savings: u64,
-    totals: [(u64, u64, u64, u64, u64); STEPS + 1],
+    head_groups: impl Fn(usize) -> u64,
+    totals: [(u64, u64, u64, u64, u64); N],
     planned: impl Fn(usize) -> Result<NativeExecutionStats>,
-) -> Result<[NativeExecutionStats; STEPS + 1]> {
-    let mut stages = [NativeExecutionStats::default(); STEPS + 1];
+) -> Result<[NativeExecutionStats; N]> {
+    let mut stages = [NativeExecutionStats::default(); N];
     for (n, (submissions, dispatches, packed, writes, reads)) in totals.into_iter().enumerate() {
         stages[n] = planned(n)?;
-        let savings = if n == 0 { 0 } else { prefill_savings };
+        let rows = if n == 0 { 0 } else { prefill_savings };
+        // One weighted quartet replaces four logical commands but shares
+        // two distinct fences. Scratch bytes stay fixed; three epsilons go.
+        let groups = head_groups(n);
         let reference = NativeExecutionStats {
             allocation_bytes: charge,
             tensor_live_bytes: tensor_bytes,
@@ -145,12 +175,16 @@ pub(super) fn pinned_stages(
             weight_peak_bytes: pinned + if n == 0 { 0 } else { TILE },
             auxiliary_peak_bytes: if n == 0 { 0 } else { 16_388 },
             uploaded_weight_bytes: packed,
-            host_write_bytes: writes,
+            host_write_bytes: writes
+                .checked_sub(12 * groups)
+                .context("invalid scalar savings")?,
             host_read_bytes: reads,
             dispatch_attempts: dispatches,
             dispatch_count: dispatches,
-            logical_submissions: submissions - savings,
-            shared_fence_savings: savings,
+            logical_submissions: submissions
+                .checked_sub(rows + 3 * groups)
+                .context("invalid logical submission savings")?,
+            shared_fence_savings: rows + 6 * groups,
             ..Default::default()
         };
         ensure!(
@@ -200,6 +234,7 @@ pub(super) struct Comparison<'a> {
     pub(super) prompt: &'a [u32],
     pub(super) initial: ResidentStats,
     pub(super) expected: ResidentStats,
+    pub(super) decode_profile: bool,
 }
 
 impl Comparison<'_> {
@@ -211,6 +246,17 @@ impl Comparison<'_> {
         mut check_queue: impl FnMut(usize) -> Result<()>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Value> {
+        let steps = if self.decode_profile {
+            decode::SAMPLES
+        } else {
+            STEPS
+        };
+        ensure!(
+            self.expected.score_rows == steps as u64
+                && self.baseline.generated.len() == steps
+                && (!self.decode_profile || features.is_none()),
+            "invalid reference length or decode mode"
+        );
         let start = Instant::now();
         let mut prepared = self
             .plan
@@ -222,8 +268,8 @@ impl Comparison<'_> {
         check_queue(0)?;
         let pending = Cell::new(None);
         let mut comparison = Scores::default();
-        let mut delivered = Vec::with_capacity(STEPS);
-        let mut timings = Vec::with_capacity(STEPS);
+        let mut delivered = Vec::with_capacity(steps);
+        let mut timings = Vec::with_capacity(steps);
         let emit = |id: u32| -> Result<()> {
             ensure!(
                 id != self.stop
@@ -282,7 +328,7 @@ impl Comparison<'_> {
             None => prepared.generate_with_scores(
                 self.model,
                 self.prompt,
-                STEPS,
+                steps,
                 &[self.stop],
                 self.working,
                 check,
@@ -304,18 +350,20 @@ impl Comparison<'_> {
             GenerationFinishReason::MaxNewTokens
         };
         ensure!(
-            timings.len() == STEPS
+            timings.len() == steps
                 && pending.get() == stop
                 && result.stop_token == stop
                 && result.finish_reason == reason
                 && result.generated == delivered
-                && delivered.len() + usize::from(stop.is_some()) == STEPS,
+                && delivered.len() + usize::from(stop.is_some()) == steps,
             "resident output length, callback sequence or termination differs"
         );
         let mut expected = self.expected;
         if self.plan.row_batching() {
             expected.body.submission_attempts -= if features.is_some() {
                 IMAGE_DECODER_SAVED
+            } else if self.decode_profile {
+                decode::SAVED
             } else {
                 TEXT_SAVED
             };
@@ -325,18 +373,19 @@ impl Comparison<'_> {
             "unexpected resident progress or visible KV suffix: {stats:?}"
         );
         let mut report = json!({
+            "batch_heads":self.plan.head_batching(),
             "batch_rows":self.plan.row_batching(), "backend":device.name(), "generated_ids":delivered, "stop_token":result.stop_token,
             "finish_reason":format!("{:?}",result.finish_reason), "elapsed_to_score_us":timings,
             "resident_generation_us":start.elapsed().as_micros(), "compared_score_rows":stats.score_rows,
             "evaluated_positions":stats.evaluated_positions, "completed_chunks":stats.completed_chunks,
             "finite_checks":stats.finite_checks, "kv_positions_after_generation":stats.kv_positions,
-            "kv_capacity":self.plan.capacity(), "kv_bytes":self.plan.kv_bytes(), "prefill_width":if features.is_some() { 4 } else { 2 },
+            "kv_capacity":self.plan.capacity(), "kv_bytes":self.plan.kv_bytes(), "prefill_width":if features.is_some() || self.decode_profile { 4 } else { 2 },
             "packed_read_bytes":stats.body.returned_read_bytes + stats.head.returned_read_bytes,
             "peak_packed_read_bytes":stats.body.peak_read_bytes.max(stats.head.peak_read_bytes),
             "body_distinct_tiles":stats.body.completed_tiles, "body_packed_submissions":stats.body.submission_attempts,
             "head_fenced_tiles":stats.head.completed_tiles,
         });
-        comparison.report(&mut report, tolerance)?;
+        comparison.report_rows(&mut report, tolerance, steps)?;
         Ok(report)
     }
 
@@ -345,10 +394,14 @@ impl Comparison<'_> {
         target: Option<&Target>,
         features: Option<&VisionFeatures>,
         config: NativeExecutionConfig,
-        stages: &[NativeExecutionStats; STEPS + 1],
+        stages: &[NativeExecutionStats],
         ceiling: u64,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Value> {
+        ensure!(
+            stages.len() == self.baseline.generated.len() + 1,
+            "incomplete resident counter plan"
+        );
         let features = features.map(Image::Host);
         let Some(target) = target else {
             return self.execute(
@@ -360,12 +413,18 @@ impl Comparison<'_> {
             );
         };
         check()?;
-        let mut retired = stages[STEPS];
+        let mut retired = *stages.last().context("missing queue stages")?;
         retired.tensor_live_bytes = 0;
         retired.weight_live_bytes = 0;
         let (mut report, counters) =
             with_queue(target, VL, config, ceiling, retired, |device, budget| {
-                self.execute(
+                let mut timing = if self.decode_profile {
+                    device.enable_timing()?;
+                    Some(decode::Timeline::new())
+                } else {
+                    None
+                };
+                let mut report = self.execute(
                     device,
                     features,
                     Some(target.tolerance),
@@ -375,10 +434,17 @@ impl Comparison<'_> {
                                 && device.stats()? == stages[n],
                             "resident queue counters differ after {n} samples"
                         );
+                        if let Some(timing) = &mut timing {
+                            timing.snapshot(device, stages[n])?;
+                        }
                         Ok(())
                     },
                     check,
-                )
+                )?;
+                if let Some(timing) = timing {
+                    report["transport_timing"] = timing.report()?;
+                }
+                Ok(report)
             })?;
         report["native"] = counters;
         Ok(report)
@@ -452,8 +518,85 @@ pub(super) fn with_queue<T>(
     Ok((value, counters))
 }
 
+fn read_ahead_report(
+    source: StreamingSource,
+    extra_budget: u64,
+    expected: ResidentStats,
+) -> Result<Value> {
+    let enabled = source.tile_read_ahead();
+    let buffer_bytes = source.tile_buffer_bytes();
+    let speculative_bytes = if enabled { MEMORY.source_tile_bytes } else { 0 };
+    // Fixed capacity includes the foreground slot already charged to working
+    // memory. Only the optional second slot belongs to the extra budget.
+    ensure!(
+        enabled == (extra_budget != 0)
+            && source.tile_buffers_in_use() == 0
+            && buffer_bytes == MEMORY.source_tile_bytes + speculative_bytes,
+        "unexpected resident tile buffer capacity or read-ahead mode"
+    );
+    let stats = source.finish()?;
+    // Device pinning reads its prefix once, already included in expected.
+    // Only the small F32 norms are read outside packed stream accounting.
+    let calls = NORM_READS + expected.body.read_attempts + expected.head.read_attempts;
+    let bytes = NORM_BYTES + expected.body.returned_read_bytes + expected.head.returned_read_bytes;
+    ensure!(
+        stats.requests() == calls
+            && stats.physical_reads() == calls
+            && stats.foreground_demanded_bytes() == bytes
+            && stats.read_bytes() == bytes
+            && stats.physical_read_failures() == 0
+            && stats.cached_bytes() == 0,
+        "resident tile reader changed foreground or physical I/O: {stats:?}"
+    );
+    // Foreground takeover of a still-queued hint is late, not a worker read.
+    // An in-flight hint can be both late and useful.
+    ensure!(
+        (stats.prefetch_submitted() > 0) == enabled
+            && stats.prefetch_admitted() == stats.prefetch_submitted()
+            && stats.prefetch_skipped() == 0
+            && stats.prefetch_cancelled() == 0
+            && stats.prefetch_wasted() == 0
+            && stats.prefetch_physical_reads() == stats.prefetch_useful()
+            && stats.prefetch_physical_read_bytes() == stats.prefetch_useful_bytes()
+            && stats.prefetch_outstanding_peak() == usize::from(enabled)
+            && stats.prefetch_reserved_bytes_peak() <= speculative_bytes
+            && (enabled || stats.prefetch_physical_reads() == 0)
+            && stats.prefetch_outstanding() == 0
+            && stats.prefetch_detached() == 0
+            && stats.prefetch_reserved_bytes() == 0,
+        "tile read-ahead failed its one-tile contract: {stats:?}"
+    );
+    Ok(json!({
+        "enabled": enabled,
+        "extra_budget_bytes": extra_budget,
+        "tile_buffer_bytes": buffer_bytes,
+        "prefetch_submitted": stats.prefetch_submitted(),
+        "prefetch_useful": stats.prefetch_useful(),
+        "prefetch_late": stats.prefetch_late(),
+        "prefetch_hidden_us": stats.prefetch_hidden_duration().as_micros(),
+        "foreground_wait_us": stats.foreground_wait_duration().as_micros(),
+        "physical_reads": stats.physical_reads(),
+        "physical_bytes": stats.read_bytes(),
+        "prefetch_physical_bytes": stats.prefetch_physical_read_bytes(),
+        "peak_reserved_bytes": stats.prefetch_reserved_bytes_peak(),
+    }))
+}
+
 pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
     let (opts, cache_enabled) = inputs(args, trace)?;
+    let (prompt, ids, steps, capacity, kv, memory) = if opts.decode_profile {
+        (
+            decode::PROMPT,
+            decode::IDS.as_slice(),
+            decode::SAMPLES,
+            decode::CAPACITY,
+            decode::KV,
+            decode::MEMORY,
+        )
+    } else {
+        (PROMPT, PROMPT_IDS.as_slice(), STEPS, CAPACITY, KV, MEMORY)
+    };
+    let width = ids.len();
     let start = Instant::now();
     let mut check = || -> Result<()> {
         ensure!(
@@ -466,22 +609,22 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
     let identify =
         || -> Result<_> { Ok([file_identity(&opts.text)?, file_identity(&opts.projector)?]) };
     let pair = identify()?;
-    let language = Gguf::open_single(&opts.text)?;
+    let language = Arc::new(Gguf::open_single(&opts.text)?);
     let projector = Gguf::open_single(&opts.projector)?;
     let model = QwenModel::load(&language)?;
     let encoder = Qwen3VlProjector::bind(&projector, &model)?;
     let plan = TextPlan::bind(&model, &language)?
-        .with_prefill_size(2)?
-        .into_resident(&model, &language, CAPACITY)?;
+        .with_prefill_size(width)?
+        .into_resident(&model, &language, capacity)?;
     ensure!(
         pair == identify()?
             && projector.len() == 352
             && encoder.weight_bytes() == 1_159_009_216
             && encoder.text_checkpoint_id() == language.checkpoint_id()
             && encoder.checkpoint_id() == projector.checkpoint_id()
-            && plan.capacity() == CAPACITY
-            && plan.kv_bytes() == KV
-            && plan.memory() == MEMORY,
+            && plan.capacity() == capacity
+            && plan.kv_bytes() == kv
+            && plan.memory() == memory,
         "unexpected resident plan or checkpoint pair"
     );
     let (plan, initial, ceiling) = if cache_enabled {
@@ -495,6 +638,11 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
     } else {
         plan
     };
+    let plan = if opts.batch_heads {
+        plan.with_head_batching()
+    } else {
+        plan
+    };
     let pinned = initial.body.uploaded_bytes + initial.head.uploaded_bytes;
     let pinned_tiles = initial.body.read_attempts + initial.head.read_attempts;
     let (config, footprint) = plan.hag_requirements()?;
@@ -503,51 +651,75 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
     ensure!(
         charge <= ceiling
             && u64::from(config.weight_capacity_bytes) == TILE + pinned
-            && u64::from(config.tensor_capacity_bytes) == MEMORY.tensor_bytes
+            && u64::from(config.tensor_capacity_bytes) == memory.tensor_bytes
             && config.auxiliary_capacity_bytes == 16_388
             && footprint.tensor_allocations == 4
             && footprint.weight_allocations == 1 + pinned_tiles
             && footprint.auxiliary_allocations == 2
             && footprint.retained_allocation_references == 6
             && footprint.batches == 1
-            && footprint.max_batch_commands == (if opts.batch_rows { 2 } else { 1 })
-            && footprint.max_batch_dispatches == 192
-            && footprint.dispatches == 192,
+            && footprint.max_batch_commands == (if opts.batch_rows { width as u64 } else { 1 })
+            && footprint.max_batch_dispatches == 96 * width as u64
+            && footprint.dispatches == 96 * width as u64,
         "unexpected resident arena or recording requirements"
     );
-    let stages = schedule(&plan, charge, pinned)?;
+    let (stages, base) = if opts.decode_profile {
+        (
+            decode::schedule(&plan, charge, pinned)?.to_vec(),
+            decode::completed(),
+        )
+    } else {
+        (schedule(&plan, charge, pinned)?.to_vec(), completed())
+    };
     let ordinary = model
-        .greedy_decode_buffer_bytes(PROMPT_IDS.len(), STEPS)?
+        .greedy_decode_buffer_bytes(ids.len(), steps)?
         .checked_add(model.weight_memory()?.largest_request_bytes())
         .and_then(|n| n.checked_add(Cpu::MATVEC_SCRATCH_BYTES))
         .context("reference memory estimate overflow")?;
-    let working = plan.working_bytes(&model, PROMPT_IDS.len(), STEPS)?;
+    let working = plan.working_bytes(&model, ids.len(), steps)?;
     ensure!(
         ordinary <= 512 * MIB && working <= 32 * MIB,
         "unexpected host working set"
     );
-    let required = check_available(charge, recording, ordinary.max(working))?;
+    let tile_bytes = plan.memory().source_tile_bytes;
+    let extra_budget = if opts.prefetch_next_tile {
+        StreamingSource::tile_read_ahead_bytes(tile_bytes)?
+    } else {
+        0
+    };
+    let admit = |host: u64| {
+        check_available(
+            charge,
+            recording,
+            host.checked_add(extra_budget)
+                .context("read-ahead memory estimate overflows")?,
+        )
+    };
+    // All CPU reference rows stay live until the candidate has completed.
+    let candidate_host = working + steps as u64 * SCORES;
+    let required = admit(ordinary.max(candidate_host))?;
 
-    // The same tokenization and ordinary CPU decode as the block comparison.
     // Finish the reference and recheck the frozen files before any node I/O.
     let tokenizer = Qwen2Tokenizer::from_gguf(&language)?;
     ensure!(
-        tokenizer.encode(PROMPT, false)? == PROMPT_IDS,
+        tokenizer.encode(prompt, false)? == ids,
         "unexpected fixture encoding"
     );
     let stop = tokenizer.eos_token_id();
     drop(tokenizer);
     check()?;
-    let source = ResidentSource::new(&language);
+    let source = ResidentSource::new(language.as_ref());
     let cpu_start = Instant::now();
-    let baseline = model.greedy_decode(&Cpu::new(), &source, &PROMPT_IDS, STEPS, false)?;
+    let (baseline, forward_times) =
+        model.greedy_decode_with_step_timings(&Cpu::new(), &source, ids, steps, false)?;
     let cpu_us = cpu_start.elapsed().as_micros();
     ensure!(
-        baseline.generated.len() == STEPS
-            && baseline.generated[0] == 358
-            && stop != 358
+        baseline.generated.len() == steps
+            && forward_times.len() == steps
+            && (opts.decode_profile || baseline.generated[0] == 358)
+            && !baseline.generated[..steps - 1].contains(&stop)
             && baseline.vocab == ROWS
-            && baseline.step_logits.len() == STEPS * ROWS,
+            && baseline.step_logits.len() == steps * ROWS,
         "unexpected reference continuation"
     );
     for (step, &id) in baseline.generated.iter().enumerate() {
@@ -558,17 +730,21 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
     }
     check()?;
     ensure!(pair == identify()?, "checkpoint changed during reference");
-    check_available(charge, recording, working)?;
+    admit(candidate_host)?;
+    let candidate =
+        StreamingSource::with_tile_buffers(language.clone(), tile_bytes, opts.prefetch_next_tile)?;
+    let expected = cached::completed_after(base, initial);
     let comparison = Comparison {
         model: &model,
-        source: &source,
+        source: &candidate,
         plan: &plan,
         baseline: &baseline,
         stop,
         working,
-        prompt: &PROMPT_IDS,
+        prompt: ids,
         initial,
-        expected: cached::completed_after(completed(), initial),
+        expected,
+        decode_profile: opts.decode_profile,
     };
     let mut report = comparison.compare(
         opts.native.as_ref(),
@@ -578,6 +754,7 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
         ceiling,
         &mut check,
     )?;
+    report["tile_read_ahead"] = read_ahead_report(candidate, extra_budget, expected)?;
     ensure!(
         pair == identify()?,
         "checkpoint changed during resident comparison"
@@ -586,7 +763,7 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
     report["schema"] = json!(1);
     if cache_enabled {
         report["scope"] = json!("Qwen3-VL-8B text with resident activations, KV and a bounded packed weight cache, streamed remaining tiles and host greedy selection");
-        report["weight_cache"] = cached::report(&plan, completed(), initial);
+        report["weight_cache"] = cached::report(&plan, base, initial);
     } else {
         report["scope"] = json!("Qwen3-VL-8B text with resident activations and KV, streamed packed weights, host rotary coefficients and greedy selection");
     }
@@ -597,7 +774,14 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
     report["model"] = pair[0].clone();
     report["projector"] = pair[1].clone();
     report["reference_ids"] = json!(baseline.generated);
-    report["input_ids"] = json!(PROMPT_IDS);
+    report["input_ids"] = json!(ids);
+    if opts.decode_profile {
+        report["prompt"] = json!(prompt);
+        report["cpu_forward_us"] = json!(forward_times
+            .iter()
+            .map(Duration::as_micros)
+            .collect::<Vec<_>>());
+    }
     report["cpu_reference_us"] = json!(cpu_us);
     report["cpu_working_bytes"] = json!(ordinary);
     report["resident_working_bytes"] = json!(working);
@@ -610,6 +794,50 @@ pub(super) fn run(args: &[OsString], trace: Option<&OsStr>) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_read_ahead_is_last_and_only_for_resident_text() -> Result<()> {
+        let off = Some(OsStr::new("0"));
+        for mode in [
+            "--cpu-resident",
+            "--cpu-cached",
+            "--native-resident",
+            "--native-cached",
+        ] {
+            let native = mode.starts_with("--native-");
+            let mut args = vec![OsString::from(mode)];
+            if native {
+                args.push("/dev/dri/renderD130".into());
+            }
+            args.extend(["/text", "/projector"].map(OsString::from));
+            if native {
+                args.extend(["--atol", "0", "--rtol", "0"].map(OsString::from));
+            }
+            assert!(!inputs(&args, off)?.0.prefetch_next_tile);
+            args.push("--prefetch-next-tile".into());
+            let (opts, cached) = inputs(&args, off)?;
+            assert!(opts.prefetch_next_tile && !opts.batch_rows);
+            assert_eq!(opts.native.is_some(), native);
+            assert_eq!(cached, mode.ends_with("-cached"));
+            if native {
+                assert!(inputs(&args, None).is_err());
+            }
+            args.push("--prefetch-next-tile".into());
+            assert!(inputs(&args, off).is_err());
+            *args.last_mut().unwrap() = "--batch-rows".into();
+            assert!(inputs(&args, off).is_err());
+            let end = args.len() - 1;
+            args.swap(end - 1, end);
+            let (opts, _) = inputs(&args, off)?;
+            assert!(opts.prefetch_next_tile && opts.batch_rows);
+        }
+        for mode in ["--cpu-vision", "--cpu-unified", "--cpu-unified-cached"] {
+            let args = [mode, "/text", "/projector", "--prefetch-next-tile"].map(OsString::from);
+            assert!(parse_modes(&args, None, mode, "--native-vision").is_err());
+            assert!(inputs(&args, None).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn row_batching_is_a_single_trailing_opt_in() -> Result<()> {

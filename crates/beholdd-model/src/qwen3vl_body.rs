@@ -309,7 +309,8 @@ impl TextPlan {
                 need.tensor_bytes = need
                     .tensor_bytes
                     .max(head.tensor_bytes + 4 * width * (dim + 2 * ff));
-                let scratch = 4 * ff.max(width * dim);
+                // Gate/up sentinels are filled in place; only down is read back.
+                let scratch = 4 * width * dim;
                 need.host_row_bytes = need.host_row_bytes.max(scratch + CHECKER_HOST_BYTES);
             }
             need.tensor_bytes += CHECKER_BYTES;
@@ -505,8 +506,7 @@ impl BodySession<'_> {
             control()?;
             let view = self.device.allocate_f32(row.len())?.full_view();
             control()?;
-            row.fill(f32::NAN);
-            self.device.write_f32(&view, row)?;
+            self.device.fill_f32(&view, f32::NAN)?;
             e.embedding_row(
                 self.device,
                 self.source,

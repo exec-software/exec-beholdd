@@ -1,0 +1,24 @@
+# Development only. No numerical or service qualification is implied.
+# Requires Linux, --no-default-features --features hag-qwen3vl, an explicitly
+# supervised render node, and HAG_TRACE_SUBMISSION=0. See docs/qwen3vl-hag-coverage.md.
+memory_budget_bytes: 7516192768 # 7 GiB combined process/UMA ceiling
+runtime_headroom_bytes: 536870912
+models:
+  - id: qwen3-vl-8b-hag-text
+    path: models/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf
+    task: completion
+    execution_backend: hag
+    weight_mode: streaming
+    fit_policy: exact
+    allow_unsafe_storage: false
+    hag:
+      device: /dev/dri/renderD128
+      context_capacity: 128
+      memory_budget_bytes: 268435456 # 256 MiB device ceiling, not added to the process ceiling
+    hag_qwen3vl:
+      body_cache_bytes: 0 # up to 64 MiB in complete device tiles
+      head_cache_bytes: 0 # up to 32 MiB independently
+      prefill_tokens: 2 # 1, 2 or 4 prompt positions per upload; decode stays scalar
+      batch_rows: false # share independent prefill row fences at width 2 or 4
+      batch_heads: false # share Q/K normalization fences across four heads, including decode
+      prefetch_next_tile: false # one host worker, at most one packed tile ahead

@@ -28,6 +28,10 @@ mod native_hag;
 #[path = "native_qwen35.rs"]
 mod native_qwen35;
 
+#[cfg(all(target_os = "linux", feature = "hag-qwen3vl"))]
+#[path = "native_qwen3vl.rs"]
+mod native_qwen3vl;
+
 #[path = "native_phase.rs"]
 #[cfg_attr(
     not(all(target_os = "linux", feature = "hag-native")),
@@ -111,12 +115,19 @@ enum LoadedExecution {
     Hag(Box<native_hag::HagExecution>),
     #[cfg(all(target_os = "linux", feature = "hag-openmythos"))]
     Qwen35(Box<native_qwen35::HagQwen35Execution>),
+    #[cfg(all(target_os = "linux", feature = "hag-qwen3vl"))]
+    Qwen3Vl(Box<native_qwen3vl::HagQwen3VlExecution>),
 }
 
 enum LoadedProbe {
     Cpu(LoadedWeights),
     #[cfg(all(target_os = "linux", feature = "hag-native"))]
     Hag(Arc<std::sync::atomic::AtomicBool>),
+    #[cfg(all(target_os = "linux", feature = "hag-qwen3vl"))]
+    HagStreaming(
+        Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Weak<StreamingSource>,
+    ),
 }
 
 impl LoadedProbe {
@@ -125,6 +136,13 @@ impl LoadedProbe {
             Self::Cpu(weights) => weights.probe(expected_checkpoint_bytes),
             #[cfg(all(target_os = "linux", feature = "hag-native"))]
             Self::Hag(healthy) => healthy.load(std::sync::atomic::Ordering::Acquire),
+            #[cfg(all(target_os = "linux", feature = "hag-qwen3vl"))]
+            Self::HagStreaming(healthy, source) => {
+                healthy.load(std::sync::atomic::Ordering::Acquire)
+                    && source
+                        .upgrade()
+                        .is_some_and(|source| source.probe().is_ok())
+            }
         }
     }
 }
@@ -271,13 +289,15 @@ impl NativeRuntime {
         pair.generate(plan, control, on_text)
     }
 
+    /// Return the IDs used for cold admission alongside, never inside, the
+    /// reusable model. They belong only to this generation request.
     fn load_model(
         &self,
         config: &ModelConfig,
         request: &GenerateRequest,
         control: &mut (dyn FnMut() -> Result<()> + Send),
         phases: &native_phase::Recorder,
-    ) -> Result<LoadedModel> {
+    ) -> Result<(LoadedModel, Vec<u32>)> {
         phases.emit(native_phase::Phase::MetadataStart);
         let checkpoint = checkpoint_metadata(config, control)?;
         let tokenizer = Qwen2Tokenizer::from_gguf(&checkpoint)
@@ -309,14 +329,15 @@ impl NativeRuntime {
                 control,
                 phases,
             )?;
-            return Ok(LoadedModel {
+            let loaded = LoadedModel {
                 checkpoint,
                 tokenizer,
                 model: BoundModel::Qwen35,
                 device: Cpu::new(),
                 probe: RwLock::new(LoadedProbe::Hag(execution.health())),
                 execution: Mutex::new(LoadedExecution::Qwen35(Box::new(execution))),
-            });
+            };
+            return Ok((loaded, prompt));
         }
         if let Some(profile) = config.experimental_text {
             let model = TextDecoder::bind(&checkpoint, &tokenizer, profile)?;
@@ -339,7 +360,7 @@ impl NativeRuntime {
                 checkpoint.clone(),
                 config.cache_config()?,
             )?));
-            return Ok(LoadedModel {
+            let loaded = LoadedModel {
                 checkpoint,
                 tokenizer,
                 device: Cpu::new(),
@@ -349,7 +370,8 @@ impl NativeRuntime {
                     weights,
                     memory_budget_bytes: budget,
                 }),
-            });
+            };
+            return Ok((loaded, prompt));
         }
         let model = QwenModel::load(&checkpoint)
             .with_context(|| format!("binding native model {:?}", config.id))?;
@@ -396,26 +418,53 @@ impl NativeRuntime {
                     prompt.len(),
                     request.max_new_tokens,
                 )?;
-                let execution = native_hag::HagExecution::prepare(
-                    &model,
-                    &checkpoint,
-                    config,
-                    memory_budget_bytes,
-                    config
-                        .runtime_headroom_bytes
-                        .unwrap_or(self.config.runtime_headroom_bytes),
-                    control,
-                    phases,
-                )?;
-                let probe = RwLock::new(LoadedProbe::Hag(execution.health()));
-                return Ok(LoadedModel {
+                let headroom = config
+                    .runtime_headroom_bytes
+                    .unwrap_or(self.config.runtime_headroom_bytes);
+                let (execution, probe) = match &config.hag_qwen3vl {
+                    #[cfg(all(target_os = "linux", feature = "hag-qwen3vl"))]
+                    Some(profile) => {
+                        let owner = native_qwen3vl::HagQwen3VlExecution::prepare(
+                            &model,
+                            &checkpoint,
+                            config.hag.as_ref().context("missing HAG settings")?,
+                            profile,
+                            config
+                                .memory_budget_bytes
+                                .or(self.config.memory_budget_bytes)
+                                .context("Qwen3-VL HAG requires an explicit process budget")?,
+                            headroom,
+                            control,
+                            phases,
+                        )?;
+                        let probe = owner.probe();
+                        (LoadedExecution::Qwen3Vl(Box::new(owner)), probe)
+                    }
+                    #[cfg(not(all(target_os = "linux", feature = "hag-qwen3vl")))]
+                    Some(_) => bail!("Qwen3-VL HAG requires the hag-qwen3vl feature"),
+                    None => {
+                        let owner = native_hag::HagExecution::prepare(
+                            &model,
+                            &checkpoint,
+                            config,
+                            memory_budget_bytes,
+                            headroom,
+                            control,
+                            phases,
+                        )?;
+                        let probe = LoadedProbe::Hag(owner.health());
+                        (LoadedExecution::Hag(Box::new(owner)), probe)
+                    }
+                };
+                let loaded = LoadedModel {
                     checkpoint,
                     tokenizer,
                     model: BoundModel::Qwen3(model),
                     device,
-                    probe,
-                    execution: Mutex::new(LoadedExecution::Hag(Box::new(execution))),
-                });
+                    probe: RwLock::new(probe),
+                    execution: Mutex::new(execution),
+                };
+                return Ok((loaded, prompt));
             }
             #[cfg(not(all(target_os = "linux", feature = "hag-native")))]
             bail!("HAG serving requires Linux and the hag-native feature");
@@ -452,7 +501,7 @@ impl NativeRuntime {
             }
         };
         let probe = RwLock::new(LoadedProbe::Cpu(weights.clone()));
-        Ok(LoadedModel {
+        let loaded = LoadedModel {
             checkpoint,
             tokenizer,
             model: BoundModel::Qwen3(model),
@@ -462,7 +511,8 @@ impl NativeRuntime {
                 weights,
                 memory_budget_bytes,
             }),
-        })
+        };
+        Ok((loaded, prompt))
     }
 }
 
@@ -782,7 +832,7 @@ impl InferenceRuntime for NativeRuntime {
             return Err(RequestError::InvalidOutputLimit.into());
         }
         // Reserve model-specific media delimiters even before a cold bind.
-        if (entry.config.vision_projector_path.is_some()
+        if ((entry.config.vision_projector_path.is_some() || entry.config.hag_qwen3vl.is_some())
             && crate::vision::contains_media_control(prompt))
             || entry
                 .config
@@ -918,6 +968,11 @@ impl InferenceRuntime for NativeRuntime {
                 return Err(RequestError::UnsupportedMedia.into());
             }
         }
+        if entry.config.hag_qwen3vl.is_some()
+            && crate::vision::contains_media_control(&request.prompt)
+        {
+            return Err(RequestError::UnsupportedMedia.into());
+        }
         if entry.config.vision_projector_path.is_some() {
             if request.prompt.is_empty() {
                 return Err(RequestError::EmptyPrompt.into());
@@ -965,24 +1020,32 @@ impl InferenceRuntime for NativeRuntime {
         // added safely after the fact, and retaining an inactive model's resident weights
         // or streaming caches would make a later request plan against stale headroom.
         self.evict_other_models(&request.model)?;
-        let loaded = {
+        let (loaded, cold_prompt) = {
             let mut state = entry
                 .loaded
                 .lock()
                 .map_err(|_| anyhow!("model {:?} residency lock is poisoned", request.model))?;
-            if state.is_none() {
+            if let Some(loaded) = state.as_ref() {
+                (Arc::clone(loaded), None)
+            } else {
                 control().context("checking generation control before loading the model")?;
-                let model = self.load_model(&entry.config, &request, control, &phases)?;
+                let (model, prompt) = self.load_model(&entry.config, &request, control, &phases)?;
                 control().context("checking generation control after loading the model")?;
-                *state = Some(Arc::new(model));
+                let loaded = Arc::new(model);
+                *state = Some(Arc::clone(&loaded));
+                (loaded, Some(prompt))
             }
-            state.as_ref().expect("loaded immediately above").clone()
         };
+        // Poll after publication on either path. Warm requests must always
+        // encode their own text, outside the residency lock.
         control().context("checking generation control before prompt encoding")?;
-        let prompt = loaded
-            .tokenizer
-            .encode(&request.prompt, true)
-            .with_context(|| format!("encoding prompt for model {:?}", request.model))?;
+        let prompt = match cold_prompt {
+            Some(ids) => ids,
+            None => loaded
+                .tokenizer
+                .encode(&request.prompt, true)
+                .with_context(|| format!("encoding prompt for model {:?}", request.model))?,
+        };
         if prompt.is_empty() {
             return Err(RequestError::EmptyPrompt.into());
         }
@@ -993,11 +1056,8 @@ impl InferenceRuntime for NativeRuntime {
             .map_err(|_| anyhow!("model {:?} execution lock is poisoned", request.model))?;
         control().context("checking generation control before request fit planning")?;
         let eos = loaded.tokenizer.eos_token_id();
-        let mut emitter = Utf8Emitter::new(&loaded.tokenizer, on_text);
-        #[cfg(all(target_os = "linux", feature = "hag-openmythos"))]
-        {
-            emitter.openmythos = matches!(&loaded.model, BoundModel::Qwen35);
-        }
+        let mut sink = Utf8Sink::new(on_text);
+        let tokenizer = &loaded.tokenizer;
         let output = match &mut *execution {
             LoadedExecution::Cpu {
                 weights,
@@ -1018,12 +1078,7 @@ impl InferenceRuntime for NativeRuntime {
                         &prompt,
                         request.max_new_tokens,
                         control,
-                        |id| {
-                            let bytes = loaded
-                                .tokenizer
-                                .decode_bytes(&[id], model.render_control(id))?;
-                            emitter.sink.push_bytes(&bytes)
-                        },
+                        |id| sink.push_token(tokenizer, id, model.render_control(id)),
                     )?
                 } else {
                     let model = loaded.model.qwen3()?;
@@ -1052,7 +1107,7 @@ impl InferenceRuntime for NativeRuntime {
                         &[eos],
                         entry.config.near_miss_prefetch,
                         control,
-                        |token| emitter.push(token),
+                        |token| sink.push_token(tokenizer, token, false),
                     )?
                 }
             }
@@ -1063,19 +1118,37 @@ impl InferenceRuntime for NativeRuntime {
                 eos,
                 control,
                 &phases,
-                |token| emitter.push(token),
+                |token| sink.push_token(tokenizer, token, false),
+            )?,
+            #[cfg(all(target_os = "linux", feature = "hag-qwen3vl"))]
+            LoadedExecution::Qwen3Vl(hag) => hag.generate(
+                loaded.model.qwen3()?,
+                &loaded.checkpoint,
+                &prompt,
+                request.max_new_tokens,
+                eos,
+                control,
+                &phases,
+                |token| sink.push_token(tokenizer, token, false),
             )?,
             #[cfg(all(target_os = "linux", feature = "hag-openmythos"))]
             LoadedExecution::Qwen35(hag) => {
                 hag.generate(&prompt, request.max_new_tokens, control, &phases, |token| {
-                    emitter.push(token)
+                    native_qwen35::append_output_bytes(
+                        token,
+                        &mut sink.pending,
+                        |id, render_special, bytes| {
+                            tokenizer.append_token_bytes(id, render_special, bytes)
+                        },
+                    )?;
+                    sink.emit_pending()
                 })?
             }
         };
         let text = if matches!(&loaded.model, BoundModel::Experimental(_)) {
-            emitter.sink.finish_at_limit(output.stop_token.is_none())?
+            sink.finish_at_limit(output.stop_token.is_none())?
         } else {
-            emitter.finish()?
+            sink.finish()?
         };
         let completion_tokens = output.generated.len();
         let finish_reason = match output.finish_reason {
@@ -1174,7 +1247,10 @@ fn checkpoint_metadata(
                 check_checkpoint_storage([path], storage_override)?;
                 Ok(())
             })
-        } else if config.vision_projector_path.is_some() || config.experimental_text.is_some() {
+        } else if config.vision_projector_path.is_some()
+            || config.experimental_text.is_some()
+            || config.hag_qwen3vl.is_some()
+        {
             Gguf::open_single(&config.path)
         } else {
             Gguf::open(&config.path)
@@ -1343,48 +1419,11 @@ fn reconcile_streaming_cache(
     }
 }
 
-struct Utf8Emitter<'a> {
-    tokenizer: &'a Qwen2Tokenizer,
-    sink: Utf8Sink<'a>,
-    #[cfg(all(target_os = "linux", feature = "hag-openmythos"))]
-    openmythos: bool,
-}
-
 pub(crate) struct Utf8Sink<'a> {
     callback: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
     pending: Vec<u8>,
     text: String,
     replace_invalid: bool,
-}
-
-impl<'a> Utf8Emitter<'a> {
-    fn new(
-        tokenizer: &'a Qwen2Tokenizer,
-        callback: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
-    ) -> Self {
-        Self {
-            tokenizer,
-            sink: Utf8Sink::new(callback),
-            #[cfg(all(target_os = "linux", feature = "hag-openmythos"))]
-            openmythos: false,
-        }
-    }
-
-    fn push(&mut self, token: u32) -> Result<()> {
-        #[cfg(all(target_os = "linux", feature = "hag-openmythos"))]
-        if self.openmythos {
-            let bytes = native_qwen35::output_bytes(token, |id, render_special| {
-                self.tokenizer.decode_bytes(&[id], render_special)
-            })?;
-            return self.sink.push_bytes(&bytes);
-        }
-        self.sink
-            .push_bytes(&self.tokenizer.decode_bytes(&[token], false)?)
-    }
-
-    fn finish(self) -> Result<String> {
-        self.sink.finish()
-    }
 }
 
 impl<'a> Utf8Sink<'a> {
@@ -1397,8 +1436,24 @@ impl<'a> Utf8Sink<'a> {
         }
     }
 
+    // The previous token may have ended mid-scalar. Append directly to that
+    // prefix and reuse the same allocation for the whole generation.
+    pub(crate) fn push_token(
+        &mut self,
+        tokenizer: &Qwen2Tokenizer,
+        token: u32,
+        render_special: bool,
+    ) -> Result<()> {
+        tokenizer.append_token_bytes(token, render_special, &mut self.pending)?;
+        self.emit_pending()
+    }
+
     pub(crate) fn push_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        self.pending.extend(bytes);
+        self.pending.extend_from_slice(bytes);
+        self.emit_pending()
+    }
+
+    fn emit_pending(&mut self) -> Result<()> {
         loop {
             match str::from_utf8(&self.pending) {
                 Ok(chunk) => {
@@ -1786,20 +1841,19 @@ models:
             .chat_template_controlled("template", &mut || Ok(()))
             .unwrap();
         assert_eq!(cold, ChatTemplate::Checkpoint(Some(template.to_owned())));
-        let loaded = Arc::new(
-            runtime
-                .load_model(
-                    &config,
-                    &GenerateRequest {
-                        model: "template".into(),
-                        prompt: "a".into(),
-                        max_new_tokens: 1,
-                    },
-                    &mut || Ok(()),
-                    &native_phase::Recorder::new(false),
-                )
-                .unwrap(),
-        );
+        let (loaded, _) = runtime
+            .load_model(
+                &config,
+                &GenerateRequest {
+                    model: "template".into(),
+                    prompt: "a".into(),
+                    max_new_tokens: 1,
+                },
+                &mut || Ok(()),
+                &native_phase::Recorder::new(false),
+            )
+            .unwrap();
+        let loaded = Arc::new(loaded);
         *runtime.entry("template").unwrap().loaded.lock().unwrap() = Some(loaded.clone());
         std::fs::remove_file(&fixture.path).unwrap();
         assert_eq!(
@@ -2031,20 +2085,19 @@ models:
         config.hag = None;
         config.memory_budget_bytes = Some(16 * 1024 * 1024);
         config.runtime_headroom_bytes = Some(0);
-        let loaded = Arc::new(
-            runtime
-                .load_model(
-                    &config,
-                    &GenerateRequest {
-                        model: "plan".into(),
-                        prompt: "a".into(),
-                        max_new_tokens: 1,
-                    },
-                    &mut || Ok(()),
-                    &native_phase::Recorder::new(false),
-                )
-                .unwrap(),
-        );
+        let (loaded, _) = runtime
+            .load_model(
+                &config,
+                &GenerateRequest {
+                    model: "plan".into(),
+                    prompt: "a".into(),
+                    max_new_tokens: 1,
+                },
+                &mut || Ok(()),
+                &native_phase::Recorder::new(false),
+            )
+            .unwrap();
+        let loaded = Arc::new(loaded);
         *runtime.entry("plan").unwrap().loaded.lock().unwrap() = Some(loaded.clone());
         std::fs::remove_file(&fixture.path).unwrap();
         assert_eq!(
@@ -2593,6 +2646,72 @@ models:
 
     #[cfg(feature = "test-fault-injection")]
     #[test]
+    fn token_sink_reuses_storage_and_preserves_rendering_policy() -> Result<()> {
+        let fixture = WorkerFaultFixture::new()?;
+        let tokenizer = Qwen2Tokenizer::from_gguf(&Gguf::open(&fixture.path)?)?;
+        let mut chunks = Vec::new();
+        let mut callback = |piece: &str| {
+            chunks.push(piece.to_owned());
+            Ok(())
+        };
+        let mut sink = Utf8Sink::new(&mut callback);
+        sink.push_token(&tokenizer, 1, true)?;
+        let storage = sink.pending.as_ptr();
+        sink.push_token(&tokenizer, 0, false)?;
+        sink.push_token(&tokenizer, 1, false)?;
+        sink.push_token(&tokenizer, 0, false)?;
+        assert_eq!(sink.pending.as_ptr(), storage);
+        assert_eq!(sink.finish()?, "<eos>aa");
+        assert_eq!(chunks, ["<eos>", "a", "a"]);
+        Ok(())
+    }
+
+    #[cfg(feature = "test-fault-injection")]
+    #[test]
+    fn cold_admission_returns_special_token_ids_without_reusing_them_on_warm_requests() -> Result<()>
+    {
+        let fixture = WorkerFaultFixture::new()?;
+        let mut model = ModelConfig::new("prompt", &fixture.path);
+        model.allow_unsafe_storage = true;
+        model.memory_budget_bytes = Some(16 * 1024 * 1024);
+        model.runtime_headroom_bytes = Some(0);
+        let runtime = NativeRuntime::new(RuntimeConfig {
+            models: vec![model],
+            ..RuntimeConfig::default()
+        })?;
+        let entry = runtime.entry("prompt")?;
+        let request = |text: &str| GenerateRequest {
+            model: "prompt".into(),
+            prompt: text.into(),
+            max_new_tokens: 1,
+        };
+        let (loaded, ids) = runtime.load_model(
+            &entry.config,
+            &request("a<eos>aa"),
+            &mut || Ok(()),
+            &native_phase::Recorder::new(false),
+        )?;
+        assert_eq!(ids, [0, 1, 0, 0]);
+        drop(ids);
+        *entry.loaded.lock().unwrap() = Some(Arc::new(loaded));
+
+        // An invalid warm prompt must fail before any tensor read, even
+        // after a successful cold bind with a valid, nonempty prompt.
+        let error = runtime
+            .generate(request("b"), &mut |_| panic!("unexpected generation"))
+            .unwrap_err();
+        assert!(error.to_string().contains("encoding prompt for model"));
+        let loaded = entry.loaded.lock().unwrap();
+        let probe = loaded.as_ref().unwrap().probe.read().unwrap();
+        let LoadedProbe::Cpu(LoadedWeights::Streaming(source)) = &*probe else {
+            panic!("fixture unexpectedly selected another weight source")
+        };
+        assert_eq!(source.stats()?.physical_reads(), 0);
+        Ok(())
+    }
+
+    #[cfg(feature = "test-fault-injection")]
+    #[test]
     fn native_unload_drops_a_published_streaming_source_without_inference() {
         let fixture = WorkerFaultFixture::new().unwrap();
         let mut model = ModelConfig::new("unload-fixture", &fixture.path);
@@ -2609,7 +2728,7 @@ models:
         })
         .unwrap();
         let entry = runtime.entry("unload-fixture").unwrap();
-        let loaded = runtime
+        let (loaded, _) = runtime
             .load_model(
                 &entry.config,
                 &GenerateRequest {
@@ -2650,6 +2769,34 @@ models:
         assert!(!listed[0].loaded);
         assert_eq!(listed[0].compatibility, ModelCompatibility::Unverified);
         runtime.unload("unload-fixture").unwrap();
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        feature = "hag-qwen3vl",
+        feature = "test-fault-injection"
+    ))]
+    #[test]
+    fn qwen3vl_registry_probe_neither_masks_a_dead_reader_nor_retains_it() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fixture = WorkerFaultFixture::new()?;
+        let checkpoint = Arc::new(Gguf::open_single(&fixture.path)?);
+        let reader = Arc::new(StreamingSource::with_tile_buffers(checkpoint, 4096, true)?);
+        let health = Arc::new(AtomicBool::new(true));
+        let probe = LoadedProbe::HagStreaming(health.clone(), Arc::downgrade(&reader));
+        assert!(probe.probe(0));
+        health.store(false, Ordering::Release);
+        assert!(!probe.probe(0));
+        health.store(true, Ordering::Release);
+        assert_eq!(
+            reader.terminate_prefetch_workers_for_test(Duration::from_secs(1))?,
+            1
+        );
+        assert!(!probe.probe(0));
+        let reader = Arc::try_unwrap(reader).expect("registry retained an owning reference");
+        assert_eq!(reader.finish()?.physical_reads(), 0);
+        assert!(!probe.probe(0));
+        Ok(())
     }
 
     #[cfg(feature = "test-fault-injection")]

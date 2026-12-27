@@ -19,10 +19,18 @@ pub(super) fn checkpoint() -> Result<Gguf> {
 }
 
 fn checkpoint_with_context(context: u32) -> Result<Gguf> {
+    checkpoint_with_geometry(context, 1, 1)
+}
+
+// Keep the 256-wide packed input rows while varying the Q/K head layout.
+pub(super) fn checkpoint_with_geometry(context: u32, heads: u32, kv_heads: u32) -> Result<Gguf> {
     fn string(bytes: &mut Vec<u8>, value: &str) {
         bytes.extend((value.len() as u64).to_le_bytes());
         bytes.extend(value.as_bytes());
     }
+    assert!(matches!(heads, 1 | 2 | 4 | 8) && kv_heads > 0 && heads.is_multiple_of(kv_heads));
+    let head_dim = 256 / heads;
+    let kv_rows = u64::from(kv_heads * head_dim);
     let mut header = b"GGUF".to_vec();
     header.extend(3u32.to_le_bytes());
     header.extend(14u64.to_le_bytes());
@@ -33,10 +41,10 @@ fn checkpoint_with_context(context: u32) -> Result<Gguf> {
     for (key, value) in [
         ("block_count", 1u32),
         ("embedding_length", 256),
-        ("attention.head_count", 1),
-        ("attention.head_count_kv", 1),
-        ("attention.key_length", 256),
-        ("attention.value_length", 256),
+        ("attention.head_count", heads),
+        ("attention.head_count_kv", kv_heads),
+        ("attention.key_length", head_dim),
+        ("attention.value_length", head_dim),
         ("feed_forward_length", 256),
         ("context_length", context),
     ] {
@@ -59,8 +67,8 @@ fn checkpoint_with_context(context: u32) -> Result<Gguf> {
         ("output.weight", 14, 2),
         ("blk.0.attn_norm.weight", 0, 1),
         ("blk.0.attn_q.weight", 12, 256),
-        ("blk.0.attn_k.weight", 13, 256),
-        ("blk.0.attn_v.weight", 14, 256),
+        ("blk.0.attn_k.weight", 13, kv_rows),
+        ("blk.0.attn_v.weight", 14, kv_rows),
         ("blk.0.attn_q_norm.weight", 0, 1),
         ("blk.0.attn_k_norm.weight", 0, 1),
         ("blk.0.attn_output.weight", 12, 256),
@@ -71,15 +79,24 @@ fn checkpoint_with_context(context: u32) -> Result<Gguf> {
     ] {
         string(&mut header, name);
         header.extend((if rows == 1 { 1u32 } else { 2 }).to_le_bytes());
-        header.extend(256u64.to_le_bytes());
+        let columns = match name {
+            "blk.0.attn_q_norm.weight" | "blk.0.attn_k_norm.weight" => head_dim,
+            _ => 256,
+        };
+        header.extend(u64::from(columns).to_le_bytes());
         if rows > 1 {
             header.extend(rows.to_le_bytes());
         }
         header.extend(kind.to_le_bytes());
         header.extend((data.len() as u64).to_le_bytes());
         if kind == 0 {
-            for _ in 0..256 {
-                data.extend(1f32.to_le_bytes());
+            for col in 0..columns {
+                let scale = if columns == 256 {
+                    1.0
+                } else {
+                    0.75 + col as f32 / 256.0
+                };
+                data.extend(scale.to_le_bytes());
             }
             continue;
         }

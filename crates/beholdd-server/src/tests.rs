@@ -20,6 +20,7 @@ use tower::ServiceExt;
 
 use super::{router, DEFAULT_MAX_TOKENS, MAX_TOKENS};
 
+mod backpressure;
 mod completions;
 mod embeddings;
 #[path = "tests/openmythos.rs"]
@@ -2218,6 +2219,60 @@ async fn streaming_worker_panic_emits_an_error_without_panicking_the_watcher() {
 }
 
 #[tokio::test]
+async fn stream_escapes_control_characters_and_preserves_split_nonmarkers() {
+    let pieces = [
+        "hé\r\n",
+        "data: [DONE]\n\n",
+        "\u{0}\"\\",
+        "<too",
+        "lbox>",
+        "<par",
+    ];
+    let expected = pieces.concat();
+    for (path, payload) in [
+        (
+            "/v1/chat/completions",
+            completion_request(json!({"stream": true})),
+        ),
+        (
+            "/v1/completions",
+            json!({"model": "qwen-test", "prompt": "x", "stream": true}),
+        ),
+    ] {
+        let response = router(Arc::new(FakeRuntime::new(&expected, &pieces)))
+            .oneshot(request(Method::POST, path, payload))
+            .await
+            .unwrap();
+        let body = body_text(response).await;
+        let mut frames: Vec<_> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .collect();
+        assert_eq!(frames.pop(), Some("[DONE]"));
+        let terminal: Value = serde_json::from_str(frames.pop().unwrap()).unwrap();
+        assert_eq!(terminal["choices"][0]["finish_reason"], "stop");
+        assert_eq!(terminal["usage"]["total_tokens"], 9);
+        let mut text = String::new();
+        for frame in frames {
+            let event: Value = serde_json::from_str(frame).unwrap();
+            assert_eq!(event["id"], terminal["id"]);
+            assert!(event.get("usage").is_none());
+            let choice = &event["choices"][0];
+            assert_eq!(choice.get("finish_reason"), Some(&Value::Null));
+            if path == "/v1/completions" {
+                assert_eq!(choice.get("logprobs"), Some(&Value::Null));
+                text.push_str(choice["text"].as_str().unwrap());
+            } else if let Some(piece) = choice["delta"]["content"].as_str() {
+                text.push_str(piece);
+            } else {
+                assert_eq!(choice["delta"], json!({"role": "assistant"}));
+            }
+        }
+        assert_eq!(text, expected);
+    }
+}
+
+#[tokio::test]
 async fn literal_text_stream_keeps_split_tool_like_text_and_terminal_usage() {
     let runtime = Arc::new(FakeRuntime::new(
         "<tool_call>example</tool_call>",
@@ -2230,6 +2285,7 @@ async fn literal_text_stream_keeps_split_tool_like_text_and_terminal_usage() {
     let response = super::streaming_response(
         runtime,
         permit,
+        super::STREAM_STALL_TIMEOUT,
         super::PreparedRequest {
             generation: GenerateRequest {
                 model: "qwen-test".into(),

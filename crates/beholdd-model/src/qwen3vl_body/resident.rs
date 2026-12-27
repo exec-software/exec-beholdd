@@ -9,10 +9,11 @@ use crate::{
     GenerateOutput, GenerationFinishReason, Qwen3Moe,
 };
 use beholdd_backend::{
-    execution::{CommandList, F32TensorView, LinearMode},
+    execution::{CommandList, ExecutionRequest, F32TensorView, LinearMode},
     RopeLayout,
 };
 use beholdd_format::GgufTensor;
+use std::sync::Arc;
 
 mod attention;
 mod cache;
@@ -26,6 +27,7 @@ mod visual;
 use visual::{DecoderImage, ImageInput};
 
 const MAX_POSITIONS: usize = 2048;
+const HEAD_BATCH: usize = 4;
 #[cfg(all(target_os = "linux", feature = "hag-native"))]
 const SWIGLU_SLICE: usize = 4096;
 
@@ -53,8 +55,8 @@ impl Shape {
     fn scratch_len(self, width: usize) -> usize {
         width * (2 * self.dim + self.shared_width() + self.head_dim) + self.vocab
     }
-    fn row_len(self, width: usize) -> usize {
-        self.vocab.max(width * self.ff.max(self.dim))
+    fn host_row_len(self) -> usize {
+        self.vocab.max(self.head_dim)
     }
 }
 
@@ -69,6 +71,7 @@ pub struct ResidentPlan {
     norms: Vec<GgufTensor>,
     cache: CacheLayout,
     batch_rows: bool,
+    batch_heads: bool,
 }
 
 /// Cumulative work on a prepared graph, including successful prefixes of
@@ -191,6 +194,7 @@ impl TextPlan {
         Ok(ResidentPlan {
             cache: CacheLayout::streamed(text.memory().packed_bytes),
             batch_rows: false,
+            batch_heads: false,
             text,
             shape,
             capacity,
@@ -201,7 +205,7 @@ impl TextPlan {
 
 impl ResidentPlan {
     /// Submit two or four independent overwrite projections of the same
-    /// packed tile together. Scaled residuals and scalar steps stay serial.
+    /// packed tile together. Scaled residuals and scalar projections stay serial.
     /// Cancellation is observed between groups, never inside a shared fence.
     #[must_use]
     pub fn with_row_batching(mut self) -> Self {
@@ -212,6 +216,20 @@ impl ResidentPlan {
     /// Whether eligible prompt rows share a submission.
     pub fn row_batching(&self) -> bool {
         self.batch_rows
+    }
+
+    /// Normalize four adjacent Q or K heads together during prefill and
+    /// decode. Each row and projection has its own groups. Remaining heads
+    /// and all rotary transforms stay serial. Independent of row batching.
+    #[must_use]
+    pub fn with_head_batching(mut self) -> Self {
+        self.batch_heads = true;
+        self
+    }
+
+    /// Whether full groups of four heads share RMSNorm stages.
+    pub fn head_batching(&self) -> bool {
+        self.batch_heads
     }
 
     /// Number of positions in the private, fixed-size cache.
@@ -229,10 +247,14 @@ impl ResidentPlan {
     }
 
     /// Peak logical storage. Includes the checker, device-side rotary
-    /// coefficients and one private host row, reused for sentinel writes.
+    /// coefficients and one private host row shared by scores and rotary tables.
     pub fn memory(&self) -> TextMemory {
         let width = self.text.prefill.tokens();
         let mut memory = self.text.memory();
+        // The same fixed host slot reads F32 norms during preparation.
+        // Its largest norm is the full model width, even if packed
+        // projections use unusually narrow tiles.
+        memory.source_tile_bytes = memory.source_tile_bytes.max(4 * self.shape.dim as u64);
         memory.packed_bytes = self.cache.peak_packed_bytes;
         memory.tensor_bytes = self.kv_bytes()
             + self.norm_bytes()
@@ -244,7 +266,7 @@ impl ResidentPlan {
         let snapshots = 4
             * (2 * width * self.shape.dim + 2 * self.capacity * self.shape.kv() + self.capacity)
                 as u64;
-        memory.host_row_bytes = 4 * self.shape.row_len(width) as u64
+        memory.host_row_bytes = 4 * self.shape.host_row_len() as u64
             + CHECKER_HOST_BYTES.max(snapshots)
             + self.weight_cache().host_bytes;
         memory
@@ -284,8 +306,45 @@ impl ResidentPlan {
         limits: TextMemory,
         control: &mut dyn FnMut() -> Result<()>,
     ) -> Result<PreparedResident<'a>> {
+        Self::prepare_binding(
+            Binding::Borrowed {
+                plan: self,
+                device,
+                source,
+            },
+            limits,
+            control,
+        )
+    }
+
+    /// Prepare a graph that retains its plan, execution device and weight
+    /// source across requests without borrowing the caller's runtime state.
+    pub fn prepare_owned(
+        self: Arc<Self>,
+        device: Arc<dyn ExecutionDevice>,
+        source: Arc<dyn WeightSource>,
+        limits: TextMemory,
+        control: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<PreparedResident<'static>> {
+        Self::prepare_binding(
+            Binding::Owned {
+                plan: self,
+                device,
+                source,
+            },
+            limits,
+            control,
+        )
+    }
+
+    fn prepare_binding<'a>(
+        binding: Binding<'a>,
+        limits: TextMemory,
+        control: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<PreparedResident<'a>> {
+        let (plan, device, source) = binding.parts();
         control()?;
-        let need = self.memory();
+        let need = plan.memory();
         ensure!(
             need.packed_bytes <= limits.packed_bytes
                 && need.tensor_bytes <= limits.tensor_bytes
@@ -294,13 +353,13 @@ impl ResidentPlan {
             "resident graph exceeds limits: need {need:?}, have {limits:?}"
         );
         ensure!(
-            source.checkpoint_id() == self.text.checkpoint,
+            source.checkpoint_id() == plan.text.checkpoint,
             "foreign resident source"
         );
         ensure!(
             device.supports(GgmlType(12))
                 && device.supports(GgmlType(14))
-                && self
+                && plan
                     .text
                     .layers
                     .iter()
@@ -308,7 +367,7 @@ impl ResidentPlan {
                     .all(|m| device.supports(m.kind())),
             "unsupported resident graph weight format"
         );
-        self.check_spec(
+        plan.check_spec(
             device
                 .finite_check_spec()
                 .context("resident graph requires finite checks")?,
@@ -316,16 +375,16 @@ impl ResidentPlan {
         let checker = device.prepare_finite_check()?;
         control()?;
         let kv = device
-            .allocate_f32(self.kv_bytes() as usize / 4)?
+            .allocate_f32(plan.kv_bytes() as usize / 4)?
             .full_view();
         control()?;
-        let scratch = Scratch::new(self.shape, self.text.prefill.tokens(), device)?;
+        let scratch = Scratch::new(plan.shape, plan.text.prefill.tokens(), device)?;
         control()?;
         let buffer = device
-            .allocate_f32(self.norm_bytes() as usize / 4)?
+            .allocate_f32(plan.norm_bytes() as usize / 4)?
             .full_view();
         let mut offset = 0;
-        let mut next = self.norms.iter();
+        let mut next = plan.norms.iter();
         let mut upload = || -> Result<F32TensorView> {
             control()?;
             let t = next.next().context("resident norm missing")?;
@@ -344,8 +403,8 @@ impl ResidentPlan {
             offset += vals.len();
             Ok(view)
         };
-        let mut norms = Vec::with_capacity(self.text.layers.len());
-        for _ in &self.text.layers {
+        let mut norms = Vec::with_capacity(plan.text.layers.len());
+        for _ in &plan.text.layers {
             norms.push(Norms {
                 attn: upload()?,
                 q: upload()?,
@@ -357,13 +416,10 @@ impl ResidentPlan {
         ensure!(offset == buffer.len(), "incomplete resident norm upload");
         control()?;
         let mut stats = ResidentStats::default();
-        let cache = self
+        let cache = plan
             .cache
-            .prepare(&self.text, device, source, &mut stats, control)?;
+            .prepare(&plan.text, device, source, &mut stats, control)?;
         Ok(PreparedResident {
-            plan: self,
-            device,
-            source,
             kv,
             scratch,
             norms,
@@ -371,6 +427,7 @@ impl ResidentPlan {
             checker,
             cache,
             stats,
+            binding,
         })
     }
 
@@ -427,12 +484,39 @@ impl Scratch {
     }
 }
 
+enum Binding<'a> {
+    Borrowed {
+        plan: &'a ResidentPlan,
+        device: &'a dyn ExecutionDevice,
+        source: &'a dyn WeightSource,
+    },
+    Owned {
+        plan: Arc<ResidentPlan>,
+        device: Arc<dyn ExecutionDevice>,
+        source: Arc<dyn WeightSource>,
+    },
+}
+
+impl Binding<'_> {
+    fn parts(&self) -> (&ResidentPlan, &dyn ExecutionDevice, &dyn WeightSource) {
+        match self {
+            Self::Borrowed {
+                plan,
+                device,
+                source,
+            } => (*plan, *device, *source),
+            Self::Owned {
+                plan,
+                device,
+                source,
+            } => (plan.as_ref(), device.as_ref(), source.as_ref()),
+        }
+    }
+}
+
 /// A serialized execution binding. Each request owns only the visible prefix
 /// of its fixed KV storage. Existing cache contents are never imported.
 pub struct PreparedResident<'a> {
-    plan: &'a ResidentPlan,
-    device: &'a dyn ExecutionDevice,
-    source: &'a dyn WeightSource,
     kv: F32TensorView,
     scratch: Scratch,
     norms: Vec<Norms>,
@@ -440,6 +524,8 @@ pub struct PreparedResident<'a> {
     checker: FiniteCheck,
     stats: ResidentStats,
     cache: PreparedCache,
+    // Fields drop in declaration order. Release all device handles first.
+    binding: Binding<'a>,
 }
 
 struct Run<'a> {
@@ -452,30 +538,54 @@ struct Run<'a> {
     stats: &'a mut ResidentStats,
     cache: &'a PreparedCache,
     batch_rows: bool,
+    batch_heads: bool,
     next_body_matrix: usize,
     host: Vec<f32>,
     frequencies: Vec<f64>,
     visual: Option<&'a DecoderImage<'a>>,
 }
 
+// Decode already has an exact row view. For prefill, split relative to
+// this chunk's arena/KV slice and keep only the admitted rows on the stack.
+fn with_projection_rows(
+    flat: &F32TensorView,
+    stride: usize,
+    rows: usize,
+    apply: impl FnOnce(&[F32TensorView]) -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        stride > 0 && rows.checked_mul(stride) == Some(flat.len()),
+        "resident projection chunk shape"
+    );
+    let row = |i: usize| flat.view(i * stride, stride);
+    match rows {
+        1 => apply(std::slice::from_ref(flat)),
+        2 => apply(&[row(0)?, row(1)?]),
+        4 => apply(&[row(0)?, row(1)?, row(2)?, row(3)?]),
+        _ => anyhow::bail!("invalid resident projection chunk width"),
+    }
+}
+
 impl Run<'_> {
     fn submit(&mut self, commands: &CommandList) -> Result<()> {
         (self.poll)()?;
-        let batch = self.device.record(commands)?;
-        (self.poll)()?;
-        let submission = self.device.submit(&batch)?;
-        self.device.wait(&submission)?;
+        crate::execution::execute_once(
+            self.device,
+            ExecutionRequest::Commands(commands),
+            self.poll,
+        )?;
         (self.poll)()
     }
 
     fn poison(&mut self, view: &F32TensorView) -> Result<()> {
         (self.poll)()?;
-        let data = self
-            .host
-            .get_mut(..view.len())
-            .context("resident sentinel extent")?;
-        data.fill(f32::NAN);
-        self.device.write_f32(view, data)?;
+        // Keep the admitted chunk bound independent of host staging.
+        let t = self.scratch;
+        ensure!(
+            view.len() <= t.scores.len().max(t.gate.len()).max(t.hidden.len()),
+            "resident sentinel extent"
+        );
+        self.device.fill_f32(view, f32::NAN)?;
         Ok(())
     }
 
@@ -525,21 +635,30 @@ impl Run<'_> {
         rows: usize,
         mode: LinearMode,
     ) -> Result<()> {
-        let views = |flat: &F32TensorView, n: usize| -> Result<Vec<_>> {
-            ensure!(flat.len() == rows * n, "resident projection chunk shape");
-            (0..rows).map(|i| Ok(flat.view(i * n, n)?)).collect()
-        };
+        with_projection_rows(input, matrix.cols(), rows, |inputs| {
+            with_projection_rows(output, matrix.rows(), rows, |outputs| {
+                self.project_rows(matrix, inputs, outputs, mode)
+            })
+        })
+    }
+
+    fn project_rows(
+        &mut self,
+        matrix: &Projection,
+        inputs: &[F32TensorView],
+        outputs: &[F32TensorView],
+        mode: LinearMode,
+    ) -> Result<()> {
+        let rows = inputs.len();
         let mut chunk = ChunkStreamStats::default();
-        let inputs = views(input, matrix.cols())?;
-        let outputs = views(output, matrix.rows())?;
         let prefix = self.cache.body.get(self.next_body_matrix);
         if self.batch_rows && rows > 1 && matches!(mode, LinearMode::Overwrite) {
             matrix.plan.execute_independent_rows(
                 self.device,
                 self.source,
                 prefix,
-                &inputs,
-                &outputs,
+                inputs,
+                outputs,
                 &mut self.stats.body,
                 &mut chunk,
                 self.poll,
@@ -551,8 +670,8 @@ impl Run<'_> {
                 self.device,
                 self.source,
                 prefix,
-                &inputs,
-                &outputs,
+                inputs,
+                outputs,
                 mode,
                 &mut self.stats.body,
                 &mut chunk,
@@ -563,8 +682,8 @@ impl Run<'_> {
                 self.device,
                 self.source,
                 0..matrix.rows(),
-                &inputs,
-                &outputs,
+                inputs,
+                outputs,
                 mode,
                 &mut self.stats.body,
                 &mut chunk,
@@ -667,22 +786,42 @@ impl Run<'_> {
         let hidden = t.hidden.view(0, b * s.dim)?;
         self.poison(&hidden)?;
         // A rotary pair is shared by every layer at the same absolute position.
-        let mut rope = Vec::with_capacity(b);
-        for (i, &id) in ids.iter().enumerate() {
+        let mut prepare_row = |i: usize| {
             let position = start + i;
             let destination = hidden.view(i * s.dim, s.dim)?;
             if !self.upload_image_row(position, &destination)? {
                 plan.text.embedding.embedding_row(
                     self.device,
                     self.source,
-                    id as usize,
+                    ids[i] as usize,
                     &destination,
                     &mut self.stats.body,
                     self.poll,
                 )?;
             }
-            rope.push(self.rotary_tables(i, position)?);
-        }
+            self.rotary_tables(i, position)
+        };
+        let (single, pair, quad);
+        let rope: &[_] = match b {
+            1 => {
+                single = [prepare_row(0)?];
+                &single
+            }
+            2 => {
+                pair = [prepare_row(0)?, prepare_row(1)?];
+                &pair
+            }
+            4 => {
+                quad = [
+                    prepare_row(0)?,
+                    prepare_row(1)?,
+                    prepare_row(2)?,
+                    prepare_row(3)?,
+                ];
+                &quad
+            }
+            _ => unreachable!("validated resident chunk width"),
+        };
         self.check(&hidden)?;
         self.next_body_matrix = 0;
         let span = plan.capacity * s.kv();
@@ -690,7 +829,7 @@ impl Run<'_> {
             let weights = norms.get(i).context("missing resident norm views")?;
             let keys = kv.view(2 * i * span, span)?;
             let values = kv.view((2 * i + 1) * span, span)?;
-            self.attention(layer, b, start, &keys, &values, weights, &rope)
+            self.attention(layer, b, start, &keys, &values, weights, rope)
                 .with_context(|| format!("resident layer {i} attention"))?;
             self.feed_forward(layer, weights, b)
                 .with_context(|| format!("resident layer {i} FFN"))?;
@@ -759,7 +898,7 @@ impl Run<'_> {
         }
         (self.poll)()?;
         let row = &mut self.host[..s.vocab];
-        self.device.read_f32(&t.scores, row)?;
+        self.device.read_f32_scratch(&t.scores, row)?;
         let token = greedy_token(row)?;
         self.stats.score_rows = self
             .stats
@@ -876,9 +1015,8 @@ impl PreparedResident<'_> {
         mut emit: impl FnMut(u32) -> Result<()>,
         mut observe: impl FnMut(&[f32]) -> Result<()>,
     ) -> Result<GenerateOutput> {
-        let plan = self.plan;
+        let (plan, device, source) = self.binding.parts();
         let shape = plan.shape;
-        let source = self.source;
         self.stats.kv_positions = 0;
         let result = Qwen3Moe::with_prefetch_cleanup(source, || {
             ensure!(
@@ -896,7 +1034,7 @@ impl PreparedResident<'_> {
             let visual = if let Some(features) = features {
                 // Check cancellation before scanning the borrowed feature matrices.
                 control()?;
-                Some(features.bind(model, prompt, self.device)?)
+                Some(features.bind(model, prompt, device)?)
             } else {
                 model.validate_text_tokens(prompt)?;
                 None
@@ -913,18 +1051,19 @@ impl PreparedResident<'_> {
             result.generated.try_reserve_exact(steps)?;
             let width = plan.text.prefill.tokens();
             let mut host = Vec::new();
-            host.try_reserve_exact(shape.row_len(width))?;
-            host.resize(shape.row_len(width), f32::NAN);
+            host.try_reserve_exact(shape.host_row_len())?;
+            host.resize(shape.host_row_len(), f32::NAN);
             let mut run = Run {
                 shape,
                 scratch: &self.scratch,
-                device: self.device,
+                device,
                 source,
                 checker: &mut self.checker,
                 poll: &mut control,
                 stats: &mut self.stats,
                 cache: &self.cache,
                 batch_rows: plan.batch_rows,
+                batch_heads: plan.batch_heads,
                 next_body_matrix: 0,
                 host,
                 frequencies: rope_frequencies(shape.base, shape.head_dim)?,
@@ -969,4 +1108,41 @@ impl PreparedResident<'_> {
 
 fn chunk_width(remaining: usize, width: usize) -> usize {
     1usize << remaining.min(width).ilog2()
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+    use beholdd_backend::execution::CpuExecutionDevice;
+
+    #[test]
+    fn projection_rows_preserve_nonzero_offsets_and_independent_strides() -> Result<()> {
+        let storage = CpuExecutionDevice::new().allocate_f32(48)?;
+        for rows in [1, 2, 4] {
+            let input = storage.view(3, rows * 5)?;
+            let output = storage.view(27, rows * 3)?;
+            with_projection_rows(&input, 5, rows, |xs| {
+                with_projection_rows(&output, 3, rows, |ys| {
+                    assert_eq!((xs.len(), ys.len()), (rows, rows));
+                    for i in 0..rows {
+                        assert_eq!((xs[i].offset(), xs[i].len()), (3 + i * 5, 5));
+                        assert_eq!((ys[i].offset(), ys[i].len()), (27 + i * 3, 3));
+                    }
+                    if rows == 1 {
+                        assert!(std::ptr::eq(&xs[0], &input));
+                        assert!(std::ptr::eq(&ys[0], &output));
+                    }
+                    Ok(())
+                })
+            })?;
+        }
+        for (len, stride, rows) in [(9, 3, 3), (7, 2, 4), (0, 0, 1), (2, usize::MAX, 2)] {
+            let view = storage.view(1, len)?;
+            assert!(
+                with_projection_rows(&view, stride, rows, |_| panic!("invalid rows accepted"))
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
 }

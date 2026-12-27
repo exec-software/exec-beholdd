@@ -105,7 +105,6 @@ impl Projection {
         &self,
         device: &dyn ExecutionDevice,
         input: &[f32],
-        poison: &[f32],
         control: &mut dyn FnMut() -> Result<()>,
     ) -> Result<(F32TensorView, F32TensorView)> {
         control()?;
@@ -116,7 +115,7 @@ impl Projection {
         device.write_f32(&x, input)?;
         control()?;
         // Poison the entire device destination, including every tail tile.
-        device.write_f32(&y, poison)?;
+        device.fill_f32(&y, f32::NAN)?;
         Ok((x, y))
     }
 
@@ -130,7 +129,7 @@ impl Projection {
     ) -> Result<()> {
         for (view, row) in views.iter().zip(scratch.chunks_exact_mut(self.rows())) {
             control()?;
-            device.read_f32(view, row)?;
+            device.read_f32_scratch(view, row)?;
         }
         ensure!(
             scratch.iter().all(|x| x.is_finite()),
@@ -154,7 +153,7 @@ impl Projection {
         stats: &mut StreamStats,
     ) -> Result<()> {
         let mut scratch = self.scratch(device, source, 1, input, output, control)?;
-        let (x, y) = self.views(device, input, &scratch, control)?;
+        let (x, y) = self.views(device, input, control)?;
         self.plan.execute_rows(
             device,
             source,
@@ -190,7 +189,7 @@ impl Projection {
         inputs.try_reserve_exact(tokens)?;
         outputs.try_reserve_exact(tokens)?;
         for row in input.chunks_exact(self.cols()) {
-            let (x, y) = self.views(device, row, &scratch[..self.rows()], control)?;
+            let (x, y) = self.views(device, row, control)?;
             inputs.push(x);
             outputs.push(y);
         }

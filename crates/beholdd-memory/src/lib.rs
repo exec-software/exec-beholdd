@@ -1,6 +1,6 @@
 //! Residency, streaming and the fit contract.
 //!
-//! Owns: residency, bounded weight-range caches, pinning, single-worker prefetch, and
+//! Owns: residency, bounded weight-range caches, pinning, pooled prefetch, and
 //! `FitPolicy` (Exact/Degrade/Refuse -- see docs/adr/0001-fit-contract.md). Prefetch uses
 //! the same format-neutral checked-range seam as foreground streaming.
 //!
@@ -34,6 +34,9 @@ use beholdd_format::{CheckpointId, RangeReader, WeightLocator, WeightRange};
 mod fit;
 mod process;
 mod storage;
+mod tile_buffers;
+
+use tile_buffers::TileBuffers;
 
 pub use fit::{
     ExactStreamingPlan, FitDecision, FitDegradation, FitEstimate, FitEstimateError, FitRefusal,
@@ -147,6 +150,26 @@ pub trait WeightSource: Send + Sync {
     ///
     /// `access` selects a retention policy only. It must never change the bytes returned.
     fn load_range(&self, range: &WeightRange, access: WeightAccess) -> Result<ResidentWeight>;
+
+    /// Like `load_range`, with a cancellation check for sources that can
+    /// abandon a wait on a dedicated tile reader. Synchronous reads are not
+    /// interruptible; callers still check control at tile boundaries.
+    fn load_range_controlled(
+        &self,
+        range: &WeightRange,
+        access: WeightAccess,
+        _control: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<ResidentWeight> {
+        self.load_range(range, access)
+    }
+
+    /// Whether packed row executors may hint the next tile of the current
+    /// scan. Opt in only for a dedicated queue: cancelling a scan also
+    /// cancels any speculative work on that source. Ordinary model-level
+    /// prefetch phases must not compete with these hints.
+    fn tile_read_ahead(&self) -> bool {
+        false
+    }
 
     /// Submit one ordered phase of speculative reads.
     ///
@@ -448,10 +471,11 @@ impl WeightSource for FullyResidentSource {
 /// Independent byte limits for retained weights and speculative reads.
 ///
 /// The sum is checked whenever the configuration is constructed or extended so every
-/// reported total is exact. No cache allocates its budget up front. Queue depth bounds
+/// reported total is exact. Caches do not allocate their budgets up front.
+/// The separate serialized tile reader preallocates its I/O buffers. Queue depth bounds
 /// attached/current-generation speculative-request metadata. Because an active system
-/// read cannot be interrupted, cancellation may leave at most one detached worker-owned
-/// record until that read returns; [`CacheStats::prefetch_detached`] exposes it.
+/// read cannot be interrupted, cancellation may leave one detached record per busy
+/// worker until its read returns; [`CacheStats::prefetch_detached`] exposes the count.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CacheConfig {
     pinned_bytes: u64,
@@ -536,7 +560,7 @@ impl CacheConfig {
         self.prefetch_workers
     }
 
-    /// Whether a worker should be started for this configuration.
+    /// Whether to start the prefetch worker pool for this configuration.
     pub fn prefetch_enabled(self) -> bool {
         self.prefetch_bytes != 0 && self.prefetch_queue_depth != 0 && self.prefetch_workers != 0
     }
@@ -736,7 +760,7 @@ impl CacheStats {
         self.prefetch_wasted_bytes
     }
 
-    /// Completed physical read attempts started by the speculative worker.
+    /// Completed physical read attempts started by prefetch workers.
     pub fn prefetch_physical_reads(self) -> u64 {
         self.prefetch_physical_reads
     }
@@ -773,18 +797,18 @@ impl CacheStats {
 
     /// Cancelled active reads detached from the current generation.
     ///
-    /// The single-worker design makes this value at most one. Its bytes remain included
-    /// in the reading and reserved-byte counters until the system read returns.
+    /// Each worker can own at most one detached read. Its bytes remain included in
+    /// the reading and reserved-byte counters until the system read returns.
     pub fn prefetch_detached(self) -> usize {
         self.prefetch_detached
     }
 
-    /// Largest observed detached active-read count; at most one.
+    /// Largest observed detached active-read count, bounded by the worker count.
     pub fn prefetch_detached_peak(self) -> usize {
         self.prefetch_detached_peak
     }
 
-    /// Speculative requests currently waiting for the single worker.
+    /// Speculative requests currently waiting for an available worker.
     pub fn prefetch_queued(self) -> usize {
         self.prefetch_queued
     }
@@ -794,7 +818,7 @@ impl CacheStats {
         self.prefetch_queued_peak
     }
 
-    /// Speculative reads currently executing; zero or one for this source.
+    /// Speculative reads currently executing, including detached reads.
     pub fn prefetch_reading(self) -> usize {
         self.prefetch_reading
     }
@@ -804,7 +828,7 @@ impl CacheStats {
         self.prefetch_reading_peak
     }
 
-    /// Bytes reserved by the currently executing speculative read.
+    /// Bytes reserved by all currently executing speculative reads.
     pub fn prefetch_reading_bytes(self) -> u64 {
         self.prefetch_reading_bytes
     }
@@ -1035,6 +1059,43 @@ impl CacheState {
     fn forget_prefetch(&mut self) {
         self.prefetch_outstanding -= 1;
     }
+
+    fn useful_prefetch(&mut self, bytes: u64, hidden_nanos: u64) {
+        self.prefetch_useful = self.prefetch_useful.saturating_add(1);
+        self.prefetch_useful_bytes = self.prefetch_useful_bytes.saturating_add(bytes);
+        self.prefetch_hidden_nanos = self.prefetch_hidden_nanos.saturating_add(hidden_nanos);
+    }
+
+    // Only the first delivery (or last cancellation) retires the reservation.
+    // Other waiters may still hold this Arc after the key has been reused.
+    fn finish_ready_prefetch(&mut self, flight: &Arc<Flight>, delivered: Option<u64>) {
+        if !same_flight(self, flight) {
+            return;
+        }
+        let bytes = flight.range.nbytes();
+        self.flights.remove(&flight.key);
+        self.forget_prefetch();
+        self.prefetch_ready -= 1;
+        self.prefetch_ready_bytes -= bytes;
+        if let Some(hidden_nanos) = delivered {
+            self.useful_prefetch(bytes, hidden_nanos);
+        } else {
+            self.prefetch_cancelled = self.prefetch_cancelled.saturating_add(1);
+            self.prefetch_wasted = self.prefetch_wasted.saturating_add(1);
+            self.prefetch_wasted_bytes = self.prefetch_wasted_bytes.saturating_add(bytes);
+        }
+    }
+
+    // Remove only this generation from lookup. The reader still owns its
+    // byte reservation until physical I/O finishes, even across a retry.
+    fn detach_prefetch(&mut self, flight: &Arc<Flight>) {
+        if same_flight(self, flight) {
+            self.flights.remove(&flight.key);
+            self.forget_prefetch();
+            self.prefetch_detached += 1;
+            self.prefetch_detached_peak = self.prefetch_detached_peak.max(self.prefetch_detached);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1050,13 +1111,16 @@ enum FlightState {
         origin: ReadOrigin,
         demand_access: Option<WeightAccess>,
         demanded_at: Option<Instant>,
+        // Only dedicated read-ahead supports withdrawing a pending demand.
+        waiters: usize,
         cancel_requested: bool,
     },
     Ready {
         weight: ResidentWeight,
         prefetched: bool,
         consumed: bool,
-        read_nanos: u64,
+        hidden_nanos: u64,
+        waiters: usize,
     },
     Failed {
         message: Arc<str>,
@@ -1099,6 +1163,7 @@ impl Flight {
                 origin: ReadOrigin::Foreground,
                 demand_access: Some(access),
                 demanded_at: None,
+                waiters: 0,
                 cancel_requested: false,
             }),
             ready: Condvar::new(),
@@ -1106,25 +1171,59 @@ impl Flight {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct SharedState {
     cache: Mutex<CacheState>,
     worker_wake: Condvar,
+    tile_buffers: Option<TileBuffers>,
 }
 
 struct PhysicalRead {
     result: Result<ResidentWeight>,
     started: Instant,
     nanos: u64,
+    attempted: bool,
 }
 
-fn physical_read(checkpoint: &dyn RangeReader, range: &WeightRange) -> PhysicalRead {
-    let started = Instant::now();
-    let result = ResidentWeight::load_range(checkpoint, range);
-    PhysicalRead {
-        result,
-        started,
-        nanos: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+impl PhysicalRead {
+    fn completed(started: Instant, result: Result<ResidentWeight>) -> Self {
+        Self {
+            result,
+            started,
+            nanos: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            attempted: true,
+        }
+    }
+
+    fn refused(error: anyhow::Error) -> Self {
+        Self {
+            result: Err(error),
+            started: Instant::now(),
+            nanos: 0,
+            attempted: false,
+        }
+    }
+
+    fn record(&self, state: &mut CacheState, prefetch: bool) {
+        if self.attempted {
+            state.record_physical_read(
+                self.result.as_ref().ok().map(|weight| weight.len() as u64),
+                self.nanos,
+                prefetch,
+            );
+        }
+    }
+}
+
+impl SharedState {
+    fn physical_read(&self, checkpoint: &dyn RangeReader, range: &WeightRange) -> PhysicalRead {
+        if let Some(buffers) = &self.tile_buffers {
+            return buffers.read(checkpoint, range);
+        }
+        PhysicalRead::completed(
+            Instant::now(),
+            ResidentWeight::load_range(checkpoint, range),
+        )
     }
 }
 
@@ -1284,6 +1383,7 @@ fn prefetch_worker(
                     origin: ReadOrigin::Prefetch,
                     demand_access: None,
                     demanded_at: None,
+                    waiters: 0,
                     cancel_requested: false,
                 };
                 state.reserve_prefetch_read(candidate.range.nbytes());
@@ -1292,7 +1392,7 @@ fn prefetch_worker(
             }
         };
 
-        let physical = physical_read(checkpoint.as_ref(), &flight.range);
+        let physical = shared.physical_read(checkpoint.as_ref(), &flight.range);
         let mut state = match shared.cache.lock() {
             Ok(state) => state,
             Err(_) => return,
@@ -1301,22 +1401,17 @@ fn prefetch_worker(
             Ok(state) => state,
             Err(_) => return,
         };
-        let (demand_access, demanded_at, cancel_requested) = match *flight_state {
+        let (demand_access, demanded_at, cancel_requested, waiters) = match *flight_state {
             FlightState::Reading {
                 origin: ReadOrigin::Prefetch,
                 demand_access,
                 demanded_at,
                 cancel_requested,
-                ..
-            } => (demand_access, demanded_at, cancel_requested),
+                waiters,
+            } => (demand_access, demanded_at, cancel_requested, waiters),
             _ => return,
         };
-        let result_bytes = physical
-            .result
-            .as_ref()
-            .ok()
-            .map(|weight| weight.len() as u64);
-        state.record_physical_read(result_bytes, physical.nanos, true);
+        physical.record(&mut state, true);
         state.finish_prefetch_reading(flight.range.nbytes());
 
         if (cancel_requested || state.shutdown) && demand_access.is_none() {
@@ -1324,7 +1419,8 @@ fn prefetch_worker(
                 state.prefetch_detached -= 1;
             }
             state.prefetch_cancelled = state.prefetch_cancelled.saturating_add(1);
-            if let Some(bytes) = result_bytes {
+            if let Ok(weight) = physical.result {
+                let bytes = weight.len() as u64;
                 state.prefetch_wasted = state.prefetch_wasted.saturating_add(1);
                 state.prefetch_wasted_bytes = state.prefetch_wasted_bytes.saturating_add(bytes);
             }
@@ -1336,23 +1432,19 @@ fn prefetch_worker(
         } else {
             match physical.result {
                 Ok(weight) => {
-                    if let Some(access) = demand_access {
+                    let hidden_nanos =
+                        hidden_prefetch_nanos(physical.started, physical.nanos, demanded_at);
+                    // A dedicated tile consumer may be polling control right
+                    // now. Keep its result charged and unconsumed until a
+                    // waiter actually accepts delivery. General cache waits
+                    // are irrevocable and can still populate retention here.
+                    let committed = demand_access.filter(|_| waiters == 0);
+                    if let Some(access) = committed {
                         if same_flight(&state, &flight) {
                             state.flights.remove(&flight.key);
                             state.forget_prefetch();
                         }
-                        state.prefetch_useful = state.prefetch_useful.saturating_add(1);
-                        state.prefetch_useful_bytes = state
-                            .prefetch_useful_bytes
-                            .saturating_add(weight.len() as u64);
-                        state.prefetch_hidden_nanos =
-                            state
-                                .prefetch_hidden_nanos
-                                .saturating_add(hidden_prefetch_nanos(
-                                    physical.started,
-                                    physical.nanos,
-                                    demanded_at,
-                                ));
+                        state.useful_prefetch(weight.len() as u64, hidden_nanos);
                         retain_weight(
                             config,
                             &mut state,
@@ -1361,12 +1453,6 @@ fn prefetch_worker(
                             flight.range.nbytes(),
                             &weight,
                         );
-                        *flight_state = FlightState::Ready {
-                            weight,
-                            prefetched: true,
-                            consumed: true,
-                            read_nanos: physical.nanos,
-                        };
                     } else {
                         state.prefetch_ready += 1;
                         state.prefetch_ready_bytes += flight.range.nbytes();
@@ -1378,13 +1464,14 @@ fn prefetch_worker(
                         state.prefetch_reserved_bytes_peak = state
                             .prefetch_reserved_bytes_peak
                             .max(state.prefetch_reading_bytes + state.prefetch_ready_bytes);
-                        *flight_state = FlightState::Ready {
-                            weight,
-                            prefetched: true,
-                            consumed: false,
-                            read_nanos: physical.nanos,
-                        };
                     }
+                    *flight_state = FlightState::Ready {
+                        weight,
+                        prefetched: true,
+                        consumed: committed.is_some(),
+                        hidden_nanos,
+                        waiters,
+                    };
                 }
                 Err(error) => {
                     let message: Arc<str> = format!("{error:#}").into();
@@ -1400,6 +1487,11 @@ fn prefetch_worker(
             }
         }
         flight.ready.notify_all();
+        // Release the worker's last reference before the cache unlocks.
+        // Otherwise even a consumed or cancelled result can briefly keep
+        // the next foreground read from acquiring its already-budgeted slot.
+        drop(flight_state);
+        drop(flight);
         shared.worker_wake.notify_all();
     }
 }
@@ -1414,8 +1506,26 @@ fn prefetch_worker(
 pub struct StreamingSource {
     checkpoint: Arc<dyn RangeReader>,
     config: CacheConfig,
+    tile_read_ahead: bool,
     shared: Arc<SharedState>,
     workers: Vec<JoinHandle<()>>,
+}
+
+// A control callback runs with no source locks held. It can unwind as well
+// as return an error. Neither may leave a phantom demand on the reader.
+struct TileWaitPoll<'a> {
+    source: &'a StreamingSource,
+    flight: &'a Arc<Flight>,
+    started: Instant,
+    armed: bool,
+}
+
+impl Drop for TileWaitPoll<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.source.abandon_tile_wait(self.flight, self.started);
+        }
+    }
 }
 
 impl fmt::Debug for StreamingSource {
@@ -1429,33 +1539,136 @@ impl fmt::Debug for StreamingSource {
 }
 
 impl StreamingSource {
+    // A dedicated worker must not inherit an unbounded RUST_MIN_STACK.
+    // Allow one active flight plus a detached generation, queue, index,
+    // thread handle and guard page. General runtime headroom remains separate.
+    const TILE_STACK_BYTES: usize = 2 << 20;
+    const TILE_METADATA_BYTES: u64 = 64 << 10;
+
+    /// Additional process reservation for [`Self::with_tile_read_ahead`].
+    /// Also applies to [`Self::with_tile_buffers`] with read-ahead enabled.
+    /// This includes one speculative payload, not the caller's foreground
+    /// tile, upload staging or any device memory. Does not start a worker.
+    pub fn tile_read_ahead_bytes(max_tile_bytes: u64) -> Result<u64> {
+        if max_tile_bytes == 0 {
+            return Err(anyhow!("tile read-ahead requires a positive tile size"));
+        }
+        max_tile_bytes
+            .checked_add(Self::TILE_STACK_BYTES as u64 + Self::TILE_METADATA_BYTES)
+            .context("tile read-ahead memory reservation overflows")
+    }
+
+    /// Start one reader for an ordered packed-tile scan. No pinned or
+    /// demand cache is retained. Consume each hint before issuing the next;
+    /// idle or cancelled scans must not leave a speculative phase attached.
+    pub fn with_tile_read_ahead(
+        checkpoint: Arc<dyn RangeReader>,
+        max_tile_bytes: u64,
+    ) -> Result<Self> {
+        Self::tile_read_ahead_bytes(max_tile_bytes)?;
+        let config = CacheConfig::new(0, 0)?.with_prefetch(max_tile_bytes, 1, 1)?;
+        Self::start_with_spawner(checkpoint, config, true, None, Self::spawn_worker)
+    }
+
+    /// Prepare a serialized scan of bounded, exact ranges. Allocates one
+    /// foreground buffer and, with read-ahead, a second buffer and one worker.
+    /// Budget `max_tile_bytes` for the lifetime of the source plus
+    /// [`Self::tile_read_ahead_bytes`] if enabled. There is no payload cache.
+    ///
+    /// Release the foreground weight and all clones before the next demand.
+    /// Consume or cancel each hint before issuing another. Oversized reads
+    /// and reads with no free buffer fail without allocating a fallback.
+    /// Use [`Self::new`] for concurrent scans or unbounded foreground ranges.
+    pub fn with_tile_buffers(
+        checkpoint: Arc<dyn RangeReader>,
+        max_tile_bytes: u64,
+        read_ahead: bool,
+    ) -> Result<Self> {
+        let config = if read_ahead {
+            Self::tile_read_ahead_bytes(max_tile_bytes)?;
+            CacheConfig::default().with_prefetch(max_tile_bytes, 1, 1)?
+        } else {
+            CacheConfig::default()
+        };
+        let buffers = TileBuffers::new(max_tile_bytes, read_ahead)?;
+        Self::start_with_spawner(
+            checkpoint,
+            config,
+            read_ahead,
+            Some(buffers),
+            Self::spawn_worker,
+        )
+    }
+
+    /// Fixed payload capacity, including idle and foreground storage. Zero for
+    /// sources without reusable buffers. The second buffer, when present, is
+    /// already covered by the speculative payload allowance, not additive to it.
+    pub fn tile_buffer_bytes(&self) -> u64 {
+        self.shared
+            .tile_buffers
+            .as_ref()
+            .map_or(0, TileBuffers::bytes)
+    }
+
+    /// Count slots being filled, unavailable, or retained by a read handle
+    /// without waiting on I/O. Use only at serialized scan boundaries;
+    /// an in-flight or detached speculative read can still occupy one slot.
+    pub fn tile_buffers_in_use(&self) -> usize {
+        self.shared
+            .tile_buffers
+            .as_ref()
+            .map_or(0, TileBuffers::in_use)
+    }
+
     /// Create a streaming source with explicit pinned and demand-cache limits.
     pub fn new(checkpoint: Arc<dyn RangeReader>, config: CacheConfig) -> Result<Self> {
-        let shared = Arc::new(SharedState::default());
-        let mut workers = Vec::new();
+        Self::start_with_spawner(checkpoint, config, false, None, Self::spawn_worker)
+    }
+
+    fn spawn_worker(&self, index: usize) -> std::io::Result<JoinHandle<()>> {
+        let checkpoint = self.checkpoint.clone();
+        let shared = self.shared.clone();
+        let config = self.config;
+        let mut builder = thread::Builder::new().name(format!("beholdd-prefetch-{index}"));
+        if self.tile_read_ahead {
+            builder = builder.stack_size(Self::TILE_STACK_BYTES);
+        }
+        builder.spawn(move || prefetch_worker(checkpoint, config, shared))
+    }
+
+    fn start_with_spawner(
+        checkpoint: Arc<dyn RangeReader>,
+        config: CacheConfig,
+        tile_read_ahead: bool,
+        tile_buffers: Option<TileBuffers>,
+        mut spawn: impl FnMut(&Self, usize) -> std::io::Result<JoinHandle<()>>,
+    ) -> Result<Self> {
+        // Own each handle immediately so a later spawn error runs the usual
+        // shutdown, wake and join path instead of detaching idle workers.
+        let mut source = Self {
+            checkpoint,
+            config,
+            tile_read_ahead,
+            shared: Arc::new(SharedState {
+                tile_buffers,
+                ..SharedState::default()
+            }),
+            workers: Vec::new(),
+        };
         if config.prefetch_enabled() {
-            workers
+            source
+                .workers
                 .try_reserve_exact(config.prefetch_workers())
                 .map_err(|error| {
                     anyhow!("cannot allocate prefetch worker handle table: {error}")
                 })?;
             for index in 0..config.prefetch_workers() {
-                let worker_checkpoint = checkpoint.clone();
-                let worker_shared = shared.clone();
-                workers.push(
-                    thread::Builder::new()
-                        .name(format!("beholdd-prefetch-{index}"))
-                        .spawn(move || prefetch_worker(worker_checkpoint, config, worker_shared))
-                        .context("spawning bounded checkpoint-prefetch worker")?,
-                );
+                let worker =
+                    spawn(&source, index).context("spawning bounded checkpoint-prefetch worker")?;
+                source.workers.push(worker);
             }
         }
-        Ok(Self {
-            checkpoint,
-            config,
-            shared,
-            workers,
-        })
+        Ok(source)
     }
 
     /// Configured cache limits.
@@ -1475,10 +1688,9 @@ impl StreamingSource {
 
     /// Probe whether this source can still serve requests.
     ///
-    /// This checks the live cache state and every configured prefetch worker rather than
-    /// trusting the fact that construction once succeeded. A source with no prefetch
-    /// workers is healthy when its cache lock is usable; a configured worker that has
-    /// exited is a failed source even if foreground reads could otherwise continue.
+    /// This checks the live cache, any fixed tile buffers and every configured
+    /// worker. A poisoned slot or an exited worker fails the probe even if
+    /// other foreground reads could still succeed.
     pub fn probe(&self) -> Result<()> {
         let state = self
             .shared
@@ -1489,6 +1701,15 @@ impl StreamingSource {
             return Err(anyhow!("streaming weight source is shutting down"));
         }
         drop(state);
+
+        if self
+            .shared
+            .tile_buffers
+            .as_ref()
+            .is_some_and(TileBuffers::is_poisoned)
+        {
+            return Err(anyhow!("packed tile buffer is poisoned"));
+        }
 
         let stopped = self
             .workers
@@ -1551,12 +1772,12 @@ impl StreamingSource {
         Ok(self.workers.len())
     }
 
-    /// Cancel speculative work, wait for the worker's current positional read, and
+    /// Cancel speculative work, wait for all in-progress positional reads, and
     /// return a final telemetry snapshot.
     ///
     /// A positional read already in the kernel cannot be interrupted. This consuming
-    /// operation therefore may block until that one read returns, but guarantees that
-    /// its physical-I/O, cancellation, wasted-byte and reservation counters are present
+    /// operation therefore may block until every active read returns, but guarantees
+    /// that physical-I/O, cancellation, wasted-byte and reservation counters are present
     /// in the returned snapshot. Callers measuring model execution should stop their
     /// decode timer before invoking this drain.
     pub fn finish(mut self) -> Result<CacheStats> {
@@ -1658,15 +1879,7 @@ impl StreamingSource {
             .state
             .lock()
             .map_err(|_| anyhow!("streaming weight-flight lock is poisoned"))?;
-        state.record_physical_read(
-            physical
-                .result
-                .as_ref()
-                .ok()
-                .map(|weight| weight.len() as u64),
-            physical.nanos,
-            false,
-        );
+        physical.record(&mut state, false);
         if same_flight(&state, flight) {
             state.flights.remove(&flight.key);
         }
@@ -1684,7 +1897,8 @@ impl StreamingSource {
                     weight: weight.clone(),
                     prefetched: false,
                     consumed: true,
-                    read_nanos: physical.nanos,
+                    hidden_nanos: 0,
+                    waiters: 0,
                 };
             }
             Err(error) => {
@@ -1695,6 +1909,159 @@ impl StreamingSource {
             }
         }
         flight.ready.notify_all();
+        self.shared.worker_wake.notify_all();
+        Ok(())
+    }
+
+    fn wait_for_flight(
+        &self,
+        flight: &Arc<Flight>,
+        control: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<ResidentWeight> {
+        let started = Instant::now();
+        let mut flight_state = flight
+            .state
+            .lock()
+            .map_err(|_| anyhow!("streaming weight-flight lock is poisoned"))?;
+        while matches!(
+            *flight_state,
+            FlightState::Queued | FlightState::Reading { .. }
+        ) {
+            if matches!(
+                *flight_state,
+                FlightState::Reading {
+                    origin: ReadOrigin::Prefetch,
+                    ..
+                }
+            ) {
+                // A reader that unwinds during positional I/O owns
+                // no flight lock and cannot notify its waiters. Recheck
+                // worker liveness, not the speed of the storage.
+                // Never take the cache lock under the flight lock.
+                if self.workers.iter().any(JoinHandle::is_finished) {
+                    return Err(anyhow!("checkpoint-prefetch worker exited during read"));
+                }
+                let timeout;
+                (flight_state, timeout) = flight
+                    .ready
+                    .wait_timeout(flight_state, Duration::from_millis(250))
+                    .map_err(|_| anyhow!("streaming weight-flight lock is poisoned"))?;
+                if timeout.timed_out()
+                    && self.tile_read_ahead
+                    && matches!(*flight_state, FlightState::Reading { .. })
+                {
+                    // User control may itself consult this source. Never
+                    // invoke it with the cache or flight mutex held.
+                    drop(flight_state);
+                    let mut poll = TileWaitPoll {
+                        source: self,
+                        flight,
+                        started,
+                        armed: true,
+                    };
+                    let status = control();
+                    poll.armed = false;
+                    if let Err(error) = status {
+                        self.abandon_tile_wait(flight, started)?;
+                        return Err(error);
+                    }
+                    flight_state = flight
+                        .state
+                        .lock()
+                        .map_err(|_| anyhow!("streaming weight-flight lock is poisoned"))?;
+                }
+            } else {
+                flight_state = flight
+                    .ready
+                    .wait(flight_state)
+                    .map_err(|_| anyhow!("streaming weight-flight lock is poisoned"))?;
+            }
+        }
+        let waited = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let mut delivery = None;
+        let result = match &*flight_state {
+            FlightState::Ready {
+                weight,
+                consumed,
+                hidden_nanos,
+                ..
+            } => {
+                if !*consumed {
+                    delivery = Some(*hidden_nanos);
+                }
+                Ok(weight.clone())
+            }
+            FlightState::Failed { message, .. } => {
+                Err(anyhow!("checkpoint read failed: {message}"))
+            }
+            FlightState::Cancelled => Err(anyhow!(
+                "checkpoint read was cancelled before satisfying foreground demand"
+            )),
+            FlightState::Queued | FlightState::Reading { .. } => unreachable!(),
+        };
+        drop(flight_state);
+        let mut state = self
+            .shared
+            .cache
+            .lock()
+            .map_err(|_| anyhow!("streaming weight-cache lock is poisoned"))?;
+        state.foreground_wait_nanos = state.foreground_wait_nanos.saturating_add(waited);
+        if let Some(hidden_nanos) = delivery {
+            state.finish_ready_prefetch(flight, Some(hidden_nanos));
+            if !state.prefetch_queue.is_empty() {
+                self.shared.worker_wake.notify_all();
+            }
+        }
+        result
+    }
+
+    fn abandon_tile_wait(&self, flight: &Arc<Flight>, started: Instant) -> Result<()> {
+        let waited = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let mut state = self
+            .shared
+            .cache
+            .lock()
+            .map_err(|_| anyhow!("streaming weight-cache lock is poisoned"))?;
+        state.foreground_wait_nanos = state.foreground_wait_nanos.saturating_add(waited);
+        // The worker may have completed during the unlocked control check.
+        if !same_flight(&state, flight) {
+            return Ok(());
+        }
+        let mut flight_state = flight
+            .state
+            .lock()
+            .map_err(|_| anyhow!("streaming weight-flight lock is poisoned"))?;
+        match &mut *flight_state {
+            FlightState::Reading {
+                origin: ReadOrigin::Prefetch,
+                waiters,
+                demand_access,
+                demanded_at,
+                cancel_requested,
+            } => {
+                *waiters = waiters.checked_sub(1).context("missing tile read waiter")?;
+                if *waiters == 0 {
+                    *demand_access = None;
+                    *demanded_at = None;
+                    *cancel_requested = true;
+                    state.detach_prefetch(flight);
+                }
+            }
+            FlightState::Ready {
+                waiters,
+                consumed: false,
+                ..
+            } => {
+                *waiters = waiters
+                    .checked_sub(1)
+                    .context("missing ready tile waiter")?;
+                if *waiters == 0 {
+                    state.finish_ready_prefetch(flight, None);
+                    *flight_state = FlightState::Cancelled;
+                }
+            }
+            _ => return Ok(()),
+        }
         self.shared.worker_wake.notify_all();
         Ok(())
     }
@@ -1757,31 +2124,15 @@ impl StreamingSource {
                     ..
                 } if demand_access.is_none() => {
                     *cancel_requested = true;
-                    if same_flight(state, &flight) {
-                        state.flights.remove(&flight.key);
-                        state.forget_prefetch();
-                        state.prefetch_detached += 1;
-                        state.prefetch_detached_peak =
-                            state.prefetch_detached_peak.max(state.prefetch_detached);
-                    }
+                    state.detach_prefetch(&flight);
                 }
                 FlightState::Ready {
-                    weight,
                     prefetched: true,
                     consumed: false,
+                    waiters: 0,
                     ..
                 } => {
-                    let nbytes = weight.len() as u64;
-                    state.prefetch_ready -= 1;
-                    state.prefetch_ready_bytes -= nbytes;
-                    if same_flight(state, &flight) {
-                        state.flights.remove(&flight.key);
-                        state.forget_prefetch();
-                    }
-                    state.prefetch_cancelled = state.prefetch_cancelled.saturating_add(1);
-                    state.prefetch_wasted = state.prefetch_wasted.saturating_add(1);
-                    state.prefetch_wasted_bytes =
-                        state.prefetch_wasted_bytes.saturating_add(nbytes);
+                    state.finish_ready_prefetch(&flight, None);
                     *flight_state = FlightState::Cancelled;
                     flight.ready.notify_all();
                 }
@@ -1805,35 +2156,55 @@ impl StreamingSource {
 }
 
 impl WeightSource for StreamingSource {
+    fn tile_read_ahead(&self) -> bool {
+        self.tile_read_ahead
+    }
+
     fn checkpoint_id(&self) -> CheckpointId {
         self.checkpoint.checkpoint_id()
     }
 
     fn load_range(&self, range: &WeightRange, access: WeightAccess) -> Result<ResidentWeight> {
+        self.load_range_controlled(range, access, &mut || Ok(()))
+    }
+
+    fn load_range_controlled(
+        &self,
+        range: &WeightRange,
+        access: WeightAccess,
+        control: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<ResidentWeight> {
         self.checkpoint
             .validate_range(range)
             .context("validating streaming weight range before cache lookup")?;
         let nbytes = range.nbytes();
+        if !self.tile_read_ahead {
+            if let Some(buffers) = &self.shared.tile_buffers {
+                // One serialized caller, no worker and no retention. Nothing
+                // can join this read, so do not allocate a flight per tile.
+                let physical = buffers.read(self.checkpoint.as_ref(), range);
+                let mut state = self
+                    .shared
+                    .cache
+                    .lock()
+                    .map_err(|_| anyhow!("streaming weight-cache lock is poisoned"))?;
+                state.request(nbytes);
+                state.miss();
+                physical.record(&mut state, false);
+                return physical.result;
+            }
+        }
         let key = CacheKey {
             shard: range.shard(),
             start: range.start(),
             end: range.end(),
         };
-        {
-            let mut state = self
-                .shared
-                .cache
-                .lock()
-                .map_err(|_| anyhow!("streaming weight-cache lock is poisoned"))?;
-            state.request(nbytes);
-            self.shared.worker_wake.notify_all();
-        }
-
         enum Action {
             Read(Arc<Flight>),
             Wait(Arc<Flight>),
         }
 
+        let mut counted = false;
         loop {
             let action = {
                 let mut state = self
@@ -1841,6 +2212,14 @@ impl WeightSource for StreamingSource {
                     .cache
                     .lock()
                     .map_err(|_| anyhow!("streaming weight-cache lock is poisoned"))?;
+                // Count and join the flight under one lock. A request by
+                // itself doesn't free any space or queue work for a reader.
+                if !counted {
+                    state.request(nbytes);
+                    counted = true;
+                    #[cfg(test)]
+                    self.shared.worker_wake.notify_all();
+                }
                 if let Some(weight) = cached_weight(&mut state, key, access) {
                     state.hit(nbytes);
                     return Ok(weight);
@@ -1864,23 +2243,33 @@ impl WeightSource for StreamingSource {
                                 origin: ReadOrigin::Foreground,
                                 demand_access: Some(access),
                                 demanded_at: None,
+                                waiters: 0,
                                 cancel_requested: false,
                             };
-                            self.shared.worker_wake.notify_all();
+                            // A smaller successor may now fit the worker's
+                            // remaining budget even if the old head did not.
+                            if !state.prefetch_queue.is_empty() {
+                                self.shared.worker_wake.notify_all();
+                            }
                             Action::Read(flight.clone())
                         }
                         FlightState::Reading {
                             origin,
                             demand_access,
                             demanded_at,
+                            waiters,
                             ..
                         } => {
                             state.miss();
+                            if self.tile_read_ahead && *origin == ReadOrigin::Prefetch {
+                                *waiters = waiters
+                                    .checked_add(1)
+                                    .context("too many tile read waiters")?;
+                            }
                             if *origin == ReadOrigin::Prefetch && demand_access.is_none() {
                                 state.prefetch_late = state.prefetch_late.saturating_add(1);
                                 *demand_access = Some(access);
                                 *demanded_at = Some(Instant::now());
-                                self.shared.worker_wake.notify_all();
                             }
                             Action::Wait(flight.clone())
                         }
@@ -1888,22 +2277,17 @@ impl WeightSource for StreamingSource {
                             weight,
                             prefetched: true,
                             consumed,
-                            read_nanos,
+                            hidden_nanos,
+                            ..
                         } if !*consumed => {
                             let weight = weight.clone();
                             *consumed = true;
-                            state.prefetch_ready -= 1;
-                            state.prefetch_ready_bytes -= nbytes;
-                            state.forget_prefetch();
-                            state.flights.remove(&key);
-                            state.prefetch_useful = state.prefetch_useful.saturating_add(1);
-                            state.prefetch_useful_bytes =
-                                state.prefetch_useful_bytes.saturating_add(nbytes);
-                            state.prefetch_hidden_nanos =
-                                state.prefetch_hidden_nanos.saturating_add(*read_nanos);
+                            state.finish_ready_prefetch(&flight, Some(*hidden_nanos));
                             state.hit(nbytes);
                             retain_weight(self.config, &mut state, key, access, nbytes, &weight);
-                            self.shared.worker_wake.notify_all();
+                            if !state.prefetch_queue.is_empty() {
+                                self.shared.worker_wake.notify_all();
+                            }
                             return Ok(weight);
                         }
                         FlightState::Failed {
@@ -1947,46 +2331,11 @@ impl WeightSource for StreamingSource {
 
             match action {
                 Action::Read(flight) => {
-                    let physical = physical_read(self.checkpoint.as_ref(), range);
+                    let physical = self.shared.physical_read(self.checkpoint.as_ref(), range);
                     self.finish_foreground_read(&flight, access, &physical)?;
                     return physical.result;
                 }
-                Action::Wait(flight) => {
-                    let started = Instant::now();
-                    let mut flight_state = flight
-                        .state
-                        .lock()
-                        .map_err(|_| anyhow!("streaming weight-flight lock is poisoned"))?;
-                    while matches!(
-                        *flight_state,
-                        FlightState::Queued | FlightState::Reading { .. }
-                    ) {
-                        flight_state = flight
-                            .ready
-                            .wait(flight_state)
-                            .map_err(|_| anyhow!("streaming weight-flight lock is poisoned"))?;
-                    }
-                    let waited = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    let result = match &*flight_state {
-                        FlightState::Ready { weight, .. } => Ok(weight.clone()),
-                        FlightState::Failed { message, .. } => {
-                            Err(anyhow!("checkpoint read failed: {message}"))
-                        }
-                        FlightState::Cancelled => Err(anyhow!(
-                            "checkpoint read was cancelled before satisfying foreground demand"
-                        )),
-                        FlightState::Queued | FlightState::Reading { .. } => unreachable!(),
-                    };
-                    drop(flight_state);
-                    let mut state = self
-                        .shared
-                        .cache
-                        .lock()
-                        .map_err(|_| anyhow!("streaming weight-cache lock is poisoned"))?;
-                    state.foreground_wait_nanos =
-                        state.foreground_wait_nanos.saturating_add(waited);
-                    return result;
-                }
+                Action::Wait(flight) => return self.wait_for_flight(&flight, control),
             }
         }
     }
@@ -2010,12 +2359,19 @@ impl WeightSource for StreamingSource {
             .config
             .prefetch_queue_depth
             .saturating_sub(state.prefetch_outstanding);
-        let mut planned: Vec<(CacheKey, u64, WeightRange)> = Vec::new();
-        planned
-            .try_reserve(requests.len().min(available_slots))
+        // Packed scans submit thousands of single-range phases per token.
+        // Keep the first admission on the stack; only general multi-range
+        // phases need a temporary vector. Validate the whole phase before
+        // mutating counters or publishing any flight.
+        let mut first = None;
+        let mut rest: Vec<(CacheKey, u64, WeightRange)> = Vec::new();
+        rest.try_reserve(requests.len().min(available_slots).saturating_sub(1))
             .map_err(|error| anyhow!("cannot allocate prefetch admission plan: {error}"))?;
         let mut generation = state.next_generation;
         for request in requests {
+            if usize::from(first.is_some()) + rest.len() == available_slots {
+                break;
+            }
             let range = request.range;
             let key = CacheKey {
                 shard: range.shard(),
@@ -2030,35 +2386,42 @@ impl WeightSource for StreamingSource {
                 || range.nbytes() > self.config.prefetch_bytes
                 || retained
                 || state.flights.contains_key(&key)
-                || planned.iter().any(|(candidate, _, _)| *candidate == key)
-                || planned.len() >= available_slots
+                || first
+                    .iter()
+                    .chain(&rest)
+                    .any(|(candidate, _, _)| *candidate == key)
             {
                 continue;
             }
             generation = generation
                 .checked_add(1)
                 .context("streaming weight-flight generation overflows")?;
-            planned.push((key, generation, range));
+            let entry = (key, generation, range);
+            if first.is_none() {
+                first = Some(entry);
+            } else {
+                rest.push(entry);
+            }
         }
 
+        let planned = usize::from(first.is_some()) + rest.len();
         state
             .prefetch_queue
-            .try_reserve(planned.len())
+            .try_reserve(planned)
             .map_err(|error| anyhow!("cannot allocate bounded prefetch queue metadata: {error}"))?;
         state
             .flights
-            .try_reserve(planned.len())
+            .try_reserve(planned)
             .map_err(|error| anyhow!("cannot allocate bounded prefetch index metadata: {error}"))?;
 
         let submitted = u64::try_from(requests.len()).unwrap_or(u64::MAX);
-        let admitted = u64::try_from(planned.len()).unwrap_or(u64::MAX);
-        let skipped =
-            u64::try_from(requests.len().saturating_sub(planned.len())).unwrap_or(u64::MAX);
+        let admitted = u64::try_from(planned).unwrap_or(u64::MAX);
+        let skipped = u64::try_from(requests.len().saturating_sub(planned)).unwrap_or(u64::MAX);
         state.prefetch_submitted = state.prefetch_submitted.saturating_add(submitted);
         state.prefetch_admitted = state.prefetch_admitted.saturating_add(admitted);
         state.prefetch_skipped = state.prefetch_skipped.saturating_add(skipped);
         state.next_generation = generation;
-        for (key, generation, range) in planned {
+        for (key, generation, range) in first.into_iter().chain(rest) {
             let flight = Arc::new(Flight::queued(key, generation, range));
             state.prefetch_queue.push_back(flight.clone());
             state.flights.insert(key, flight);
@@ -2069,7 +2432,9 @@ impl WeightSource for StreamingSource {
                 .max(state.prefetch_outstanding);
             state.prefetch_queued_peak = state.prefetch_queued_peak.max(state.prefetch_queued);
         }
-        self.shared.worker_wake.notify_all();
+        if admitted != 0 {
+            self.shared.worker_wake.notify_all();
+        }
         Ok(())
     }
 
@@ -2366,6 +2731,7 @@ mod tests {
         permits: usize,
         release_all: bool,
         fail_starts: HashSet<u64>,
+        panic_at: Option<u64>,
     }
 
     #[derive(Debug)]
@@ -2454,7 +2820,7 @@ mod tests {
 
         fn read_span_into(&self, span: &CheckpointSpan, buf: &mut [u8]) -> Result<()> {
             self.inner.validate_span(span)?;
-            let fail = {
+            let (fail, panic) = {
                 let mut state = self.state.lock().unwrap();
                 state.calls.push((span.start(), span.end()));
                 self.changed.notify_all();
@@ -2464,10 +2830,18 @@ mod tests {
                 if !state.release_all {
                     state.permits -= 1;
                 }
-                state.fail_starts.contains(&span.start())
+                (
+                    state.fail_starts.contains(&span.start()),
+                    state.panic_at == Some(span.start()),
+                )
             };
 
+            assert!(!panic, "injected positional reader panic");
             let result = if fail {
+                // A failed positional read may already have modified its destination.
+                if let Some(first) = buf.first_mut() {
+                    *first = 0xff;
+                }
                 Err(anyhow!("injected read failure at {}", span.start()))
             } else {
                 self.inner.read_span_into(span, buf)
@@ -3118,6 +3492,506 @@ mod tests {
     }
 
     #[test]
+    fn direct_tile_buffer_is_reused_only_after_the_last_handle_drops() -> Result<()> {
+        let (dir, reader, locator) = delayed_fixture("tile-buffer-direct");
+        reader.release_everything();
+        assert!(StreamingSource::with_tile_buffers(reader.clone(), 0, false).is_err());
+        assert!(StreamingSource::with_tile_buffers(reader.clone(), u64::MAX, true).is_err());
+        let source = StreamingSource::with_tile_buffers(reader.clone(), 4, false)?;
+        assert_eq!(source.tile_buffer_bytes(), 4);
+        assert_eq!(source.tile_buffers_in_use(), 0);
+        assert!(!source.tile_read_ahead());
+        assert!(!source.config().prefetch_enabled());
+        let full = locator.range(0..4)?;
+        let tail = locator.range(6..8)?;
+        let oversized = locator.range(0..5)?;
+        assert!(source.load_range(&oversized, WeightAccess::Demand).is_err());
+        assert!(reader.calls().is_empty());
+
+        let tile = source.load_range(&full, WeightAccess::Cyclic)?;
+        let address = tile.bytes().as_ptr();
+        let held = tile.clone();
+        drop(tile);
+        assert_eq!(source.tile_buffers_in_use(), 1);
+        assert!(source.load_range(&tail, WeightAccess::Demand).is_err());
+        assert_eq!(reader.calls().len(), 1);
+        assert_eq!(source.stats()?.physical_reads(), 1);
+        assert_eq!(held.bytes(), &[10, 11, 12, 13]);
+        drop(held);
+        assert_eq!(source.tile_buffers_in_use(), 0);
+
+        reader.fail_at(tail.start());
+        let error = source.load_range(&tail, WeightAccess::Demand).unwrap_err();
+        assert!(format!("{error:#}").contains("injected read failure"));
+        assert_eq!(source.tile_buffers_in_use(), 0);
+        reader.state.lock().unwrap().fail_starts.clear();
+        let short = source.load_range(&tail, WeightAccess::Demand)?;
+        assert_eq!(short.bytes().as_ptr(), address);
+        assert_eq!(short.bytes(), &[16, 17]);
+        assert_eq!(short.into_bytes(), [16, 17]);
+        let again = source.load_range(&full, WeightAccess::Cyclic)?;
+        assert_eq!(again.bytes().as_ptr(), address);
+        assert_eq!(reader.calls().len(), 4);
+        let stats = source.finish()?;
+        assert_eq!(stats.cached_bytes(), 0);
+        assert_eq!(stats.physical_reads(), 4);
+        assert_eq!(stats.physical_read_failures(), 1);
+        assert_eq!(stats.read_bytes(), 10);
+        assert_eq!(again.bytes(), &[10, 11, 12, 13]);
+
+        // A speculative limit is not a foreground limit on an ordinary reader.
+        let ordinary = StreamingSource::with_tile_read_ahead(reader.clone(), 4)?;
+        assert_eq!(ordinary.tile_buffer_bytes(), 0);
+        let first = ordinary.load_range(&oversized, WeightAccess::Cyclic)?;
+        let other = ordinary.load_range(&full, WeightAccess::Demand)?;
+        assert_eq!(first.bytes(), &[10, 11, 12, 13, 14]);
+        assert_eq!(other.bytes(), again.bytes());
+        ordinary.finish()?;
+        std::fs::remove_dir_all(dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn buffered_reader_alternates_two_tiles_without_overwriting_live_uploads() -> Result<()> {
+        let (dir, reader, locator) = delayed_fixture("tile-buffer-overlap");
+        reader.release_everything();
+        let source = StreamingSource::with_tile_buffers(reader.clone(), 4, true)?;
+        assert!(source.tile_read_ahead());
+        assert_eq!(source.tile_buffer_bytes(), 8);
+        assert!(source
+            .load_range(&locator.whole_range(), WeightAccess::Cyclic)
+            .is_err());
+        assert!(reader.calls().is_empty());
+        let first = source.load_range(&locator.range(0..4)?, WeightAccess::Cyclic)?;
+        let address = first.bytes().as_ptr();
+        let second = locator.range(4..8)?;
+        source.prefetch_phase(&[WeightRequest::new(second, WeightAccess::Cyclic)])?;
+        source.wait_for_stats_for_test(|s| s.prefetch_ready() == 1)?;
+        let held = source.load_range(&second, WeightAccess::Cyclic)?;
+        assert_ne!(held.bytes().as_ptr(), address);
+        assert_eq!(source.tile_buffers_in_use(), 2);
+        let tail = locator.range(1..3)?;
+        assert!(source.load_range(&tail, WeightAccess::Cyclic).is_err());
+        assert_eq!(reader.calls().len(), 2);
+        assert_eq!(source.stats()?.physical_reads(), 2);
+        assert_eq!(first.bytes(), &[10, 11, 12, 13]);
+        drop(first);
+
+        // A partial worker failure must not publish a stale prefix, retry
+        // implicitly on demand, or consume the other live upload's slot.
+        reader.fail_at(tail.start());
+        source.prefetch_phase(&[WeightRequest::new(tail, WeightAccess::Cyclic)])?;
+        source.wait_for_stats_for_test(|s| s.prefetch_physical_read_failures() == 1)?;
+        let err = source.load_range(&tail, WeightAccess::Cyclic).unwrap_err();
+        assert!(format!("{err:#}").contains("injected read failure"));
+        assert_eq!(reader.calls().len(), 3);
+        assert_eq!(source.tile_buffers_in_use(), 1);
+        assert_eq!(source.stats()?.prefetch_outstanding(), 0);
+        reader.state.lock().unwrap().fail_starts.clear();
+
+        source.prefetch_phase(&[WeightRequest::new(tail, WeightAccess::Cyclic)])?;
+        source.wait_for_stats_for_test(|s| s.prefetch_ready() == 1)?;
+        let short = source.load_range(&tail, WeightAccess::Cyclic)?;
+        assert_eq!(short.bytes().as_ptr(), address);
+        assert_eq!(short.bytes(), &[11, 12]);
+        assert_eq!(held.bytes(), &[14, 15, 16, 17]);
+        assert_eq!(reader.calls().len(), 4);
+        let stats = source.finish()?;
+        assert_eq!(stats.cached_bytes(), 0);
+        assert_eq!(stats.physical_reads(), 4);
+        assert_eq!(stats.physical_read_failures(), 1);
+        assert_eq!(stats.prefetch_useful(), 2);
+        assert_eq!(stats.prefetch_reserved_bytes_peak(), 4);
+        assert_eq!(stats.prefetch_physical_read_bytes(), 6);
+        std::fs::remove_dir_all(dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn detached_tile_occupies_one_buffer_while_demand_takes_over_the_queued_retry() -> Result<()> {
+        let (dir, reader, locator) = delayed_fixture("tile-buffer-takeover");
+        let source = Arc::new(StreamingSource::with_tile_buffers(reader.clone(), 4, true)?);
+        let _release = ReleaseReadsOnDrop(reader.clone());
+        let range = locator.range(0..4)?;
+        let hint = WeightRequest::new(range, WeightAccess::Cyclic);
+        source.prefetch_phase(&[hint])?;
+        reader.wait_for_calls(1);
+        source.cancel_prefetch()?;
+        source.prefetch_phase(&[hint])?;
+        assert_eq!(source.stats()?.prefetch_queued(), 1);
+        let caller = source.clone();
+        let join = thread::spawn(move || caller.load_range(&range, WeightAccess::Cyclic));
+        reader.wait_for_calls(2);
+        let blocked = source.stats()?;
+        assert_eq!(source.tile_buffers_in_use(), 2);
+        assert_eq!(blocked.prefetch_detached(), 1);
+        assert_eq!(blocked.prefetch_reserved_bytes(), 4);
+        assert_eq!(blocked.prefetch_queued(), 0);
+        assert_eq!(blocked.prefetch_late(), 1);
+        reader.release_everything();
+        let retry = join.join().unwrap()?;
+        source.wait_for_stats_for_test(|s| s.prefetch_detached() == 0)?;
+        assert_eq!(source.tile_buffers_in_use(), 1);
+        assert_eq!(reader.calls(), vec![(range.start(), range.end()); 2]);
+        let next = source.load_range(&locator.range(4..8)?, WeightAccess::Cyclic)?;
+        assert_eq!(next.bytes(), &[14, 15, 16, 17]);
+        assert_eq!(retry.bytes(), &[10, 11, 12, 13]);
+        let stats = Arc::try_unwrap(source).unwrap().finish()?;
+        assert_eq!(stats.prefetch_cancelled(), 1);
+        assert_eq!(stats.prefetch_wasted_bytes(), 4);
+        assert_eq!(stats.physical_reads(), 3);
+        std::fs::remove_dir_all(dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_tile_wait_detaches_before_io_completes_and_retries_the_same_key() -> Result<()> {
+        let (dir, reader, locator) = delayed_fixture("tile-wait-cancel");
+        let source = Arc::new(StreamingSource::with_tile_read_ahead(reader.clone(), 4)?);
+        let _release = ReleaseReadsOnDrop(reader.clone());
+        let range = locator.range(0..4)?;
+        let hint = WeightRequest::new(range, WeightAccess::Cyclic);
+        source.prefetch_phase(&[hint])?;
+        reader.wait_for_calls(1);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let caller = source.clone();
+        let join = thread::spawn(move || {
+            let mut polls = 0;
+            let result = caller.load_range_controlled(&range, WeightAccess::Cyclic, &mut || {
+                // No other caller can hold either mutex while the worker is
+                // parked in the synthetic read. Fail instead of deadlocking.
+                let cache = caller
+                    .shared
+                    .cache
+                    .try_lock()
+                    .expect("control held the cache lock");
+                let flight = cache.flights.values().next().expect("missing tile flight");
+                assert!(
+                    flight.state.try_lock().is_ok(),
+                    "control held the flight lock"
+                );
+                drop(cache);
+                assert_eq!(caller.stats()?.prefetch_reading(), 1);
+                polls += 1;
+                if polls == 1 {
+                    return Ok(());
+                }
+                Err(anyhow!("client disconnected while waiting for tile"))
+            });
+            let _ = tx.send(result);
+        });
+        let error = rx.recv_timeout(Duration::from_secs(5))?.unwrap_err();
+        join.join().unwrap();
+        assert!(format!("{error:#}").contains("client disconnected while waiting for tile"));
+        let cancelled = source.stats()?;
+        assert_eq!(cancelled.physical_reads(), 0);
+        assert_eq!(cancelled.prefetch_outstanding(), 0);
+        assert_eq!(cancelled.prefetch_detached(), 1);
+        assert_eq!(cancelled.prefetch_reserved_bytes(), 4);
+        source.cancel_prefetch()?; // Request cleanup after the tile's own cancellation.
+        assert_eq!(source.stats()?.prefetch_detached(), 1);
+
+        // The abandoned read must not satisfy or erase a newer generation
+        // for the identical key. Only unblock that old read for now.
+        source.prefetch_phase(&[hint])?;
+        assert_eq!(source.stats()?.prefetch_queued(), 1);
+        reader.release_one();
+        reader.wait_for_calls(2);
+        assert_eq!(reader.calls(), vec![(range.start(), range.end()); 2]);
+        let retry = source.stats()?;
+        assert_eq!(retry.prefetch_detached(), 0);
+        assert_eq!(retry.prefetch_cancelled(), 1);
+        assert_eq!(retry.prefetch_wasted_bytes(), 4);
+        assert_eq!(retry.prefetch_outstanding(), 1);
+        reader.release_everything();
+        source.wait_for_stats_for_test(|s| s.prefetch_ready() == 1)?;
+        let weight = source.load_range_controlled(&range, WeightAccess::Cyclic, &mut || Ok(()))?;
+        assert_eq!(weight.bytes(), &[10, 11, 12, 13]);
+        let final_stats = Arc::try_unwrap(source).unwrap().finish()?;
+        assert_eq!(final_stats.physical_reads(), 2);
+        assert_eq!(final_stats.prefetch_useful(), 1);
+        assert_eq!(final_stats.prefetch_reserved_bytes_peak(), 4);
+        assert_eq!(final_stats.prefetch_reserved_bytes(), 0);
+        std::fs::remove_dir_all(dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn unwinding_tile_control_releases_the_only_demand() -> Result<()> {
+        let (dir, reader, locator) = delayed_fixture("tile-control-unwind");
+        let source = Arc::new(StreamingSource::with_tile_read_ahead(reader.clone(), 4)?);
+        let _release = ReleaseReadsOnDrop(reader.clone());
+        let range = locator.range(0..4)?;
+        source.prefetch_phase(&[WeightRequest::new(range, WeightAccess::Cyclic)])?;
+        reader.wait_for_calls(1);
+        let caller = source.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let join = thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                caller.load_range_controlled(&range, WeightAccess::Cyclic, &mut || {
+                    panic!("control callback failed")
+                })
+            }));
+            let _ = tx.send(outcome.is_err());
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(5))?);
+        join.join().unwrap();
+        source.probe()?;
+        let detached = source.stats()?;
+        assert_eq!(detached.prefetch_outstanding(), 0);
+        assert_eq!(detached.prefetch_detached(), 1);
+        assert_eq!(detached.prefetch_reserved_bytes(), 4);
+        reader.release_everything();
+        let settled = Arc::try_unwrap(source).unwrap().finish()?;
+        assert_eq!(settled.prefetch_wasted_bytes(), 4);
+        assert_eq!(settled.prefetch_useful(), 0);
+        assert_eq!(settled.prefetch_reserved_bytes(), 0);
+        std::fs::remove_dir_all(dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn tile_finishing_inside_control_is_only_useful_if_delivered() -> Result<()> {
+        let (dir, reader, locator) = delayed_fixture("tile-control-completion");
+        let source = Arc::new(StreamingSource::with_tile_read_ahead(reader.clone(), 4)?);
+        let _release = ReleaseReadsOnDrop(reader.clone());
+        let range = locator.range(0..4)?;
+        let hint = WeightRequest::new(range, WeightAccess::Cyclic);
+
+        // Both generations finish inside the unlocked callback. Refuse the
+        // first delivery, then demand a new read of the identical range.
+        for generation in 1..=2 {
+            source.prefetch_phase(&[hint])?;
+            reader.wait_for_calls(generation);
+            let caller = source.clone();
+            let gate = reader.clone();
+            let (tx, rx) = mpsc::sync_channel(1);
+            let join = thread::spawn(move || {
+                let mut control = || {
+                    gate.release_one();
+                    // Waiting just for the read syscall is insufficient: the
+                    // worker must have published its result under the lock.
+                    let ready = caller
+                        .wait_for_stats_for_test(|s| s.physical_reads() == generation as u64)?;
+                    assert_eq!(ready.prefetch_ready(), 1);
+                    assert_eq!(ready.prefetch_reserved_bytes(), 4);
+                    assert_eq!(ready.prefetch_useful(), 0);
+                    // Scan cleanup cannot discard an outstanding demand.
+                    caller.cancel_prefetch()?;
+                    assert_eq!(caller.stats()?.prefetch_ready(), 1);
+                    if generation == 1 {
+                        return Err(anyhow!("cancelled before delivery"));
+                    }
+                    Ok(())
+                };
+                let result =
+                    caller.load_range_controlled(&range, WeightAccess::Cyclic, &mut control);
+                let _ = tx.send(result);
+            });
+            let result = rx.recv_timeout(Duration::from_secs(12))?;
+            join.join().unwrap();
+            if generation == 1 {
+                let error = result.unwrap_err();
+                assert!(format!("{error:#}").contains("cancelled before delivery"));
+                let cancelled = source.stats()?;
+                assert_eq!(cancelled.prefetch_useful(), 0);
+                assert_eq!(cancelled.prefetch_useful_bytes(), 0);
+                assert_eq!(cancelled.prefetch_hidden_duration(), Duration::ZERO);
+                assert_eq!(cancelled.prefetch_cancelled(), 1);
+                assert_eq!(cancelled.prefetch_wasted(), 1);
+                assert_eq!(cancelled.prefetch_wasted_bytes(), 4);
+                assert_eq!(cancelled.prefetch_outstanding(), 0);
+                assert_eq!(cancelled.prefetch_detached(), 0);
+                assert_eq!(cancelled.prefetch_reserved_bytes(), 0);
+                source.cancel_prefetch()?;
+            } else {
+                assert_eq!(result?.bytes(), &[10, 11, 12, 13]);
+            }
+        }
+        assert_eq!(reader.calls(), vec![(range.start(), range.end()); 2]);
+        let settled = Arc::try_unwrap(source).unwrap().finish()?;
+        assert_eq!(settled.prefetch_physical_reads(), 2);
+        assert_eq!(settled.prefetch_useful(), 1);
+        assert_eq!(settled.prefetch_useful_bytes(), 4);
+        assert_eq!(settled.prefetch_cancelled(), 1);
+        assert_eq!(settled.prefetch_wasted(), 1);
+        assert_eq!(settled.prefetch_wasted_bytes(), 4);
+        assert_eq!(settled.prefetch_reserved_bytes_peak(), 4);
+        std::fs::remove_dir_all(dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn cancelling_one_tile_waiter_preserves_the_other_consumers_read() -> Result<()> {
+        let (dir, reader, locator) = delayed_fixture("tile-shared-cancel");
+        let source = Arc::new(StreamingSource::with_tile_read_ahead(reader.clone(), 4)?);
+        let _release = ReleaseReadsOnDrop(reader.clone());
+        let range = locator.range(0..4)?;
+        source.prefetch_phase(&[WeightRequest::new(range, WeightAccess::Cyclic)])?;
+        reader.wait_for_calls(1);
+
+        // The cancelling request owns the original demand. Let an ordinary
+        // consumer join that same flight before the control callback fails.
+        let bound = Duration::from_secs(5);
+        let (first_tx, first_rx) = mpsc::sync_channel(1);
+        let caller = source.clone();
+        let first = thread::spawn(move || {
+            let result = caller.load_range_controlled(&range, WeightAccess::Cyclic, &mut || {
+                // The request count and flight join share one cache lock.
+                if caller.stats()?.requests() == 2 {
+                    return Err(anyhow!("first consumer cancelled"));
+                }
+                Ok(())
+            });
+            let _ = first_tx.send(result);
+        });
+        source.wait_for_stats_for_test(|s| s.prefetch_late() == 1)?;
+        let (second_tx, second_rx) = mpsc::sync_channel(1);
+        let other = source.clone();
+        let second = thread::spawn(move || {
+            let _ = second_tx.send(other.load_range(&range, WeightAccess::Cyclic));
+        });
+        let error = first_rx.recv_timeout(bound)?.unwrap_err();
+        first.join().unwrap();
+        assert!(format!("{error:#}").contains("first consumer cancelled"));
+        source.cancel_prefetch()?;
+        let pending = source.stats()?;
+        assert_eq!(pending.prefetch_outstanding(), 1);
+        assert_eq!(pending.prefetch_detached(), 0);
+        assert_eq!(pending.prefetch_reserved_bytes(), 4);
+        {
+            let cache = source.shared.cache.lock().unwrap();
+            let flight = cache.flights.values().next().expect("lost shared flight");
+            assert!(matches!(
+                *flight.state.lock().unwrap(),
+                FlightState::Reading { waiters: 1, .. }
+            ));
+        }
+        reader.release_everything();
+        let weight = second_rx.recv_timeout(bound)??;
+        second.join().unwrap();
+        assert_eq!(weight.bytes(), &[10, 11, 12, 13]);
+        let settled = Arc::try_unwrap(source).unwrap().finish()?;
+        assert_eq!(settled.physical_reads(), 1);
+        assert_eq!(settled.prefetch_useful(), 1);
+        assert_eq!(settled.prefetch_cancelled(), 0);
+        assert_eq!(settled.prefetch_wasted(), 0);
+        assert_eq!(settled.prefetch_reserved_bytes(), 0);
+        std::fs::remove_dir_all(dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn controlled_tile_wait_does_not_change_shared_prefetch_or_direct_reads() -> Result<()> {
+        let (dir, reader, locator) = delayed_fixture("shared-wait-no-poll");
+        let config = CacheConfig::new(0, 0)?.with_prefetch(4, 1, 1)?;
+        let source = Arc::new(StreamingSource::new(reader.clone(), config)?);
+        let _release = ReleaseReadsOnDrop(reader.clone());
+        let range = locator.range(0..4)?;
+        source.prefetch_phase(&[WeightRequest::new(range, WeightAccess::Cyclic)])?;
+        reader.wait_for_calls(1);
+        let caller = source.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let join = thread::spawn(move || {
+            let result = caller.load_range_controlled(&range, WeightAccess::Cyclic, &mut || {
+                Err(anyhow!("shared wait unexpectedly polled control"))
+            });
+            let _ = tx.send(result);
+        });
+        source.wait_for_stats_for_test(|s| s.prefetch_late() == 1)?;
+        source.cancel_prefetch()?;
+        assert_eq!(source.stats()?.prefetch_detached(), 0);
+        reader.release_everything();
+        let weight = rx.recv_timeout(Duration::from_secs(5))??;
+        join.join().unwrap();
+        let stats = Arc::try_unwrap(source).unwrap().finish()?;
+        assert_eq!(stats.prefetch_useful(), 1);
+        assert_eq!(stats.physical_reads(), 1);
+        let direct = ResidentSource::new(reader.as_ref());
+        let reference = direct.load_range_controlled(&range, WeightAccess::Cyclic, &mut || {
+            Err(anyhow!("direct read unexpectedly polled control"))
+        })?;
+        assert_eq!(weight.bytes(), reference.bytes());
+        std::fs::remove_dir_all(dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn tile_reader_exit_releases_a_foreground_waiter_without_retry() -> Result<()> {
+        let (dir, reader, locator) = delayed_fixture("tile-reader-exit");
+        let source = Arc::new(StreamingSource::with_tile_buffers(reader.clone(), 4, true)?);
+        let _release = ReleaseReadsOnDrop(reader.clone());
+        let range = locator.range(0..4)?;
+        reader.state.lock().unwrap().panic_at = Some(range.start());
+        source.prefetch_phase(&[WeightRequest::new(range, WeightAccess::Cyclic)])?;
+        reader.wait_for_calls(1);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let caller = source.clone();
+        let join = thread::spawn(move || {
+            let _ = tx.send(caller.load_range(&range, WeightAccess::Cyclic));
+        });
+        source.wait_for_stats_for_test(|s| s.prefetch_late() == 1)?;
+        reader.release_one();
+        let err = rx.recv_timeout(Duration::from_secs(5))?.unwrap_err();
+        join.join().unwrap();
+        assert!(err.to_string().contains("worker exited during read"));
+        assert!(source.probe().is_err());
+        assert_eq!(reader.calls().len(), 1);
+        let source = Arc::try_unwrap(source).unwrap();
+        assert!(source
+            .finish()
+            .unwrap_err()
+            .to_string()
+            .contains("panicked"));
+        std::fs::remove_dir_all(dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn tile_read_ahead_has_a_separate_reservation_and_no_retention() -> Result<()> {
+        let (dir, reader, locator) = delayed_fixture("tile-read-ahead");
+        let ordinary = CacheConfig::new(0, 0)?.with_prefetch(4, 1, 1)?;
+        let general = StreamingSource::new(reader.clone(), ordinary)?;
+        assert!(!general.tile_read_ahead());
+        assert_eq!(general.tile_buffer_bytes(), 0);
+        general.finish()?;
+        assert!(StreamingSource::with_tile_read_ahead(reader.clone(), 0).is_err());
+        assert!(StreamingSource::tile_read_ahead_bytes(u64::MAX).is_err());
+        let reservation = StreamingSource::tile_read_ahead_bytes(4)?;
+        assert_eq!(reservation, 4 + (2 << 20) + (64 << 10));
+        let source = StreamingSource::with_tile_read_ahead(reader.clone(), 4)?;
+        let _release = ReleaseReadsOnDrop(reader.clone());
+        assert!(source.tile_read_ahead());
+        assert_eq!(source.config(), ordinary);
+        assert!(reader.calls().is_empty());
+        let first = locator.range(0..4)?;
+        let next = locator.range(4..8)?;
+        source.prefetch_phase(&[WeightRequest::new(first, WeightAccess::Cyclic)])?;
+        reader.wait_for_calls(1);
+        source.prefetch_phase(&[WeightRequest::new(next, WeightAccess::Cyclic)])?;
+        let blocked = source.stats()?;
+        assert_eq!(blocked.prefetch_admitted(), 1);
+        assert_eq!(blocked.prefetch_skipped(), 1);
+        assert_eq!(blocked.prefetch_reserved_bytes(), 4);
+        reader.release_everything();
+        source.wait_for_stats_for_test(|s| s.prefetch_ready() == 1)?;
+        for access in [WeightAccess::Cyclic, WeightAccess::Demand] {
+            assert_eq!(
+                source.load_range(&first, access)?.bytes(),
+                &[10, 11, 12, 13]
+            );
+        }
+        let stats = source.finish()?;
+        assert_eq!(stats.prefetch_useful(), 1);
+        assert_eq!(stats.cached_bytes(), 0);
+        assert_eq!(stats.physical_reads(), 2);
+        assert_eq!(stats.read_bytes(), 8);
+        assert_eq!(stats.prefetch_reserved_bytes_peak(), 4);
+        std::fs::remove_dir_all(dir).ok();
+        Ok(())
+    }
+
+    #[test]
     fn ready_prefetch_overlaps_prior_work_and_is_consumed_without_another_read() {
         let (dir, reader, locator) = delayed_fixture("prefetch-ready");
         let config = CacheConfig::new(0, 8)
@@ -3600,5 +4474,30 @@ mod tests {
         drop(source);
         std::fs::remove_dir_all(dir).ok();
         std::fs::remove_dir_all(foreign_dir).ok();
+    }
+
+    #[test]
+    fn failed_pool_start_joins_workers_before_returning_the_spawn_error() {
+        let (dir, reader, _) = delayed_fixture("prefetch-pool-start-failure");
+        let config = CacheConfig::default().with_prefetch(8, 3, 3).unwrap();
+        let err = StreamingSource::start_with_spawner(
+            reader.clone(),
+            config,
+            false,
+            None,
+            |source, i| {
+                if i == 2 {
+                    assert_eq!(source.workers.len(), 2);
+                    return Err(std::io::Error::other("injected spawn failure"));
+                }
+                source.spawn_worker(i)
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("injected spawn failure"));
+        // Both worker closures retain a reader even before their first poll.
+        assert_eq!(Arc::strong_count(&reader), 1);
+        assert!(reader.calls().is_empty());
+        std::fs::remove_dir_all(dir).ok();
     }
 }

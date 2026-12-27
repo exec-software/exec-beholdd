@@ -143,7 +143,7 @@ impl Guarded {
             .map(|x| f32::from_bits(!x.to_bits()))
             .collect();
         actual[writable.clone()].fill(f32::NAN);
-        device.read_f32(&self.view, &mut actual)?;
+        device.read_f32_scratch(&self.view, &mut actual)?;
         unchanged(&actual, &self.shadow, writable)?;
         Ok(actual)
     }
@@ -222,10 +222,8 @@ fn run(
                     scale: scale(),
                 },
             )?;
-            let batch = device.record(&commands)?;
-            ensure!(batch.len() == 1, "expected one attention command");
-            check(start)?;
-            device.wait(&device.submit(&batch)?)?;
+            ensure!(commands.len() == 1, "expected one attention command");
+            device.execute_once(ExecutionRequest::Commands(&commands), &mut poll)?;
         }
         check(start)?;
         device

@@ -142,6 +142,12 @@ pub fn contains_visual_control(text: &str) -> bool {
     VISION_CONTROLS.iter().any(|marker| text.contains(marker))
 }
 
+/// A text-only request or sampled token crossed into the visual vocabulary.
+/// This is a protocol restriction, not an execution-device failure.
+#[derive(Debug, thiserror::Error)]
+#[error("qwen3vl text-only execution does not accept visual tokens")]
+pub struct VisualTokenInText;
+
 impl QwenArchitecture {
     /// Whether this ID is a visual delimiter or placeholder in the bound text profile.
     pub const fn is_media_token(self, id: u32) -> bool {
@@ -152,7 +158,7 @@ impl QwenArchitecture {
 
     fn validate_text_tokens(self, tokens: &[u32]) -> Result<()> {
         if self == Self::Qwen3VlText && tokens.iter().any(|&id| self.is_media_token(id)) {
-            bail!("qwen3vl text-only execution does not accept visual tokens");
+            return Err(VisualTokenInText.into());
         }
         Ok(())
     }
@@ -891,13 +897,9 @@ impl Qwen3Moe {
         add(product(&[chunk, q_width])?, 4, 3)?; // q, q-normalised, attended
         add(product(&[chunk, kv_width])?, 4, 4)?; // k, v, k-normalised, cache append
 
-        // Qwen3-VL can share a packed decode across a small prompt tile.
-        // Budget for the widest eligible device even before device selection.
-        let tile = if self.architecture == QwenArchitecture::Qwen3VlText {
-            chunk.min(beholdd_backend::MAX_MATVEC_BATCH as u128)
-        } else {
-            1
-        };
+        // Every architecture can tile its shared projections. Budget for the
+        // widest eligible device even before device selection.
+        let tile = chunk.min(beholdd_backend::MAX_MATVEC_BATCH as u128);
         if tile > 1 {
             add(
                 beholdd_backend::cpu::Cpu::BATCH_ACCUMULATOR_BYTES as u128,
@@ -908,7 +910,14 @@ impl Qwen3Moe {
         add(dim, 4, tile + 1)?; // attention projection tile and final-normalised row
         add(product(&[chunk, self.cfg.n_experts as u128])?, 4, 1)?; // router probabilities
         add(product(&[chunk, self.cfg.n_experts_used as u128])?, 4, 2)?; // selected weights plus transient selection weights
-        add(self.cfg.expert_ff as u128, 4, 2 * tile)?; // gate and up
+
+        // Only dense FFNs share gate/up across positions. A routed expert
+        // still consumes one position at a time, in the selected order.
+        let ffn_tile = match self.architecture {
+            QwenArchitecture::Qwen3 | QwenArchitecture::Qwen3VlText => tile,
+            QwenArchitecture::Qwen3Moe => 1,
+        };
+        add(self.cfg.expert_ff as u128, 4, 2 * ffn_tile)?; // gate and up
         add(dim, 4, 3)?; // attention, FFN and output norm vectors
         add(self.cfg.head_dim as u128, 4, 2)?; // query and key norm vectors
         add(self.cfg.head_dim as u128, 4, 1)?; // cosine + sine combined
@@ -1486,7 +1495,10 @@ mod tests {
         assert!(vl.validate_text_tokens(&[151_651, 151_657]).is_ok());
         for id in 151_652..=151_656 {
             let prompt = [9707, id, 0];
-            assert!(vl.validate_text_tokens(&prompt).is_err());
+            assert!(vl
+                .validate_text_tokens(&prompt)
+                .unwrap_err()
+                .is::<VisualTokenInText>());
             for other in [QwenArchitecture::Qwen3, QwenArchitecture::Qwen3Moe] {
                 assert!(other.validate_text_tokens(&prompt).is_ok());
             }

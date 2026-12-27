@@ -116,10 +116,7 @@ impl VisionOp {
 impl CommandList {
     fn image_op(&mut self, op: VisionOp) -> Result<(), ExecutionError> {
         op.validate()?;
-        let command = Command::Vision(op);
-        self.accept_owners(&command)?;
-        self.commands.push(command);
-        Ok(())
+        self.append(Command::Vision(op))
     }
 
     /// Copy the exact bits of a row of 1..=4096 elements at execution time.

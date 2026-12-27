@@ -523,7 +523,7 @@ impl BoundPair {
         let source = ResidentSource::new(&self.text);
         let stops = [self.tokenizer.eos_token_id()];
         let mut sink = crate::native::Utf8Sink::new(on_text);
-        let push = |id| sink.push_bytes(&self.tokenizer.decode_bytes(&[id], false)?);
+        let push = |id| sink.push_token(&self.tokenizer, id, false);
         control()?;
         let image = pixels.is_some();
         let vision = ResidentSource::new(&self.projector);

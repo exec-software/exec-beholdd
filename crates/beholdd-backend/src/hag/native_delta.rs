@@ -388,7 +388,6 @@ impl NativeDeltaSequence {
                 Arc::new(NativeBatch {
                     inner: Arc::clone(&device.inner),
                     semantic_count: 4,
-                    independent_rows: false,
                     commands,
                     _retained: retained,
                 }),

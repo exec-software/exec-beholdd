@@ -47,6 +47,9 @@ pub enum ExecutionError {
     /// Tensor or weight dimensions do not satisfy the operation's contract.
     #[error("execution shape mismatch: {0}")]
     Shape(String),
+    /// A control callback interrupted execution at a defined phase boundary.
+    #[error("execution cancelled")]
+    Cancelled,
     /// A handle had the right owner but not the backend payload that owner creates.
     ///
     /// This indicates an implementation bug rather than malformed model input.
@@ -153,6 +156,20 @@ impl EncodedWeight {
 
     pub(crate) fn payload<T: Any>(&self) -> Option<&T> {
         self.resource.as_ref().downcast_ref::<T>()
+    }
+
+    /// After the backend has validated the encoded representation, retain
+    /// it directly when preparation needs no conversion or extra metadata.
+    #[cfg(all(target_os = "linux", feature = "hag-native"))]
+    pub(crate) fn as_prepared(&self) -> PreparedWeight {
+        PreparedWeight::new(
+            self.owner,
+            self.kind,
+            self.rows,
+            self.cols,
+            self.byte_len,
+            Arc::clone(&self.resource),
+        )
     }
 }
 
@@ -461,6 +478,31 @@ pub(crate) enum Command {
 }
 
 impl Command {
+    // Both list and direct recording validate shape and scale here. The
+    // receiving list or device must still validate ownership and aliasing.
+    pub(crate) fn validate_linear(
+        output: &F32TensorView,
+        input: &F32TensorView,
+        weight: &PreparedWeight,
+        mode: LinearMode,
+    ) -> Result<(), ExecutionError> {
+        if input.len != weight.cols || output.len != weight.rows {
+            return Err(ExecutionError::Shape(format!(
+                "linear weight is {}x{}, got input={} output={}",
+                weight.rows, weight.cols, input.len, output.len
+            )));
+        }
+        if let LinearMode::ScaledAdd { scale } = mode {
+            if !scale.is_finite() {
+                return Err(ExecutionError::Shape(format!(
+                    "linear scaled-add multiplier must be finite, got {scale}"
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
     fn for_each_owner(
         &self,
         mut visit: impl FnMut(&'static str, ExecutionOwner) -> Result<(), ExecutionError>,
@@ -546,18 +588,78 @@ impl Command {
     }
 }
 
+// Most per-head operations are recorded and discarded one at a time. Keep
+// exactly one command inline and spill only after a second validated append.
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // Boxing the inline command would defeat this storage.
+enum CommandStorage {
+    Inline(Option<Command>),
+    Many(Vec<Command>),
+}
+
+impl Default for CommandStorage {
+    fn default() -> Self {
+        Self::Inline(None)
+    }
+}
+
+impl CommandStorage {
+    fn as_slice(&self) -> &[Command] {
+        match self {
+            Self::Inline(slot) => slot.as_slice(),
+            Self::Many(commands) => commands,
+        }
+    }
+
+    fn try_reserve(&mut self, additional: usize) -> Result<(), ExecutionError> {
+        let required = self.as_slice().len().saturating_add(additional);
+        let allocation = |slots: usize| DeviceError::Allocation {
+            device: "host",
+            bytes: slots.saturating_mul(std::mem::size_of::<Command>()),
+            purpose: "execution command list",
+        };
+        match self {
+            Self::Inline(_) if required <= 1 => {}
+            Self::Inline(slot) => {
+                // Keep the first command intact until the whole spill fits.
+                let capacity = required.max(4);
+                let mut commands = Vec::new();
+                commands
+                    .try_reserve_exact(capacity)
+                    .map_err(|_| allocation(capacity))?;
+                commands.extend(slot.take());
+                *self = Self::Many(commands);
+            }
+            Self::Many(commands) => commands
+                .try_reserve(additional)
+                .map_err(|_| allocation(required))?,
+        }
+        Ok(())
+    }
+
+    fn try_push(&mut self, command: Command) -> Result<(), ExecutionError> {
+        self.try_reserve(1)?;
+        match self {
+            Self::Inline(slot) => *slot = Some(command),
+            Self::Many(commands) => commands.push(command),
+        }
+        Ok(())
+    }
+}
+
 /// A backend-neutral sequence of semantic tensor operations.
 ///
 /// Commands execute in insertion order. Each command observes writes made by earlier
 /// commands in the same list. Overlapping views are permitted; every command behaves as
 /// though all of its input operands were snapshotted before its destination is written.
 /// A list may contain resources from only one execution-device owner.
+/// A failed append, including a storage allocation failure, preserves the list.
 /// A backend may refuse unsupported operations or aliasing at [`ExecutionDevice::record`];
 /// building a valid list alone does not establish backend capability.
 #[derive(Debug, Clone, Default)]
 pub struct CommandList {
     owner: Option<ExecutionOwner>,
-    commands: Vec<Command>,
+    commands: CommandStorage,
     independent_rows: bool,
 }
 
@@ -606,6 +708,47 @@ impl CommandList {
         Ok(list)
     }
 
+    /// Seal four independent weighted RMS normalizations into one command list.
+    ///
+    /// Each contiguous input and output row has `weight.len()` elements.
+    /// All four rows share the same resident weight and epsilon. The output
+    /// must be disjoint from both read operands, which may overlap each other.
+    /// All views must belong to one device. The list and its clones are sealed.
+    ///
+    /// CPU recording executes four ordinary [`Self::rmsnorm`] commands at any
+    /// nonzero row width. Native grouping is opt-in for Qwen3-VL language
+    /// profiles only, with 1..=256 elements per row. Normalization and weighting
+    /// each have their own fence shared across the four rows.
+    pub fn independent_rmsnorm_rows(
+        output: &F32TensorView,
+        input: &F32TensorView,
+        weight: &F32TensorView,
+        eps: f32,
+    ) -> Result<Self, ExecutionError> {
+        let width = weight.len();
+        if width == 0 || width.checked_mul(4) != Some(input.len()) || output.len() != input.len() {
+            return Err(ExecutionError::Shape(
+                "independent RMSNorm requires four nonempty rows of the shared weight width".into(),
+            ));
+        }
+        if output.overlaps(input) || output.overlaps(weight) {
+            return Err(ExecutionError::Shape(
+                "independent RMSNorm output must be disjoint from the input and weight".into(),
+            ));
+        }
+        let mut list = Self::new();
+        for row in 0..4 {
+            list.rmsnorm(
+                &output.view(row * width, width)?,
+                &input.view(row * width, width)?,
+                Some(weight),
+                eps,
+            )?;
+        }
+        list.independent_rows = true;
+        Ok(list)
+    }
+
     #[cfg(all(target_os = "linux", feature = "hag-native"))]
     pub(crate) fn has_independent_rows(&self) -> bool {
         self.independent_rows
@@ -613,12 +756,12 @@ impl CommandList {
 
     /// Number of commands in the list.
     pub fn len(&self) -> usize {
-        self.commands.len()
+        self.commands().len()
     }
 
     /// Whether the list contains no commands.
     pub fn is_empty(&self) -> bool {
-        self.commands.is_empty()
+        self.commands().is_empty()
     }
 
     pub(crate) fn owner(&self) -> Option<ExecutionOwner> {
@@ -626,7 +769,7 @@ impl CommandList {
     }
 
     pub(crate) fn commands(&self) -> &[Command] {
-        &self.commands
+        self.commands.as_slice()
     }
 
     /// Decode one selected row of an owned prepared weight into `output`.
@@ -647,9 +790,7 @@ impl CommandList {
             weight: weight.clone(),
             row,
         };
-        self.accept_owners(&command)?;
-        self.commands.push(command);
-        Ok(())
+        self.append(command)
     }
 
     /// Append a matrix-vector product with overwrite or scaled-add semantics.
@@ -663,29 +804,14 @@ impl CommandList {
         weight: &PreparedWeight,
         mode: LinearMode,
     ) -> Result<(), ExecutionError> {
-        if input.len != weight.cols || output.len != weight.rows {
-            return Err(ExecutionError::Shape(format!(
-                "linear weight is {}x{}, got input={} output={}",
-                weight.rows, weight.cols, input.len, output.len
-            )));
-        }
-        if let LinearMode::ScaledAdd { scale } = mode {
-            if !scale.is_finite() {
-                return Err(ExecutionError::Shape(format!(
-                    "linear scaled-add multiplier must be finite, got {scale}"
-                )));
-            }
-        }
-
+        Command::validate_linear(output, input, weight, mode)?;
         let command = Command::Linear {
             output: output.clone(),
             input: input.clone(),
             weight: weight.clone(),
             mode,
         };
-        self.accept_owners(&command)?;
-        self.commands.push(command);
-        Ok(())
+        self.append(command)
     }
 
     /// Append an in-place SwiGLU operation: `gate = silu(gate) * up`.
@@ -715,9 +841,7 @@ impl CommandList {
             up: up.clone(),
             limit,
         };
-        self.accept_owners(&command)?;
-        self.commands.push(command);
-        Ok(())
+        self.append(command)
     }
 
     /// Append RMS normalization of one nonempty vector into an equally sized output.
@@ -760,9 +884,7 @@ impl CommandList {
             weight: weight.cloned(),
             eps,
         };
-        self.accept_owners(&command)?;
-        self.commands.push(command);
-        Ok(())
+        self.append(command)
     }
 
     /// Append in-place rotary embedding using resident cosine and sine vectors.
@@ -798,9 +920,7 @@ impl CommandList {
             layout,
             inverse,
         };
-        self.accept_owners(&command)?;
-        self.commands.push(command);
-        Ok(())
+        self.append(command)
     }
 
     /// Append causal grouped-query attention over resident, position-major KV caches.
@@ -838,9 +958,7 @@ impl CommandList {
             v_cache: v_cache.clone(),
             config,
         };
-        self.accept_owners(&command)?;
-        self.commands.push(command);
-        Ok(())
+        self.append(command)
     }
 
     /// Append `output = input * sigmoid(gate)` with stable F32 sigmoid arithmetic.
@@ -865,19 +983,18 @@ impl CommandList {
             input: input.clone(),
             gate: gate.clone(),
         };
-        self.accept_owners(&command)?;
-        self.commands.push(command);
-        Ok(())
+        self.append(command)
     }
 
-    fn accept_owners(&mut self, command: &Command) -> Result<(), ExecutionError> {
+    fn append(&mut self, command: Command) -> Result<(), ExecutionError> {
         if self.independent_rows {
             return Err(ExecutionError::Shape(
-                "cannot append to a sealed independent linear row group".into(),
+                "cannot append to a sealed independent row group".into(),
             ));
         }
         let expected = self.owner.unwrap_or_else(|| command.primary_owner());
         command.for_each_owner(|resource, owner| expected.require(owner, resource))?;
+        self.commands.try_push(command)?;
         self.owner = Some(expected);
         Ok(())
     }
@@ -1011,6 +1128,13 @@ impl RecordedBatch {
     pub(crate) fn payload<T: Any>(&self) -> Option<&T> {
         self.resource.as_ref().downcast_ref::<T>()
     }
+
+    /// For synchronous backends only, after every dispatch has completed
+    /// successfully. The token keeps the entire immutable recording alive.
+    #[cfg(all(target_os = "linux", feature = "hag-native"))]
+    pub(crate) fn completed_submission(&self) -> Submission {
+        Submission::new(self.owner, Arc::clone(&self.resource))
+    }
 }
 
 impl fmt::Debug for RecordedBatch {
@@ -1059,6 +1183,34 @@ impl fmt::Debug for Submission {
 pub(crate) mod sealed {
     /// Prevents external implementations from needing access to opaque backend payloads.
     pub trait Sealed {}
+}
+
+/// Borrowed inputs for one synchronous execution. The linear forms avoid
+/// constructing temporary command lists in the streamed tile loop.
+#[derive(Clone, Copy, Debug)]
+pub enum ExecutionRequest<'a> {
+    /// Execute a complete semantic command list.
+    Commands(&'a CommandList),
+    /// Apply one packed weight to a single input row.
+    Linear {
+        /// Destination row or tile within it.
+        output: &'a F32TensorView,
+        /// Source row.
+        input: &'a F32TensorView,
+        /// Prepared packed weight tile.
+        weight: &'a PreparedWeight,
+        /// Overwrite or scaled accumulation.
+        mode: LinearMode,
+    },
+    /// Explicitly group two or four independent overwrites under one fence.
+    IndependentLinearRows {
+        /// Prepared packed weight tile shared by every row.
+        weight: &'a PreparedWeight,
+        /// Source rows.
+        inputs: &'a [F32TensorView],
+        /// Disjoint destination rows, in source order.
+        outputs: &'a [F32TensorView],
+    },
 }
 
 /// Owned-resource and recorded-execution interface for persistent backends.
@@ -1150,10 +1302,38 @@ pub trait ExecutionDevice: sealed::Sealed + Send + Sync {
     /// accesses host-visible storage.
     fn write_f32(&self, destination: &F32TensorView, values: &[f32]) -> Result<(), ExecutionError>;
 
+    /// Fill exactly this view with the bit pattern of `value`, including signed
+    /// zero and NaN payloads. Ownership and synchronization follow
+    /// [`Self::write_f32`], even for an empty view. A transfer failure can leave
+    /// a partially filled view; the default writes bounded chunks.
+    fn fill_f32(&self, destination: &F32TensorView, value: f32) -> Result<(), ExecutionError> {
+        if destination.is_empty() {
+            return self.write_f32(destination, &[]);
+        }
+        let block = [value; 256];
+        for offset in (0..destination.len()).step_by(block.len()) {
+            let count = (destination.len() - offset).min(block.len());
+            self.write_f32(&destination.view(offset, count)?, &block[..count])?;
+        }
+        Ok(())
+    }
+
     /// Copy a tensor view into an equally sized host slice.
     ///
     /// The implementation makes earlier writes to the view host-visible before copying.
+    /// A failed read leaves the caller's output unchanged.
     fn read_f32(&self, source: &F32TensorView, values: &mut [f32]) -> Result<(), ExecutionError>;
+
+    /// Read into private scratch with the same validation and synchronization
+    /// as [`Self::read_f32`]. A transfer failure may partially overwrite the
+    /// scratch slice. Discard its contents on error; never publish them.
+    fn read_f32_scratch(
+        &self,
+        source: &F32TensorView,
+        scratch: &mut [f32],
+    ) -> Result<(), ExecutionError> {
+        self.read_f32(source, scratch)
+    }
 
     /// Record an immutable, reusable snapshot of a semantic command list.
     ///
@@ -1162,6 +1342,66 @@ pub trait ExecutionDevice: sealed::Sealed + Send + Sync {
     /// their declared semantics; for example, a backend without operand snapshots must
     /// reject overlapping linear input/output views, not silently execute them in place.
     fn record(&self, commands: &CommandList) -> Result<RecordedBatch, ExecutionError>;
+
+    /// Record one linear application with the same validation and operand
+    /// lifetime as recording a one-command list. Backends can avoid building
+    /// a temporary list in the streamed row-tile loop.
+    fn record_linear(
+        &self,
+        output: &F32TensorView,
+        input: &F32TensorView,
+        weight: &PreparedWeight,
+        mode: LinearMode,
+    ) -> Result<RecordedBatch, ExecutionError> {
+        let mut commands = CommandList::new();
+        commands.linear(output, input, weight, mode)?;
+        self.record(&commands)
+    }
+
+    /// Record two or four independent overwrites of the same weight, with
+    /// the same snapshot and disjointness guarantees as
+    /// [`CommandList::independent_linear_rows`]. Only this explicit grouping
+    /// permits a backend to use a single completion fence for all rows.
+    fn record_independent_linear_rows(
+        &self,
+        weight: &PreparedWeight,
+        inputs: &[F32TensorView],
+        outputs: &[F32TensorView],
+    ) -> Result<RecordedBatch, ExecutionError> {
+        self.record(&CommandList::independent_linear_rows(
+            weight, inputs, outputs,
+        )?)
+    }
+
+    /// Validate, lower, submit and wait without returning a reusable recording.
+    /// The same admission, synchronization and resource-lifetime rules apply as
+    /// for the corresponding record method followed by submit and wait.
+    ///
+    /// After successful lowering, invoke `before_submit` exactly once outside
+    /// backend locks. An error there releases temporary resources without any
+    /// dispatch. Recording-time auxiliary uploads can already have occurred.
+    fn execute_once(
+        &self,
+        request: ExecutionRequest<'_>,
+        before_submit: &mut dyn FnMut() -> Result<(), ExecutionError>,
+    ) -> Result<(), ExecutionError> {
+        let batch = match request {
+            ExecutionRequest::Commands(commands) => self.record(commands)?,
+            ExecutionRequest::Linear {
+                output,
+                input,
+                weight,
+                mode,
+            } => self.record_linear(output, input, weight, mode)?,
+            ExecutionRequest::IndependentLinearRows {
+                weight,
+                inputs,
+                outputs,
+            } => self.record_independent_linear_rows(weight, inputs, outputs)?,
+        };
+        before_submit()?;
+        self.wait(&self.submit(&batch)?)
+    }
 
     /// Submit a recorded batch for execution.
     ///
@@ -1314,6 +1554,14 @@ impl CpuExecutionDevice {
                 replacement.len()
             )));
         }
+        self.update_view(view, |destination| destination.copy_from_slice(replacement))
+    }
+
+    fn update_view(
+        &self,
+        view: &F32TensorView,
+        update: impl FnOnce(&mut [f32]),
+    ) -> Result<(), ExecutionError> {
         let tensor = self.tensor(view.tensor(), "tensor view")?;
         let mut values = self.lock_values(tensor, "tensor values")?;
         let end = view.offset.checked_add(view.len).ok_or_else(|| {
@@ -1325,7 +1573,7 @@ impl CpuExecutionDevice {
                 view.offset
             ))
         })?;
-        destination.copy_from_slice(replacement);
+        update(destination);
         Ok(())
     }
 
@@ -1719,6 +1967,12 @@ impl ExecutionDevice for CpuExecutionDevice {
         self.replace_view(destination, values)
     }
 
+    fn fill_f32(&self, destination: &F32TensorView, value: f32) -> Result<(), ExecutionError> {
+        self.require_owner(destination.owner(), "host-fill tensor view")?;
+        let _queue = self.queue()?;
+        self.update_view(destination, |values| values.fill(value))
+    }
+
     fn read_f32(&self, source: &F32TensorView, values: &mut [f32]) -> Result<(), ExecutionError> {
         self.require_owner(source.owner(), "host-read tensor view")?;
         if source.len != values.len() {
@@ -1729,9 +1983,9 @@ impl ExecutionDevice for CpuExecutionDevice {
             )));
         }
         let _queue = self.queue()?;
-        let snapshot = self.snapshot_view(source)?;
-        values.copy_from_slice(&snapshot);
-        Ok(())
+        // The caller's host slice cannot alias the private tensor. Unlike
+        // in-place commands, this copy needs no intermediate snapshot.
+        self.update_view(source, |src| values.copy_from_slice(src))
     }
 
     fn record(&self, commands: &CommandList) -> Result<RecordedBatch, ExecutionError> {
@@ -1962,6 +2216,82 @@ mod tests {
     }
 
     #[test]
+    fn default_execute_once_polls_between_validation_and_execution() {
+        let device: &dyn ExecutionDevice = &CpuExecutionDevice::new();
+        let input = device.upload_f32(&[1., 2.]).unwrap().full_view();
+        let output = device.upload_f32(&[-7.]).unwrap().full_view();
+        let weight = prepare_f32(device, &[4., 5.], 1, 2);
+        let request = ExecutionRequest::Linear {
+            output: &output,
+            input: &input,
+            weight: &weight,
+            mode: LinearMode::Overwrite,
+        };
+        assert!(matches!(
+            device.execute_once(request, &mut || Err(ExecutionError::Cancelled)),
+            Err(ExecutionError::Cancelled)
+        ));
+        assert_eq!(read(device, &output).unwrap(), [-7.]);
+        let mut calls = 0;
+        device
+            .execute_once(request, &mut || {
+                calls += 1;
+                device.write_f32(&input, &[3., 1.])
+            })
+            .unwrap();
+        assert_eq!(calls, 1);
+        let mut actual = [0.];
+        device.read_f32_scratch(&output, &mut actual).unwrap();
+        assert_eq!(actual, [17.]);
+
+        let invalid = ExecutionRequest::Linear {
+            output: &input,
+            input: &output,
+            weight: &weight,
+            mode: LinearMode::Overwrite,
+        };
+        assert!(device
+            .execute_once(invalid, &mut || unreachable!())
+            .is_err());
+    }
+
+    #[test]
+    fn direct_linear_records_owned_operands_and_replays_current_tensor_values() {
+        let device: &dyn ExecutionDevice = &CpuExecutionDevice::new();
+        let input = device.upload_f32(&[1., 2.]).unwrap().view(0, 2).unwrap();
+        let output = device.upload_f32(&[3.]).unwrap().view(0, 1).unwrap();
+        let batch = {
+            let weight = prepare_f32(device, &[4., 5.], 1, 2);
+            assert!(device
+                .record_linear(&input, &output, &weight, LinearMode::Overwrite)
+                .is_err());
+            assert!(device
+                .record_linear(
+                    &output,
+                    &input,
+                    &weight,
+                    LinearMode::ScaledAdd { scale: f32::NAN }
+                )
+                .is_err());
+            device
+                .record_linear(
+                    &output,
+                    &input,
+                    &weight,
+                    LinearMode::ScaledAdd { scale: 0.5 },
+                )
+                .unwrap()
+        };
+        assert_eq!(batch.len(), 1);
+        assert_eq!(read(device, &output).unwrap(), [3.]);
+        submit_and_wait(device, &batch);
+        assert_eq!(read(device, &output).unwrap(), [10.]);
+        device.write_f32(&input, &[-2., 0.]).unwrap();
+        submit_and_wait(device, &batch);
+        assert_eq!(read(device, &output).unwrap(), [6.]);
+    }
+
+    #[test]
     fn independent_linear_rows_replay_cpu_overwrites_with_shared_inputs() {
         let device = CpuExecutionDevice::new();
         let weight = prepare_f32(&device, &[1., 2., 3., 4.], 2, 2);
@@ -1971,31 +2301,33 @@ mod tests {
             let outputs: Vec<_> = (0..count)
                 .map(|i| tensor.view(3 + i * 2, 2).unwrap())
                 .collect();
-            let list = CommandList::independent_linear_rows(
-                &weight,
-                &vec![input.clone(); count],
-                &outputs,
-            )
-            .unwrap();
+            let inputs = vec![input.clone(); count];
+            let list = CommandList::independent_linear_rows(&weight, &inputs, &outputs).unwrap();
             let mut clone = list.clone();
             assert!(clone
                 .linear(&outputs[0], &input, &weight, LinearMode::Overwrite)
                 .is_err());
             assert!(clone.copy_f32(&outputs[1], &input).is_err());
             assert_eq!(clone.len(), count);
-            let batch = device.record(&clone).unwrap();
-            assert_eq!(batch.len(), count);
-            for (values, expected) in [([1., 2.], [5., 11.]), ([-2., 1.], [0., -2.])] {
-                device.write_f32(&input, &values).unwrap();
-                submit_and_wait(&device, &batch);
-                for output in &outputs {
-                    assert_eq!(read(&device, output).unwrap(), expected);
+            let listed = device.record(&clone).unwrap();
+            let direct = device
+                .record_independent_linear_rows(&weight, &inputs, &outputs)
+                .unwrap();
+            drop((list, clone, inputs));
+            for batch in [listed, direct] {
+                assert_eq!(batch.len(), count);
+                for (values, expected) in [([1., 2.], [5., 11.]), ([-2., 1.], [0., -2.])] {
+                    device.write_f32(&input, &values).unwrap();
+                    submit_and_wait(&device, &batch);
+                    for output in &outputs {
+                        assert_eq!(read(&device, output).unwrap(), expected);
+                    }
+                    assert_eq!(read(&device, &tensor.view(0, 1).unwrap()).unwrap(), [9.]);
+                    assert_eq!(
+                        read(&device, &tensor.view(3 + count * 2, 1).unwrap()).unwrap(),
+                        [9.]
+                    );
                 }
-                assert_eq!(read(&device, &tensor.view(0, 1).unwrap()).unwrap(), [9.]);
-                assert_eq!(
-                    read(&device, &tensor.view(3 + count * 2, 1).unwrap()).unwrap(),
-                    [9.]
-                );
             }
         }
     }
@@ -2010,6 +2342,9 @@ mod tests {
         let inputs = [view(0), view(2)];
         let outputs = [view(4), view(6)];
         let rows = |x: &[F32TensorView], y: &[F32TensorView]| {
+            assert!(device
+                .record_independent_linear_rows(&weight, x, y)
+                .is_err());
             CommandList::independent_linear_rows(&weight, x, y)
         };
         for count in [0, 1, 3, 5] {
@@ -2029,6 +2364,73 @@ mod tests {
         assert!(rows(&inputs, &[view(4), foreign]).is_err());
         let foreign_weight = prepare_f32(&other, &[1.; 4], 2, 2);
         assert!(CommandList::independent_linear_rows(&foreign_weight, &inputs, &outputs).is_err());
+    }
+
+    #[test]
+    fn independent_rmsnorm_rows_replay_each_cpu_reduction_with_live_operands() {
+        let device = CpuExecutionDevice::new();
+        for width in [1, 3, 128, 257] {
+            let len = 4 * width;
+            let arena = device.upload_f32(&vec![9.; 2 * len + 2]).unwrap();
+            let input = arena.view(1, len).unwrap();
+            let output = arena.view(1 + len, len).unwrap();
+            // The shared weight may overlap a read-only input row.
+            let weight = input.view(width, width).unwrap();
+            let batch = {
+                let list =
+                    CommandList::independent_rmsnorm_rows(&output, &input, &weight, 0.25).unwrap();
+                let mut clone = list.clone();
+                assert!(clone.copy_f32(&output, &input).is_err());
+                assert_eq!(clone.len(), 4);
+                device.record(&list).unwrap()
+            };
+            assert_eq!(batch.len(), 4);
+            for bias in [-2., 3.] {
+                let values: Vec<_> = (0..len).map(|i| i as f32 * 0.125 + bias).collect();
+                device.write_f32(&input, &values).unwrap();
+                submit_and_wait(&device, &batch);
+                let mut expected = vec![9.; 2 * len + 2];
+                expected[1..1 + len].copy_from_slice(&values);
+                for (src, dst) in values
+                    .chunks_exact(width)
+                    .zip(expected[1 + len..1 + 2 * len].chunks_exact_mut(width))
+                {
+                    Cpu::new()
+                        .rmsnorm(dst, src, Some(&values[width..2 * width]), 0.25)
+                        .unwrap();
+                }
+                assert_eq!(read(&device, &arena.full_view()).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn independent_rmsnorm_rows_reject_bad_geometry_aliases_owners_and_epsilon() {
+        let device = CpuExecutionDevice::new();
+        let arena = device.allocate_f32(20).unwrap();
+        let view = |start, len| arena.view(start, len).unwrap();
+        let input = view(0, 8);
+        let output = view(8, 8);
+        let weight = view(16, 2);
+        let rows = CommandList::independent_rmsnorm_rows;
+        assert!(rows(&output, &input, &weight, 0.).is_ok());
+        let empty = view(0, 0);
+        assert!(rows(&empty, &empty, &empty, 0.).is_err());
+        for len in [6, 7, 9, 10] {
+            assert!(rows(&view(10, len), &view(0, len), &weight, 0.).is_err());
+        }
+        assert!(rows(&view(8, 7), &input, &weight, 0.).is_err());
+        assert!(rows(&output, &input, &view(16, 1), 0.).is_err());
+        // A cross-row hazard, even though corresponding row pairs are disjoint.
+        assert!(rows(&view(7, 8), &input, &weight, 0.).is_err());
+        assert!(rows(&output, &input, &view(15, 2), 0.).is_err());
+        for eps in [-1., f32::NAN, f32::INFINITY] {
+            assert!(rows(&output, &input, &weight, eps).is_err());
+        }
+        let foreign = CpuExecutionDevice::new().allocate_f32(8).unwrap();
+        assert!(rows(&foreign.full_view(), &input, &weight, 0.).is_err());
+        assert!(rows(&output, &foreign.full_view(), &weight, 0.).is_err());
+        assert!(rows(&output, &input, &foreign.view(0, 2).unwrap(), 0.).is_err());
     }
 
     #[test]
@@ -2233,6 +2635,36 @@ mod tests {
     }
 
     #[test]
+    fn cpu_fill_preserves_bits_and_respects_view_boundaries_and_ownership() {
+        let device = CpuExecutionDevice::new();
+        let clone = device.clone();
+        let writer: &dyn ExecutionDevice = &clone;
+        let foreign = CpuExecutionDevice::new();
+        let tensor = device.upload_f32(&[1.0, 2.0, 3.0, 4.0, 5.0]).unwrap();
+        let middle = tensor.view(1, 4).unwrap().view(1, 2).unwrap();
+        let empty = tensor.view(5, 0).unwrap();
+        for view in [&middle, &empty] {
+            assert!(matches!(
+                foreign.fill_f32(view, 9.0),
+                Err(ExecutionError::ForeignResource { .. })
+            ));
+        }
+        writer.fill_f32(&empty, 9.0).unwrap();
+        assert_eq!(
+            read(&device, &tensor.full_view()).unwrap(),
+            [1.0, 2.0, 3.0, 4.0, 5.0]
+        );
+        for value in [f32::from_bits(0x7fc0_1234), -0.0, 0.0, -2.25] {
+            writer.fill_f32(&middle, value).unwrap();
+            let actual = read(&device, &tensor.full_view()).unwrap();
+            assert_eq!(
+                actual.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+                [1.0, 2.0, value, value, 5.0].map(f32::to_bits)
+            );
+        }
+    }
+
+    #[test]
     fn overlapping_views_use_snapshot_semantics() {
         let device = CpuExecutionDevice::new();
         let identity = prepare_f32(&device, &[1.0, 0.0, 0.0, 1.0], 2, 2);
@@ -2261,6 +2693,54 @@ mod tests {
             &read(&device, &same.full_view()).unwrap(),
             &[silu(-2.0) * -2.0, silu(3.0) * 3.0],
         );
+    }
+
+    #[test]
+    fn command_list_spills_only_on_a_valid_second_append() {
+        fn assert_failed_growth_preserves_list(list: &mut CommandList) {
+            let owner = list.owner();
+            let len = list.len();
+            let storage = list.commands().as_ptr();
+            // Capacity overflow is deterministic and does not allocate memory.
+            assert!(matches!(
+                list.commands.try_reserve(usize::MAX),
+                Err(ExecutionError::Device(DeviceError::Allocation { .. }))
+            ));
+            assert_eq!(list.owner(), owner);
+            assert_eq!(list.len(), len);
+            assert_eq!(list.commands().as_ptr(), storage);
+        }
+
+        let device = CpuExecutionDevice::new();
+        let input = device.upload_f32(&[1.0]).unwrap().full_view();
+        let output = device.allocate_f32(1).unwrap().full_view();
+        let foreign = CpuExecutionDevice::new()
+            .allocate_f32(1)
+            .unwrap()
+            .full_view();
+        let mut list = CommandList::new();
+        assert!(list.commands().is_empty());
+        assert_failed_growth_preserves_list(&mut list);
+        list.copy_f32(&output, &input).unwrap();
+        assert_failed_growth_preserves_list(&mut list);
+        let single = list.clone();
+        assert!(matches!(
+            list.copy_f32(&output, &foreign),
+            Err(ExecutionError::ForeignResource { .. })
+        ));
+        assert!(matches!(list.commands, CommandStorage::Inline(Some(_))));
+        assert_eq!(list.owner(), single.owner());
+
+        list.copy_f32(&input, &output).unwrap();
+        assert!(matches!(list.commands, CommandStorage::Many(_)));
+        assert_failed_growth_preserves_list(&mut list);
+        let pair = list.clone();
+        list.copy_f32(&output, &input).unwrap();
+        assert!(matches!(single.commands, CommandStorage::Inline(Some(_))));
+        assert_eq!((single.len(), pair.len(), list.len()), (1, 2, 3));
+        submit_and_wait(&device, &device.record(&pair).unwrap());
+        assert_eq!(read(&device, &output).unwrap(), [1.0]);
+        assert_eq!(read(&device, &input).unwrap(), [1.0]);
     }
 
     #[test]
