@@ -1,0 +1,46 @@
+nildata 1
+object
+  schema is "djinn.project.v1"
+  name is "beholdd"
+  version is "v6"
+  build is an object
+    driver is "project"
+    versionFile is "VERSION"
+    licenseFile is "LICENSE"
+    packageFiles is an array
+      item is "Cargo.toml"
+      item is "Cargo.lock"
+      item is "crates"
+      item is "runtimes"
+      item is "vendor/exec-hag/Cargo.lock"
+      item is "vendor/exec-hag/Cargo.toml"
+      item is "vendor/exec-hag/LICENSE"
+      item is "vendor/exec-hag/VERSION"
+      item is "vendor/exec-hag/docs/development.md"
+      item is "vendor/exec-hag/docs/exact-inference.md"
+      item is "vendor/exec-hag/docs/native-backend.md"
+      item is "vendor/exec-hag/docs/native-compute.md"
+      item is "vendor/exec-hag/docs/native-probe.md"
+      item is "vendor/exec-hag/docs/publication.md"
+      item is "vendor/exec-hag/examples/native_probe.rs"
+      item is "vendor/exec-hag/include/exec_hag.h"
+      item is "vendor/exec-hag/provenance.json"
+      item is "vendor/exec-hag/scripts/check_public_tree.py"
+      item is "vendor/exec-hag/src/budget.rs"
+      item is "vendor/exec-hag/src/capi.rs"
+      item is "vendor/exec-hag/src/lib.rs"
+      item is "vendor/exec-hag/src/linux.rs"
+      item is "vendor/exec-hag/src/linux/compute.rs"
+      item is "vendor/exec-hag/src/linux/compute/packets.rs"
+      item is "vendor/exec-hag/src/linux/compute/tests.rs"
+      item is "vendor/exec-hag/src/linux/probe.rs"
+      item is "vendor/exec-hag/src/linux/probe/lifecycle_tests.rs"
+      item is "vendor/exec-hag/src/linux/probe_packets.rs"
+      item is "vendor/exec-hag/src/linux/submission_uapi.rs"
+      item is "vendor/exec-hag/src/linux/uapi.rs"
+      item is "vendor/exec-hag/thirdparty.md"
+      item is "vendor/exec-hag/tools/audit_secrets.py"
+    end array
+    cargoWorkspace is true
+  end object
+end object
