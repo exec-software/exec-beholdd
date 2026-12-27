@@ -18,6 +18,7 @@ mod embeddings;
 mod image;
 mod inference_metrics;
 mod protocol;
+mod stream;
 #[cfg(feature = "managed-workers")]
 mod video;
 mod vision;
@@ -25,7 +26,7 @@ mod vision;
 #[cfg(test)]
 mod tests;
 
-use std::convert::Infallible;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -34,7 +35,7 @@ use anyhow::{anyhow, Context};
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Json, Path, State};
 use axum::http::StatusCode;
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
@@ -47,9 +48,7 @@ use beholdd_runtime::{
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
-use tokio_stream::wrappers::ReceiverStream;
-use tokio_stream::StreamExt;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use inference_metrics::InferenceMetrics;
 use protocol::{
@@ -57,9 +56,11 @@ use protocol::{
     ChatRequest, OutputDialect, ProtocolError, Role, ToolDefinition, TranslatedOutput,
     DEFAULT_MAX_TOKENS, MAX_TOKENS,
 };
+use stream::{stream_admitted, CompletionChunk, StreamSender};
 
 static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 const STREAM_QUEUE: usize = 32;
+const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const TOOL_MARKERS: &[&str] = &[
     "<tool_call",
     "</tool_call",
@@ -73,6 +74,7 @@ const TOOL_MARKERS: &[&str] = &[
 struct AppState {
     runtime: Arc<dyn InferenceRuntime>,
     admission: Arc<Semaphore>,
+    stream_stall_timeout: Duration,
     uploads: Arc<Semaphore>,
     #[cfg(feature = "managed-workers")]
     video: Option<Arc<VideoJobs>>,
@@ -87,6 +89,7 @@ impl AppState {
         Self {
             runtime,
             admission: Arc::new(Semaphore::new(1)),
+            stream_stall_timeout: STREAM_STALL_TIMEOUT,
             uploads: Arc::new(Semaphore::new(2)),
             #[cfg(feature = "managed-workers")]
             video: None,
@@ -475,6 +478,7 @@ async fn chat_completions(
         Ok(streaming_response(
             state.runtime,
             permit,
+            state.stream_stall_timeout,
             generation_request,
             request.model,
             tools,
@@ -757,6 +761,7 @@ impl Drop for CancelOnDrop {
 fn streaming_response(
     runtime: Arc<dyn InferenceRuntime>,
     permit: OwnedSemaphorePermit,
+    stall_timeout: Duration,
     request: PreparedRequest,
     model: String,
     tools: Vec<ToolDefinition>,
@@ -768,170 +773,125 @@ fn streaming_response(
         &response_id,
         created,
         &model,
-        json!({"role": "assistant"}),
+        ChatDelta::Role { role: "assistant" },
         None,
     );
-    stream_admitted(permit, Some(role), move |worker_sender| {
-        if matches!(request.output_dialect, OutputDialect::OpenMythos { .. }) {
-            stream_openmythos_generation(
-                runtime,
-                request,
-                &tools,
-                worker_sender,
-                &response_id,
-                created,
-                &model,
-            );
-        } else if tools.is_empty() {
-            stream_text_generation(
-                runtime,
-                request,
-                worker_sender,
-                &response_id,
-                created,
-                &model,
-                metrics.as_mut(),
-            );
-        } else {
-            stream_tool_generation(
-                runtime,
-                request,
-                &tools,
-                worker_sender,
-                &response_id,
-                created,
-                &model,
-                metrics.as_mut(),
-            );
+    stream_admitted(permit, Some(role), stall_timeout, move |sender| {
+        let emit = |delta: ChatDelta<'_>| {
+            sender.send(chunk_event(&response_id, created, &model, delta, None))
+        };
+        let (generation, translated) =
+            match stream_chat_generation(runtime.as_ref(), request, &tools, sender, emit) {
+                Ok(output) => output,
+                Err(error) => {
+                    sender.error(error);
+                    return;
+                }
+            };
+        let finish = finish_reason(&generation, &translated);
+        let terminal = chunk_event(
+            &response_id,
+            created,
+            &model,
+            ChatDelta::Empty {},
+            Some((finish, &generation)),
+        );
+        if sender.finish(terminal).is_ok() {
+            if let Some(metrics) = &mut metrics {
+                metrics.finish(&generation, finish, translated.tool_calls.len());
+            }
         }
     })
 }
 
-fn stream_admitted(
-    permit: OwnedSemaphorePermit,
-    initial: Option<Event>,
-    generate: impl FnOnce(&mpsc::Sender<Event>) + Send + 'static,
-) -> Response {
-    let (sender, receiver) = mpsc::channel::<Event>(STREAM_QUEUE);
-    if let Some(initial) = initial {
-        // A fresh bounded queue always has room for the Chat role.
-        let _ = sender.try_send(initial);
-    }
-
-    // Planning has completed before response headers, with admission retained.
-    tokio::spawn(async move {
-        if sender.is_closed() {
-            return;
-        }
-        let worker_sender = sender.clone();
-        let worker = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            if !worker_sender.is_closed() {
-                generate(&worker_sender);
-            }
-        });
-        if let Err(error) = worker.await {
-            let _ = sender
-                .send(
-                    Event::default()
-                        .event("error")
-                        .data(ApiError::join(error).envelope_json()),
-                )
-                .await;
-        }
-    });
-
-    let stream = ReceiverStream::new(receiver).map(Ok::<Event, Infallible>);
-    Sse::new(stream)
-        .keep_alive(
-            KeepAlive::new()
-                .interval(Duration::from_secs(10))
-                .text("keep-alive"),
-        )
-        .into_response()
+enum ChatStreamMode {
+    OpenMythos(protocol::openmythos::Stream),
+    BufferedTools,
+    Guarded(MarkupGuard),
+    Literal,
 }
 
-fn stream_openmythos_generation(
-    runtime: Arc<dyn InferenceRuntime>,
+// All dialects use the same flow control and publish tool calls only after
+// validating the runtime's complete, canonical output.
+fn stream_chat_generation(
+    runtime: &dyn InferenceRuntime,
     request: PreparedRequest,
     tools: &[ToolDefinition],
-    sender: &mpsc::Sender<Event>,
-    response_id: &str,
-    created: u64,
-    model: &str,
-) {
-    let PreparedRequest {
-        generation: request,
-        output_dialect,
-    } = request;
-    let OutputDialect::OpenMythos { thinking } = output_dialect else {
-        unreachable!("selected dialect")
+    sender: &StreamSender,
+    emit: impl Fn(ChatDelta<'_>) -> anyhow::Result<()> + Sync,
+) -> Result<(Generation, TranslatedOutput), ApiError> {
+    let dialect = request.output_dialect;
+    let mut mode = match dialect {
+        OutputDialect::OpenMythos { thinking } => {
+            ChatStreamMode::OpenMythos(protocol::openmythos::Stream::new(thinking))
+        }
+        _ if !tools.is_empty() => ChatStreamMode::BufferedTools,
+        OutputDialect::Literal => ChatStreamMode::Literal,
+        _ => ChatStreamMode::Guarded(MarkupGuard::default()),
     };
-    let mut parser = protocol::openmythos::Stream::new(thinking);
     let emit_fragments = |fragments: Vec<protocol::openmythos::Fragment>| -> anyhow::Result<()> {
         for fragment in fragments {
-            let delta = match fragment {
-                protocol::openmythos::Fragment::Reasoning(value) => {
-                    json!({"reasoning_content": value})
+            let delta = match &fragment {
+                protocol::openmythos::Fragment::Reasoning(value) => ChatDelta::Reasoning {
+                    reasoning_content: value,
+                },
+                protocol::openmythos::Fragment::Content(value) => {
+                    ChatDelta::Content { content: value }
                 }
-                protocol::openmythos::Fragment::Content(value) => json!({"content": value}),
             };
-            sender
-                .blocking_send(chunk_event(response_id, created, model, delta, None))
-                .map_err(|_| anyhow!("stream receiver disconnected"))?;
+            emit(delta)?;
         }
         Ok(())
     };
-    let result = {
-        let mut control = || -> anyhow::Result<()> {
-            if sender.is_closed() {
-                Err(anyhow!("stream receiver disconnected"))
-            } else {
+    let mut on_text = |piece: &str| -> anyhow::Result<()> {
+        match &mut mode {
+            ChatStreamMode::OpenMythos(parser) => {
+                let fragments = parser
+                    .push(piece)
+                    .map_err(|error| anyhow!("{}", error.message))?;
+                emit_fragments(fragments)
+            }
+            ChatStreamMode::BufferedTools => sender.check(),
+            ChatStreamMode::Guarded(guard) => {
+                if let Some(text) = guard.push(piece)? {
+                    emit(ChatDelta::Content { content: &text })?;
+                }
                 Ok(())
             }
-        };
-        let mut emit = |piece: &str| -> anyhow::Result<()> {
-            let fragments = parser
-                .push(piece)
-                .map_err(|error| anyhow!("{}", error.message))?;
-            emit_fragments(fragments)
-        };
-        runtime.generate_controlled(request, &mut control, &mut emit)
-    };
-    let generation = match result {
-        Ok(value) => value,
-        Err(error) => {
-            send_stream_error(sender, ApiError::runtime(error));
-            return;
+            ChatStreamMode::Literal => emit(ChatDelta::Content { content: piece }),
         }
     };
-    // Do not publish calls from callbacks that disagree with the runtime's final
-    // canonical text. Neither malformed nor incomplete payloads execute a tool.
-    let canonical = match translate_output_for_dialect(&generation.text, tools, output_dialect) {
-        Ok(value) => value,
-        Err(error) => {
-            send_stream_error(sender, ApiError::generated_protocol(error));
-            return;
+    let generation = runtime
+        .generate_controlled(request.generation, &mut || sender.check(), &mut on_text)
+        .map_err(ApiError::runtime)?;
+    sender.check().map_err(ApiError::runtime)?;
+    let translated = translate_output_for_dialect(&generation.text, tools, dialect)
+        .map_err(ApiError::generated_protocol)?;
+    match mode {
+        ChatStreamMode::OpenMythos(parser) => {
+            let (parsed, tail) = parser.finish(tools).map_err(ApiError::generated_protocol)?;
+            if parsed != translated {
+                return Err(ApiError::runtime(anyhow!(
+                    "OpenMythos callback text disagrees with canonical completion"
+                )));
+            }
+            emit_fragments(tail).map_err(ApiError::runtime)?;
         }
-    };
-    let (translated, tail) = match parser.finish(tools) {
-        Ok(value) => value,
-        Err(error) => {
-            send_stream_error(sender, ApiError::generated_protocol(error));
-            return;
+        ChatStreamMode::BufferedTools => {
+            if let Some(content) = translated
+                .content
+                .as_deref()
+                .filter(|text| !text.is_empty())
+            {
+                emit(ChatDelta::Content { content }).map_err(ApiError::runtime)?;
+            }
         }
-    };
-    if translated != canonical {
-        send_stream_error(
-            sender,
-            ApiError::runtime(anyhow!(
-                "OpenMythos callback text disagrees with canonical completion"
-            )),
-        );
-        return;
-    }
-    if emit_fragments(tail).is_err() {
-        return;
+        ChatStreamMode::Guarded(mut guard) => {
+            if let Some(text) = guard.finish() {
+                emit(ChatDelta::Content { content: &text }).map_err(ApiError::runtime)?;
+            }
+        }
+        ChatStreamMode::Literal => {}
     }
     if !translated.tool_calls.is_empty() {
         let calls = translated
@@ -945,264 +905,48 @@ fn stream_openmythos_generation(
                 })
             })
             .collect::<Vec<_>>();
-        if sender
-            .blocking_send(chunk_event(
-                response_id,
-                created,
-                model,
-                json!({"tool_calls": calls}),
-                None,
-            ))
-            .is_err()
-        {
-            return;
-        }
+        emit(ChatDelta::Tools { tool_calls: calls }).map_err(ApiError::runtime)?;
     }
-    let _ = sender.blocking_send(terminal_chunk_event(
-        response_id,
-        created,
-        model,
-        finish_reason(&generation, &translated),
-        &generation,
-    ));
-    send_done(sender);
+    Ok((generation, translated))
 }
 
-fn stream_text_generation(
-    runtime: Arc<dyn InferenceRuntime>,
-    request: PreparedRequest,
-    sender: &mpsc::Sender<Event>,
-    response_id: &str,
-    created: u64,
-    model: &str,
-    metrics: Option<&mut InferenceMetrics>,
-) {
-    let PreparedRequest {
-        generation: request,
-        output_dialect,
-    } = request;
-    let callback_sender = sender.clone();
-    let control_sender = sender.clone();
-    let callback_id = response_id.to_owned();
-    let callback_model = model.to_owned();
-    // Literal text profiles have no tool grammar. Keep their SSE output
-    // identical to JSON even if a marker spans two callback chunks.
-    let mut guard = (!matches!(output_dialect, OutputDialect::Literal)).then(MarkupGuard::default);
-    let result = {
-        let mut control = move || -> anyhow::Result<()> {
-            if control_sender.is_closed() {
-                Err(anyhow!("stream receiver disconnected"))
-            } else {
-                Ok(())
-            }
-        };
-        let mut emit = |piece: &str| -> anyhow::Result<()> {
-            let safe = match &mut guard {
-                Some(guard) => match guard.push(piece)? {
-                    Some(text) => text,
-                    None => return Ok(()),
-                },
-                None => piece.to_owned(),
-            };
-            callback_sender
-                .blocking_send(chunk_event(
-                    &callback_id,
-                    created,
-                    &callback_model,
-                    json!({"content": safe}),
-                    None,
-                ))
-                .map_err(|_| anyhow!("stream receiver disconnected"))
-        };
-        runtime.generate_controlled(request, &mut control, &mut emit)
-    };
-
-    match result {
-        Ok(generation) => {
-            // Validate the canonical final text too: a runtime is allowed to combine
-            // token bytes differently from its callback chunks.
-            if let Err(error) = translate_output_for_dialect(&generation.text, &[], output_dialect)
-            {
-                send_stream_error(sender, ApiError::generated_protocol(error));
-                return;
-            }
-            if let Some(safe) = guard.as_mut().and_then(MarkupGuard::finish) {
-                let _ = sender.blocking_send(chunk_event(
-                    response_id,
-                    created,
-                    model,
-                    json!({"content": safe}),
-                    None,
-                ));
-            }
-            let finish = runtime_finish_reason(generation.finish_reason);
-            if let Some(metrics) = metrics {
-                metrics.finish(&generation, finish, 0);
-            }
-            let _ = sender.blocking_send(terminal_chunk_event(
-                response_id,
-                created,
-                model,
-                finish,
-                &generation,
-            ));
-            send_done(sender);
-        }
-        Err(error) => {
-            send_stream_error(sender, ApiError::runtime(error));
-        }
-    }
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ChatDelta<'a> {
+    Role { role: &'static str },
+    Content { content: &'a str },
+    Reasoning { reasoning_content: &'a str },
+    Tools { tool_calls: Vec<Value> },
+    Empty {},
 }
 
-fn stream_tool_generation(
-    runtime: Arc<dyn InferenceRuntime>,
-    request: PreparedRequest,
-    tools: &[ToolDefinition],
-    sender: &mpsc::Sender<Event>,
-    response_id: &str,
-    created: u64,
-    model: &str,
-    metrics: Option<&mut InferenceMetrics>,
-) {
-    let PreparedRequest {
-        generation: request,
-        output_dialect,
-    } = request;
-    let cancellation = sender.clone();
-    let control_cancellation = cancellation.clone();
-    let mut control = move || -> anyhow::Result<()> {
-        if control_cancellation.is_closed() {
-            Err(anyhow!("stream receiver disconnected"))
-        } else {
-            Ok(())
-        }
-    };
-    let mut discard = move |_piece: &str| -> anyhow::Result<()> {
-        if cancellation.is_closed() {
-            Err(anyhow!("stream receiver disconnected"))
-        } else {
-            Ok(())
-        }
-    };
-    match runtime.generate_controlled(request, &mut control, &mut discard) {
-        Ok(generation) => {
-            match translate_output_for_dialect(&generation.text, tools, output_dialect) {
-                Ok(translated) => {
-                    if let Some(content) = translated.content.as_deref() {
-                        if !content.is_empty() {
-                            let _ = sender.blocking_send(chunk_event(
-                                response_id,
-                                created,
-                                model,
-                                json!({"content": content}),
-                                None,
-                            ));
-                        }
-                    }
-                    if !translated.tool_calls.is_empty() {
-                        let calls = translated
-                            .tool_calls
-                            .iter()
-                            .enumerate()
-                            .map(|(index, call)| {
-                                json!({
-                                    "index": index,
-                                    "id": call.id,
-                                    "type": "function",
-                                    "function": {
-                                        "name": call.name,
-                                        "arguments": call.arguments,
-                                    }
-                                })
-                            })
-                            .collect::<Vec<_>>();
-                        let _ = sender.blocking_send(chunk_event(
-                            response_id,
-                            created,
-                            model,
-                            json!({"tool_calls": calls}),
-                            None,
-                        ));
-                    }
-                    let finish = finish_reason(&generation, &translated);
-                    if let Some(metrics) = metrics {
-                        metrics.finish(&generation, finish, translated.tool_calls.len());
-                    }
-                    let _ = sender.blocking_send(terminal_chunk_event(
-                        response_id,
-                        created,
-                        model,
-                        finish,
-                        &generation,
-                    ));
-                    send_done(sender);
-                }
-                Err(error) => {
-                    send_stream_error(sender, ApiError::generated_protocol(error));
-                }
-            }
-        }
-        Err(error) => {
-            send_stream_error(sender, ApiError::runtime(error));
-        }
-    }
+#[derive(Serialize)]
+struct ChatChoice<'a> {
+    index: usize,
+    delta: ChatDelta<'a>,
+    finish_reason: Option<&'static str>,
 }
 
 fn chunk_event(
     response_id: &str,
     created: u64,
     model: &str,
-    delta: Value,
-    finish_reason: Option<&str>,
+    delta: ChatDelta<'_>,
+    terminal: Option<(&'static str, &Generation)>,
 ) -> Event {
-    Event::default().data(
-        serde_json::to_string(&json!({
-            "id": response_id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": model,
-            "choices": [{
-                "index": 0,
-                "delta": delta,
-                "finish_reason": finish_reason,
-            }]
-        }))
-        .expect("JSON response serialization is infallible"),
-    )
-}
-
-fn send_stream_error(sender: &mpsc::Sender<Event>, error: ApiError) {
-    let _ = sender.blocking_send(Event::default().event("error").data(error.envelope_json()));
-}
-
-fn terminal_chunk_event(
-    response_id: &str,
-    created: u64,
-    model: &str,
-    finish_reason: &str,
-    generation: &Generation,
-) -> Event {
-    // Usage is authoritative only once generation succeeds. Keep it on the
-    // terminal choice so consumers can bind the text, finish reason and counts.
-    Event::default().data(
-        serde_json::to_string(&json!({
-            "id": response_id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": model,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-            "usage": {
-                "prompt_tokens": generation.prompt_tokens,
-                "completion_tokens": generation.completion_tokens,
-                "total_tokens": generation.prompt_tokens.saturating_add(generation.completion_tokens),
-            }
-        }))
-        .expect("JSON response serialization is infallible"),
-    )
-}
-
-fn send_done(sender: &mpsc::Sender<Event>) {
-    let _ = sender.blocking_send(Event::default().data("[DONE]"));
+    CompletionChunk {
+        id: response_id,
+        object: "chat.completion.chunk",
+        created,
+        model,
+        choices: [ChatChoice {
+            index: 0,
+            delta,
+            finish_reason: terminal.map(|(reason, _)| reason),
+        }],
+        usage: terminal.map(|(_, generation)| generation.into()),
+    }
+    .into_event()
 }
 
 fn finish_reason(generation: &Generation, output: &TranslatedOutput) -> &'static str {
@@ -1249,7 +993,11 @@ struct MarkupGuard {
 }
 
 impl MarkupGuard {
-    fn push(&mut self, piece: &str) -> anyhow::Result<Option<String>> {
+    fn push<'a>(&mut self, piece: &'a str) -> anyhow::Result<Option<Cow<'a, str>>> {
+        // Every marker begins with '<'. Most callbacks need no buffering.
+        if self.pending.is_empty() && !piece.contains('<') {
+            return Ok((!piece.is_empty()).then_some(Cow::Borrowed(piece)));
+        }
         self.pending.push_str(piece);
         if TOOL_MARKERS
             .iter()
@@ -1271,7 +1019,7 @@ impl MarkupGuard {
         }
         let suffix = self.pending.split_off(emit_len);
         let emit = std::mem::replace(&mut self.pending, suffix);
-        Ok(Some(emit))
+        Ok(Some(Cow::Owned(emit)))
     }
 
     fn finish(&mut self) -> Option<String> {
@@ -1428,18 +1176,6 @@ impl ApiError {
             None,
             "admission_closed",
         )
-    }
-
-    fn envelope_json(&self) -> String {
-        serde_json::to_string(&ErrorEnvelope {
-            error: ErrorBody {
-                message: self.body.message.clone(),
-                kind: self.body.kind,
-                param: self.body.param,
-                code: self.body.code,
-            },
-        })
-        .expect("JSON error serialization is infallible")
     }
 }
 

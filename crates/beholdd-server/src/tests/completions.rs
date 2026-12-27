@@ -174,3 +174,31 @@ models:
     }
     assert!(runtime.models().unwrap().iter().all(|model| !model.loaded));
 }
+
+#[cfg(all(target_os = "linux", feature = "hag-qwen3vl"))]
+#[tokio::test]
+async fn qwen3vl_hag_refuses_media_and_excess_context_before_json_or_sse() {
+    let mut config =
+        RuntimeConfig::from_yaml_str(include_str!("../../../../config.hag-qwen3vl.example.yaml"))
+            .unwrap();
+    config.models[0].path = "/does/not/exist.gguf".into();
+    let id = config.models[0].id.clone();
+    let runtime = Arc::new(NativeRuntime::new(config).unwrap());
+    for stream in [false, true] {
+        for (prompt, limit, code) in [
+            ("<|image_pad|>", 1, "unsupported_content_type"),
+            ("hello", 129, "context_length_exceeded"),
+        ] {
+            let response = post(
+                runtime.clone(),
+                json!({
+                    "model": id, "prompt": prompt, "max_tokens": limit, "stream": stream,
+                }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(body_json(response).await["error"]["code"], code);
+        }
+    }
+    assert!(!runtime.models().unwrap()[0].loaded);
+}
