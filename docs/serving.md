@@ -11,7 +11,8 @@ The current native boundary is intentionally narrow:
 - GGUF checkpoints with exact `general.architecture` tags `qwen3`, `qwen3moe` or the `qwen3vl` 8B text profile,
   plus the explicit [experimental text profiles](#experimental-text-profiles) and [image pairs](#image-chat) below,
 - CPU execution by default, with explicit experimental HAG selection for the
-  bounded dense Qwen3-0.6B graph described below;
+  bounded dense Qwen3-0.6B graph and separate build gates for
+  [OpenMythos](hag-openmythos.md) and [Qwen3-VL text](qwen3vl-hag-coverage.md#experimental-text-serving);
 - exact resident or exact streamed checkpoint bytes, selected explicitly;
 - lazy model loading and process-observed `loaded` state;
 - OpenAI-compatible health, capability-bearing model-list, and chat-completion routes;
@@ -63,6 +64,12 @@ unsupported configured path therefore makes no executable-model claim. A publish
 reports `compatibility: "compatible"` and one capability (`completion` or `embedding`), while `loaded`
 continues to come from the live model/weight-source probe.
 
+For native GPT-2 BPE profiles, binding resolves merge results to token IDs.
+Only Pixtral keeps a full string-to-ID index for whole-word lookup. Generation
+reuses the IDs from cold model admission on that request only; neither prompt
+IDs nor output buffers are cached on the shared model. HTTP preflight can
+still tokenize independently to enforce context limits before sending headers.
+
 A `NativeRuntime` keeps at most one GGUF model bound across both tasks. Before a request loads or uses its
 selected ID, the runtime evicts every other bound model (including resident weights,
 streaming caches, and prefetch workers). Switching IDs therefore reloads the model on its
@@ -98,6 +105,7 @@ Each `models` entry accepts exactly these fields:
 | `task` | default `completion` | Select `embedding` for the Nomic v1.5 F16 encoder. This task requires CPU, resident weights, exact fit, zero streaming caches and no prefetch. |
 | `execution_backend` | default `cpu` | `cpu` or explicit experimental `hag`; HAG requires Linux and the `hag-native` build feature. |
 | `hag` | absent | Required only for HAG: strict object with absolute `device: /dev/dri/renderD<number>`, positive `memory_budget_bytes` for GPU allocation, and optional `context_capacity` from 1 through 16384 (default 2048 evaluated positions). CPU entries reject this object. |
+| `hag_qwen3vl` | absent | Development-only text decoder. Requires the separate `hag-qwen3vl` feature, explicitly budgeted HAG, and 1–2048 positions. See [limits and qualification](qwen3vl-hag-coverage.md#experimental-text-serving). |
 | `weight_mode` | default `streaming` | `streaming` reads exact weight ranges on demand; `resident` materializes every encoded weight before generation. |
 | `fit_policy` | default `exact` | One of `exact`, `degrade`, or `refuse`. The current serving target uses `exact`; if semantic degradation would be required, the runtime still refuses because no degradation executor is present. |
 | `memory_budget_bytes` | optional | Per-model hard budget, overriding the root value. CPU refuses a budget larger than current available memory. HAG compares its combined host/UMA forecast with both this budget and current available memory. |
@@ -224,13 +232,26 @@ JSON tool syntax. Omit thinking options, separate reasoning fields and developer
 messages. Media parts and visual placeholders return HTTP 400 before a stream
 opens. Only completion is advertised on a loaded model. The [offline vision
 command](#offline-image-questions) loads the additional projector separately.
-HAG serving for this profile remains unavailable.
+The [development HAG text profile](qwen3vl-hag-coverage.md#experimental-text-serving)
+requires a different build and configuration. It has no image support.
+The HAG example defaults to two-token prefill and direct reads. To compare
+four-token prefill and [bounded read-ahead](qwen3vl-hag-coverage.md#one-tile-read-ahead),
+change `hag_qwen3vl.prefill_tokens` and `hag_qwen3vl.prefetch_next_tile`
+separately. Direct reads reuse one fixed host tile. Read-ahead adds a
+second tile and one host reader, about 3.7 MiB more in total. Neither
+mode retains a host weight cache. The separate, default-off
+[`hag_qwen3vl.batch_heads`](qwen3vl-hag-coverage.md#four-head-normalization)
+option groups independent query or key normalizations even for a single
+decode position. It does not require prefill row batching.
 
-The example reserves 512 MiB of its 1.5 GiB budget for headroom. Packed K-quant
+The CPU text example reserves 512 MiB of its 1.5 GiB budget for headroom. Packed K-quant
 CPU matrix products expand one 256-value block per worker at a time, up to
 8 KiB of decoded weights across eight workers. The encoded tensor, activations,
 KV cache, tokenizer, and other allocations still consume memory. Streaming
 trades storage reads for a smaller working set and can be slow on long prompts.
+For Qwen3, Qwen3-MoE and Qwen3-VL prompt processing, shared projections
+can reuse a decoded Q8_0, Q4_K, Q5_K, Q6_K or IQ4_XS block across up to
+eight positions. Routed experts and single-token decode stay scalar by position.
 
 ```sh
 curl --fail http://127.0.0.1:6768/v1/chat/completions \
@@ -340,7 +361,7 @@ Qwen3-0.6B Q8_0 explicitly. Build the CLI with `--features hag-native` and set
 `HAG_TRACE_SUBMISSION=0` when executing it. Ordinary builds/configurations retain
 CPU behavior. HAG does not select a render node automatically or fall back to CPU.
 
-HAG requires `fit_policy: exact`, `weight_mode: streaming`, zero streaming cache and
+The dense 0.6B profile requires `fit_policy: exact`, `weight_mode: streaming`, zero streaming cache and
 prefetch limits, and `near_miss_prefetch: false`. Streaming here means sequential
 bounded preparation reads; all prepared GPU weights stay resident afterward.
 The model's `hag.context_capacity` selects 1–16384 evaluated positions and defaults
@@ -700,6 +721,13 @@ Text deltas are emitted as `chat.completion.chunk` events. A final chunk carries
 finish reason, followed by `data: [DONE]`; a keepalive comment is sent every ten seconds
 while generation is quiet. Tool generations are validated as a complete native tool
 block before their translated tool-call delta is emitted.
+
+Chat and raw completions each buffer up to 32 SSE events per stream. If the
+worker cannot reserve space for its next event within 30 seconds, it cancels
+that stream. This limit applies only to queue backpressure, not to loading,
+prefill or time between tokens. Inference admission stays with the worker
+through cleanup. The final usage event and `[DONE]` reserve space together;
+clients should treat an EOF without `[DONE]` as an incomplete response.
 
 ## Tools
 

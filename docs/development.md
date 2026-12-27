@@ -62,6 +62,18 @@ python3 tools/run_dev_guarded.py -- cargo test --workspace --locked \
   --features beholdd-backend/hag-native,beholdd-backend/vulkan,beholdd-memory/test-fault-injection
 ```
 
+For a focused native serving pass on Linux, run these library suites together
+once the machine is free. They cover tokenizer byte/merge parity, mocked HAG
+grouped recording, finite-status transfers, traffic forecasts, cancelled
+tile reads, cold prompt reuse and stalled SSE clients. The ignored
+real-checkpoint and hardware probes remain separate.
+
+```sh
+python3 tools/run_dev_guarded.py -- cargo test --locked --no-default-features --lib \
+  -p beholdd-backend -p beholdd-memory -p beholdd-model -p beholdd-runtime -p beholdd-server \
+  --features beholdd-server/hag-openmythos,beholdd-server/hag-qwen3vl,beholdd-runtime/test-fault-injection
+```
+
 If the canonical HAG checkout is alongside Beholdd, verify its source snapshot:
 
 ```sh
@@ -575,8 +587,11 @@ token IDs and model hashes with the eventual comparison record.
 * Replay each fixed prompt through embedded, HTTP and SSE clients. Compare
   text, usage and finish reasons. Cancel early, reuse the model, unload it,
   switch profiles and verify that an invalid request opens no stream.
-* Measure prefill and decode separately. Qwen3-VL CPU prefill can share an
-  unpacked Q4_K, Q5_K, Q6_K or IQ4_XS block across up to eight positions.
+* Measure prefill and decode separately. The shared Qwen CPU projections can
+  reuse one unpacked Q8_0, Q4_K, Q5_K, Q6_K or IQ4_XS block across up to eight
+  positions. Run `python3 tools/run_dev_guarded.py -- cargo run --locked --release -p beholdd-backend --example bench_q8_matvec -- --prefill`
+  for the paired Q8_0 attention microbenchmark. It checks bitwise equality
+  at widths two, three and eight. It does not measure end-to-end token rate.
   Compare cached and fresh prompts on both sides of the eight-position
   boundary, then repeat the paired image requests before claiming a speedup.
   The [HAG head procedure](qwen3vl-hag-coverage.md) is a separate hardware check.

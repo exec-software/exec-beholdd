@@ -163,8 +163,10 @@ experimental. Some historical Antimatter profiles require unavailable client
 commits. The [public source scope](docs/hag-qualification.md#public-source-scope)
 identifies standalone profiles that run independently of that history.
 
-**Qwen3-VL serving stays on CPU.** The following HAG diagnostics still await
-hardware and numerical qualification.
+Qwen3-VL defaults to CPU. The opt-in [experimental HAG text profile](docs/qwen3vl-hag-coverage.md#experimental-text-serving)
+exposes the resident decoder for supervised HTTP and embedded tests.
+The [measured text comparisons](docs/qwen3vl-hag-coverage.md#gpu-decode-results)
+do not establish serving or image qualification.
 
 - The [8B probe](docs/qwen3vl-hag-coverage.md#stream-the-language-matrices)
   streams 254 packed language matrices. The [device FFN](docs/qwen3vl-hag-coverage.md#keep-feed-forward-activations-on-the-device)

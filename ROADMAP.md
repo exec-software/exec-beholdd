@@ -449,9 +449,25 @@ The [row batching option](docs/qwen3vl-hag-coverage.md#sharing-fences-across-ind
 groups independent prefill and encoder projections in one HAG command
 buffer. Compare its fence counts, scores and latency against the serial
 schedule on the same device before considering a default change.
-Numerical and hardware qualification, weight-placement benchmarks, wide-grid
-performance measurements and serving integration remain open.
-Qwen3-VL serving stays on CPU.
+The [experimental text profile](docs/qwen3vl-hag-coverage.md#experimental-text-serving)
+wires the resident decoder into the native request lifecycle behind a separate
+feature and model setting. The server exposes one-, two- and four-token
+prefill and optional [bounded tile read-ahead](docs/qwen3vl-hag-coverage.md#one-tile-read-ahead)
+for prefill and decode. The [GPU two-step text comparison](docs/qwen3vl-hag-coverage.md#gpu-text-comparison)
+passed the score and token checks. With the same packed cache, batching
+and read-ahead reduced generation time from 9.29 s to 7.59 s on this prompt.
+The [eight-score profile](docs/qwen3vl-hag-coverage.md#gpu-decode-results)
+separates first-score latency from seven cached steps. Bulk guard checks
+reduced cached latency with read-ahead from 2.864 to 2.644 s/token.
+With the same reader, [four-head normalization](docs/qwen3vl-hag-coverage.md#four-head-normalization)
+cut waits from 13,334 to 11,174 per cached token and mean latency from
+2.632 to 2.570 s/token in a separate paired test. The experimental server
+supports `batch_heads` independently of prefill width; it defaults off.
+Next, time packed projections, per-head work and attention separately,
+then measure longer prompts and sustained decode. Broader numerical and
+hardware qualification, live
+cancellation and reload tests, weight-placement benchmarks, wide-grid
+measurements and GPU image serving remain open. Qwen3-VL defaults to CPU.
 
 ---
 

@@ -16,8 +16,286 @@ RMSNorm. It takes one 4,096-element vector and produces 151,936 scores. It
 has no KV state, image coordinates or dependencies on earlier GPU operators.
 The existing `Qwen35Probe` library can express its Q6_K matrix in row tiles.
 The [projection backend](../crates/beholdd-model/src/qwen3vl_head.rs)
-accepts a caller-supplied execution device. The server still uses CPU for
-Qwen3-VL. The new binding and its hardware behavior await qualification.
+accepts a caller-supplied execution device. CPU remains the default for
+Qwen3-VL. The [synthetic GPU checks](hag-backend.md#gpu-synthetic-checks)
+passed for packed Q5_K/IQ4_XS, SwiGLU and incremental attention. The latter
+two use the synchronous one-shot path, including finite checks. The
+[GPU text comparison](#gpu-text-comparison) and
+[eight-score profile](#eight-score-decode-profile) also checked full-model
+scores and token choices for two short prompts. Neither exercised a listener,
+image input, long contexts or sustained generation.
+
+## GPU text comparison
+
+On 2026-12-27, the [pinned checkpoint and projector](development.md#qwen3-vl-8b-text-and-patch-checks)
+matched their SHA-256 digests on local NVMe before and after the run.
+Only the text path executed. The projector was bound for identity.
+The CPU head rehearsal and the streamed and resident native head tests
+matched every one of 151,936 scores per projection bit for bit. Resident
+replay reduced two passes from 594 submissions to two, still 594 dispatches.
+Both mixed CPU-body/HAG-head schedules also passed.
+
+For `Hello!` (IDs `[9707, 0]`), every text schedule produced `[358, 2776]`
+in order and finished at the two-token limit without a stop token. Each
+full decoder schedule first passed a bitwise CPU rehearsal. The native
+packed-matrix baseline matched all 303,872 logits bit for bit. The device
+FFN and resident variants each passed the preselected per-score bound
+`0.002 + 0.0002 * abs(reference)`; their maximum absolute errors were
+0.00004387 and 0.00004292, respectively. No CPU fallback occurred.
+
+| HAG schedule | First score (s) | Next score interval (s) | Generation (s) | Submissions |
+| --- | ---: | ---: | ---: | ---: |
+| Packed matrices, host activation and attention | 5.312 | 2.971 | 8.283 | 10,641 |
+| Device FFN, host attention | 5.572 | 2.904 | 8.476 | 11,289 |
+| Resident activations and KV | 6.003 | 3.291 | 9.294 | 20,835 |
+| Resident + packed cache | 6.004 | 3.285 | 9.289 | 20,835 |
+| Cached + row batching | 5.051 | 3.273 | 8.325 | 18,675 |
+| Cached + batching + one-tile read-ahead | 4.643 | 2.949 | 7.592 | 18,675 |
+| Same, repeated | 4.649 | 2.939 | 7.588 | 18,675 |
+
+Times include schedule preparation and score checks, not CPU reference
+generation or opening the queue. The files had already been read. These
+are single short, warm-file comparisons, not steady-state token rates.
+The 64/32 MiB cache split saved 98,910,208 bytes of uploads but barely
+changed elapsed time. Batching saved 2,160 fences during prefill without
+changing the 39,233 dispatches. Read-ahead used 6,660 and 6,663 of 6,666
+hints on the two runs, with the same 7,372 physical reads as direct mode.
+The combined runs took about 18.3% less time than cached serial execution.
+The [eight-score profile](#eight-score-decode-profile) below separates
+first-score latency from seven cached intervals on a different prompt.
+
+The device, build inputs and supervisor were as in the
+[synthetic checks](hag-backend.md#gpu-synthetic-checks), with inner
+timeouts of 195 seconds for head checks and 255 seconds for full decoder
+checks. Peak supervised process memory was 539.7 MiB with zero swap;
+maximum sampled Tctl was 54.5°C. The largest HAG charge was 511,184,896
+bytes for the isolated or mixed resident head. Each queue released its
+charge. A fresh crash watcher ran 18:04:25–18:09:59 UTC, stopped cleanly
+and captured no dumps. No GPU fault, reset or OOM appeared in the kernel
+journal. Release binary SHA-256:
+
+```text
+184157392498f463b3cbecadca3c82c5af145915a4e44b0b0d4e71ff3cbdb052  qwen3vl_hag_coverage
+44a85025ac3fcee27a446fabda7cc365ec0b452ebd2495b9101c3c52d5020b69  hag_qwen3vl_head_probe
+```
+
+## Eight-score decode profile
+
+Use the [same pinned pair, device and external supervision](#deferred-native-output-head-check)
+as the shorter checks. The [decode probe](../crates/beholdd-model/examples/hag_qwen3vl_head_probe/resident/decode.rs)
+uses a four-token prompt (`Hello, world!`, IDs `[9707, 11, 1879, 0]`),
+one batched prefill and seven cached forwards. The final sample is selected
+but never fed back. Capacity is eleven positions, the packed prefix budgets
+are 64 MiB for the body and 32 MiB for the head, and the queue ceiling is
+128 MiB. The image encoder is not run.
+
+Build `hag_qwen3vl_head_probe` as below. Use absolute paths. Run these
+commands **separately**, reviewing each result before continuing. Repeat
+the CPU command with `--prefetch-next-tile` appended before testing either
+reader on hardware. Preselect the numerical limits and arm a fresh crash
+watcher before native execution. Repeat the native command with the same
+trailing flag only after the direct run succeeds. The examples below use
+the limits from the GPU text run. Stop on any failure.
+
+```sh
+probe="$CARGO_TARGET_DIR/release/examples/hag_qwen3vl_head_probe"
+python3 tools/run_dev_guarded.py -- "$probe" --cpu-decode \
+  "${BEHOLDD_QWEN3_VL_MODEL:?}" "${BEHOLDD_QWEN3_VL_PROJECTOR:?}" --batch-rows
+
+python3 tools/run_dev_guarded.py -- env HAG_TRACE_SUBMISSION=0 \
+  timeout --kill-after=5s 255s "$probe" --native-decode "${BEHOLDD_HAG_RENDER_NODE:?}" \
+  "${BEHOLDD_QWEN3_VL_MODEL:?}" "${BEHOLDD_QWEN3_VL_PROJECTOR:?}" \
+  --atol 0.002 --rtol 0.0002 --batch-rows
+```
+
+The CPU path compares all 1,215,488 scores bitwise. The native path
+recomputes the CPU reference before touching the device and requires exact
+greedy choices and termination. The fixed schedule checks 144,367 dispatches,
+137,887 fences, 70,451 logical submissions and 3,760 finite checks. It
+also checks 28,854 source reads (37,640,467,200 bytes including norms),
+an empty visible KV suffix, no wasted worker reads and full retirement.
+
+The [timing contract](adr/0004-synchronous-queue-timing.md) separates
+preparation, prefill and seven decode intervals. In `transport_timing`,
+`submit_wait_us` includes synchronous submission through guard verification;
+`read_us` and `write_us` measure explicit queue transfers. `other_us` is
+remaining wall time, including score comparisons. Values are truncated to
+microseconds separately. `cpu_forward_us` covers only reference forwards.
+For decode tokens/s, divide seven by the elapsed seconds between the first
+and eighth score. Do not count the first token as a cached evaluation.
+
+### GPU decode results
+
+On 2026-12-27 we compared the original per-byte guard scan with a bulk
+comparison using one fixed scratch buffer. Both builds checked the full
+front guard, alignment padding and rear guard after each successful fence
+and context check. No shaders, fence boundaries or reader defaults changed.
+These are warm-file runs of one short text fixture on the
+[same GC 11.5.1 device](hag-backend.md#gpu-synthetic-checks).
+
+| Guard check / tile reader | First score (s) | Cached s/token | Submit + wait s/token | Generation (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Per byte / direct | 8.496 | 3.2396 | 3.0226 | 31.173 |
+| Bulk / direct | 7.875 | 2.9953 | 2.7783 | 28.842 |
+| Per byte / read-ahead | 7.958 | 2.8641 | 2.7730 | 28.007 |
+| Bulk / read-ahead | 7.155 | 2.6437 | 2.5525 | 25.662 |
+| Bulk / read-ahead, repeated | 6.958 | 2.6435 | 2.5518 | 25.463 |
+
+First score includes preparation. Both per-token columns average the seven
+cached intervals. Bulk verification cut cached latency by 7.5% with direct
+reads and 7.7% with read-ahead. The two bulk read-ahead runs reached
+0.378 cached tokens/s. This does not measure steady-state throughput.
+
+All four CPU rehearsals matched every score bitwise. All five GPU runs
+passed the same bound for all 1,215,488 scores; maximum absolute error was
+0.00004292, and no score used more than 1.60% of its allowed error.
+All nine runs reached the token limit with IDs
+`[358, 1079, 264, 220, 17, 15, 4666, 6284]` and identical source read counts
+and bytes. Each native run matched the dispatch and fence counts above,
+used no CPU fallback and returned its 106,303,488-byte queue charge.
+
+With bulk verification and read-ahead, about 96.5% of cached time was
+inside synchronous submission and completion, **including** kernel work
+and guard checks. Each cached token still required 13,334 submissions.
+The [per-head Q/K transforms](../crates/beholdd-model/src/qwen3vl_body/resident/attention.rs)
+account for 4,320 (36 layers × 40 heads × normalization, weighting and
+rotation); [attention](../crates/beholdd-backend/src/hag/native_execution/attention.rs)
+accounts for 3,456 (36 × 32 heads × three stages). Together these are
+58.3% of the count, not necessarily of the time. Test grouping independent
+heads next, keeping dependencies and scratch regions explicit.
+
+The supervised runs peaked at 543.9 MiB and 58.875°C with zero swap.
+The watchers ran 18:35:38–18:38:38 and 18:43:02–18:47:29 UTC; both
+stopped with zero dumps. There were no kernel GPU fault, reset or OOM
+matches. Both checkpoint digests matched again after the runs.
+Release probe SHA-256 and [source identity](hag-backend.md#gpu-synthetic-checks):
+
+```text
+6220b47ac1e9f36a6a87b98c5ebbd16fc16ffc17f0454b297f0b361bc8988e81  per-byte probe
+74b6c72346bbd87af1393eec1bdd79eff36e5c147909163770d973c264393ec3  bulk probe
+ae2d2a8e6c29b278cd90656f0a7a70695f50f92b5bf123c4fe1bb747740bca35  bulk source
+```
+
+### Four-head normalization
+
+To compare [independent weighted RMSNorm rows](adr/0005-independent-rmsnorm-rows.md),
+run the eight-score commands above with `--batch-heads` immediately after
+`--batch-rows` and before optional `--prefetch-next-tile`. Keep the reader
+identical in both arms. Run CPU checks for both configurations before GPU
+execution. Only the decode probe accepts this flag; the plain control has
+`batch_heads: false` in its receipt.
+
+The grouped fixture still requires 144,367 dispatches, 3,760 finite checks
+and the same packed reads and uploads. It requires 58,571 logical submissions,
+114,127 completed fences (35,909 prefill and 11,174 per cached position),
+30,240 saved fences and 37,762,752,688 host-write bytes. The reduction in
+host writes comes from sharing one epsilon per quartet. Rotation and the
+three attention stages keep their existing synchronization.
+
+On 2026-12-27, we ran the two CPU rehearsals and then four GPU tests
+in the order below. Each used the same release probe, pinned warm files,
+four-position prefill, 64/32 MiB packed cache, projection row batching and
+one-tile read-ahead. Only `--batch-heads` changed between GPU modes.
+
+| Q/K normalization | First score (s) | Cached s/token | Fences per cached token | Generation (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Serial | 7.106 | 2.6391 | 13,334 | 25.580 |
+| Four heads | 6.915 | 2.5736 | 11,174 | 24.930 |
+| Four heads | 6.937 | 2.5664 | 11,174 | 24.902 |
+| Serial | 7.183 | 2.6241 | 13,334 | 25.551 |
+
+Across 14 cached intervals per mode, grouping reduced the mean from 2.632
+to 2.570 s/token (2.34%), versus a 16.2% reduction in completed fences.
+Mean submit-through-completion time fell from 2.535 to 2.479 s/token.
+The count alone is a poor predictor of time saved. Measure the separate
+costs of packed projections, per-head work and attention before choosing
+the next kernel or scheduling change. These short text runs do not
+qualify serving or establish sustained throughput.
+
+All six runs chose the same eight IDs as the earlier profile. Both CPU
+rehearsals matched bitwise. Each GPU run passed all 1,215,488 score checks
+with maximum absolute error 0.00004292 and no fallback. Every queue
+released its 106,303,488-byte charge. The probes peaked at 544 MiB and
+58.625°C, with no swap. The crash watcher ran 19:02:08–19:07:16 UTC,
+stopped cleanly and captured no dumps. No GPU fault, reset or OOM matched
+in the kernel log. SHA-256 identities at probe build time:
+
+```text
+b51b76bf23af1b361e11fc3b0db757e9fc2b5b03c4a671c807363d61b349ac06  probe source
+e5b1def81eabdde39c9e990cbed62611a6d7b7de1eac4a755551463a396820ce  release probe
+```
+
+## Experimental text serving
+
+The Linux-only [native owner](../crates/beholdd-runtime/src/native_qwen3vl.rs)
+is for supervised development. The ordinary build and `hag-native` alone
+cannot select it. Build `beholdd-cli` or `beholdd-embed` with
+`--no-default-features --features hag-qwen3vl` and use the explicit
+[example profile](../config.hag-qwen3vl.example.yaml) only after reviewing
+the device and process limits. Set `HAG_TRACE_SUBMISSION=0` exactly.
+This feature is not a qualification of the Q5_K or IQ4_XS programs.
+Do not switch production traffic or an existing listener to it.
+
+The example reserves 128 evaluated positions, a 256 MiB device ceiling
+and a **combined** 7 GiB process ceiling. It requires the single 5,148,699,488-byte
+[pinned language checkpoint](development.md#qwen3-vl-8b-text-and-patch-checks).
+No projector is opened. Planning can read tokenizer metadata; only generation
+can prepare a queue. Admission counts the full checkpoint, page-rounded queue,
+recordings, scratch, transfer staging and headroom before hashing the retained
+file handle. The checkpoint must stay immutable. There is no CPU fallback.
+
+The `hag_qwen3vl` mapping controls these choices:
+
+- `prefill_tokens` selects one, two (default) or four prompt positions per
+  body upload. Short tails take the largest fitting width; decode stays
+  scalar. With no device prefix, a four-token prompt at width four saves one
+  4,280,942,592-byte body upload versus width two, not counting embeddings
+  or the output head. This is a traffic forecast, not a latency result.
+- `batch_rows: true` groups independent overwrite projections at width two
+  or four under a single fence. The default is false. Scaled residuals
+  remain serial and the GPU program never shares a fence across weights.
+- `batch_heads: true` groups [four Q or K heads](#four-head-normalization)
+  per normalization and weighting stage during both prefill and decode.
+  This defaults to false and also works with scalar prefill or row batching
+  disabled. It does not change the number of positions evaluated.
+- `body_cache_bytes` and `head_cache_bytes` reserve complete device tile
+  prefixes (at most 64 and 32 MiB respectively). Both default to zero.
+- `prefetch_next_tile: true` enables [one-tile read-ahead](#one-tile-read-ahead)
+  during both prefill and decode. The default is direct reads. Keep the
+  general model-level cache and prefetch settings at zero in either case.
+
+The remaining packed weights stream on every chunk. KV and activations stay on the device. A serialized
+owner binds the fixed layer, cache and arena costs once per request. Before
+each emitted token, including on warm requests, it checks fenced dispatches and
+transfers against the expected cumulative schedule for that prefix. The
+forecast uses constant space and no per-position table. The owner checks the empty KV prefix
+and live allocations after cancellation. Uncertain cleanup disables HAG
+process-wide until restart.
+
+For source and header checks without opening a GPU, run the following from
+the repository root. The ignored test uses the actual GGUF metadata, deliberately
+undersized budgets and a nonexistent node. The guard's 3 GiB cap is for
+these checks, **not** for a full serving run.
+
+```sh
+python3 tools/run_dev_guarded.py -- cargo test --locked -p beholdd-memory --lib
+python3 tools/run_dev_guarded.py -- cargo test --locked --no-default-features \
+  -p beholdd-model --features hag-native --lib read_ahead
+python3 tools/run_dev_guarded.py -- cargo test --locked --no-default-features \
+  -p beholdd-model --features hag-native --example hag_qwen3vl_head_probe
+python3 tools/run_dev_guarded.py -- cargo test --locked --no-default-features \
+  -p beholdd-runtime --features hag-qwen3vl,test-fault-injection --lib qwen3vl
+python3 tools/run_dev_guarded.py -- env HAG_TRACE_SUBMISSION=0 \
+  BEHOLDD_QWEN3_VL_MODEL="${BEHOLDD_QWEN3_VL_MODEL:?}" \
+  cargo test --locked --no-default-features -p beholdd-runtime --features hag-qwen3vl \
+  --lib real_header_forecasts_both_cache_policies -- --ignored
+```
+
+Before qualification, compare the isolated kernels and complete score rows
+with CPU on the approved hardware. Then check cold and warm JSON/SSE, stop
+tokens, cancellation, retry, unload/reload, shutdown and memory recovery on
+an isolated listener under thermal and memory supervision. Record time to
+first token and decode rate separately for each cache and batching policy.
 
 ## Use the projection backend
 
@@ -108,8 +386,7 @@ start as NaNs so an omitted write fails. These tests cover scheduling,
 row boundaries and ownership. The earlier example-only CPU rehearsal on
 the paired 8B checkpoint matched all 151,936 finite scores bit for bit on
 the streamed pass and both resident replays. Repeat it through the new
-binding before using those results to assess a device. GPU numerical
-accuracy and timing need live measurements.
+binding before using those results to assess a device.
 
 ## Stream the language matrices
 
@@ -125,8 +402,8 @@ The schedule covers all 254 packed language matrices in the pinned 8B
 UD-Q4_K_XL export. In the hybrid schedules the CPU handles normalization, rotary positions,
 attention, KV updates, residuals and greedy selection. SwiGLU runs on the
 host by default and can run on the selected execution device. There is no
-image input to this diagnostic. Neither the HTTP nor embedded serving path
-opens this profile. No live GPU performance or accuracy result is available.
+image input to this diagnostic. The experimental HTTP and embedded paths use
+the resident schedule only. The text comparison above bypasses both.
 
 1. Call `TextPlan::bind(&model, &language)` with the same open GGUF used
    to construct the model. Binding validates the language geometry,
@@ -184,7 +461,7 @@ come from retaining more weights or activations on the device.
 
 Use the [development supervisor](development.md#optional-linux-resource-supervisor)
 and the device and checkpoint requirements in the [head procedure](#deferred-native-output-head-check).
-The commands below are for later qualification on an approved host.
+Run the commands below only on an approved host.
 Build the examples first. Use a common target directory for all commands.
 
 ```sh
@@ -273,9 +550,8 @@ the host SwiGLU baseline.
 
 The device path removes 10,533,888 bytes of host reads. It adds 324
 status checks and 324 activation dispatches for 108 layer-token pairs.
-The packed weights still dominate transfers. These are calculated costs.
-Timing, numerical drift and the effect of the extra fences require hardware
-measurements.
+The packed weights still dominate transfers. The GPU checks matched
+these calculated costs for the two-step text fixture.
 
 ### Deferred device FFN checks
 
@@ -326,7 +602,7 @@ SwiGLU on one execution device for all 36 transformer blocks. The host
 supplies text rotary coefficients, streams uncached matrix tiles, checks
 status and selects greedy tokens from complete vocabulary rows. Only the
 status packets and vocabulary scores need host readback on HAG.
-This is a development path for text. The server continues to use CPU.
+This is a development path for text. The default server continues to use CPU.
 
 Bind the same model and open language file with
 `TextPlan::bind(&model, &language)?.with_prefill_size(2)?.into_resident(&model, &language, capacity)?`.
@@ -357,10 +633,37 @@ serves the attention and feed-forward phases at different times.
 The graph also retains 1,232,896 bytes of normalization weights and a
 276-byte finite checker. The largest packed tile is 1,720,320 bytes.
 
+Each standalone HAG attention recording now retains one fixed-size plan.
+For this model that replaces a host list of 96 dispatch descriptors per
+layer for cached decode or 384 for a four-position prompt chunk. Each
+16-head image query similarly avoids a list of 48 descriptors. These
+lists were transient, not simultaneous across layers. The conservative
+host estimate still budgets for the expanded lists. GPU scratch, transfers
+and fence counts are unchanged.
+
+The resident decoder, encoder and shared packed-row executor use the
+backend's [synchronous one-shot interface](adr/0003-one-shot-execution.md)
+for work that is never replayed.
+For example, the 36 layers each normalize and rotate 32 query and eight
+key heads. That removes 2,880 transient batch handles per evaluated
+position for those operations alone. It does not combine kernels or
+remove the scratch and scalar reservations for weighted normalization.
+Each chunk keeps its one, two or four rotary view pairs on the stack.
+
+On little-endian HAG the decoder reads all 151,936 F32 scores directly
+into its private host row. That avoids a second 607,744-byte staging
+allocation per sample; the transfer size, finite checks, tie-breaking
+and observer input are unchanged. Failed reads discard the row. The
+process forecast retains its transfer allowance. These are reductions
+in host allocation work, not measured throughput results.
+
 For a CPU execution device, the logical device arenas also consume host
-RAM. The host row allowance covers the larger of finite-check scratch and
-the CPU attention snapshots, including the cached prefix. At width four
-and capacity 2,048 those snapshots can take 16,916,480 bytes. Separately
+RAM. The decoder reuses one host row sized to the larger of the vocabulary
+and one rotary table. Device fills initialize the destinations directly,
+including the wider prefill activations. The host allowance also covers
+the larger of finite-check scratch and CPU attention snapshots, including
+the cached prefix. At width four and capacity 2,048 those snapshots
+can take 16,916,480 bytes. Separately
 allow for transfer staging, recording metadata, file caches, allocator and
 driver overhead, and data retained by callbacks.
 
@@ -379,7 +682,7 @@ The resident schedule reads 940 status packets of 256 bytes and 303,872
 F32 scores. Host reads drop by about 81%, while the dispatch count more
 than triples. The 20,835 logical submissions include separate per-head
 normalizations and rotations. Packed uploads still dominate traffic.
-Hardware timing and numerical comparisons remain open.
+See the [measured two-step comparison](#gpu-text-comparison).
 
 ### Deferred resident text checks
 
@@ -420,6 +723,58 @@ The attention check expects 10 submissions and 296 dispatches. The text
 check uses an 8 MiB queue ceiling and checks cumulative counts after
 preparation and each sampled row. This ceiling applies only to the fixed
 three-position diagnostic. Neither check enables GPU serving.
+
+### One-tile read-ahead
+
+The serialized text server and resident comparison reuse fixed host buffers.
+Direct mode allocates one 1,720,320-byte slot at preparation. Read-ahead
+allocates two (3,440,640 bytes total). The foreground slot is already
+included in the graph's working set. Both modes read each requested range
+anew, including the small F32 norms and the last partial tile of a matrix.
+Only the requested bytes are exposed. A slot cannot be refilled while a
+returned view or any clone still uses it. An oversized demand or a lack
+of free slots fails without allocating a replacement. These limits are
+specific to the serialized reader, not the general streaming cache.
+
+The shared [packed-row executor](../crates/beholdd-model/src/qwen35/recorded_weights.rs)
+can ask a dedicated [streaming source](../crates/beholdd-memory/src/lib.rs)
+for the next uncached tile of the same matrix just before uploading the
+current tile. This lets the read overlap upload, recording and execution.
+The last pinned tile can start the first suffix read before recording. There
+are no hints for eager pinning, a single embedding row or after the last
+tile. The worker reads bytes only: the foreground still uploads, submits,
+waits and retires one device tile at a time. A late demand takes over a
+queued read or joins an in-flight one. It does not issue a duplicate read.
+While waiting on the dedicated reader, demand rechecks request control at
+250 ms wait timeouts without holding either source lock. The last cancelled
+waiter detaches the read; if another consumer is waiting, it keeps the read.
+This does not interrupt a synchronous foreground read or a GPU fence.
+
+On the pinned 8B profile, admission adds **3,883,008 host bytes**:
+1,720,320 for one speculative tile, 2 MiB for the fixed worker stack and
+64 KiB for metadata and guard space. There is no additional GPU allocation
+or retained host weight cache. The fixed slots remain allocated while the
+graph is loaded. Cancellation discards queued or ready work;
+one read already in the kernel can finish under the same reservation. Its
+result cannot serve another request. Unload joins the reader. A failed
+reader probe, a leftover attached tile or an unexpected foreground byte
+count prevents further publication.
+
+For a supervised comparison after the baseline passes, repeat the identical
+`--cpu-resident` or `--cpu-cached` command with `--prefetch-next-tile` last
+(after `--batch-rows`, if used). Then apply the same comparison to the
+corresponding native probe on approved hardware. This probe uses the fixed
+two-token prompt; the [eight-score profile](#eight-score-decode-profile)
+tests a four-token chunk independently of the server.
+The ordinary CPU reference always reads directly. On an uninterrupted run
+the probe requires exact physical read counts and bytes in both modes,
+including norms and the initial prefix, with no wasted reads. The JSON
+`tile_read_ahead` object separates fixed `tile_buffer_bytes` from the
+largest active speculative payload (`peak_reserved_bytes`). It also
+reports worker overlap, foreground waits and late and useful hints.
+Late and useful can overlap. Compare time to the first
+score and the interval to the second score as well: hidden I/O time alone
+does not establish a throughput improvement.
 
 ### Packed weight cache
 
@@ -479,8 +834,8 @@ and packed uploads.
 
 Subsequent requests on the same binding avoid the preparation cost.
 The number of dispatches, finite checks and score reads stays the same.
-Timing, numerical agreement and the most useful budget split still need
-hardware measurements.
+The text comparison above covers one split. The best allocation across
+longer requests and the image path remain open.
 
 ### Deferred weight cache checks
 
@@ -536,7 +891,17 @@ group before submission. Cancellation takes effect between groups. A
 failed native submission poisons the queue and receives no completion
 credit. The CPU comparison executes the same overwrites in order.
 
-In the decoder only Q, K, V, gate and up projections participate.
+Text and vision tiles use the same direct one-shot interface. The native
+batch stores one checked weight region, the row pairs and one reference
+per distinct allocation. Callers that need replay can still record these
+descriptors and read current tensor values. The decoder borrows an existing
+view for one position and builds the two- or four-position slices on the stack.
+These host-side changes neither alter the fence counts below nor establish
+a measured speedup.
+
+With `--batch-rows` alone, only Q, K, V, gate and up projections
+participate in the decoder. [Head batching](#four-head-normalization)
+is a separate option.
 In the vision encoder this covers the first temporal filter and F16
 overwrite projections in all 27 blocks and four mergers. Groups of four
 are followed by a pair or a single row as needed. Residual updates, the
@@ -623,7 +988,10 @@ The header-only report lists independent encoder plans in
 `streamed_text.resident_image`. The encoder counts all 118 F16 matrices.
 The largest packed tile is 4,718,592 bytes. It also needs host space for
 one source tile, work buffers, the four feature matrices and the original
-pixels. Account for transfer staging, queue metadata, file caching and
+pixels. The encoder reserves 9,216 F32 values (36,864 bytes) for vector
+decoding. Filling destinations no longer needs a 65,536-value staging
+row. The cancellation interval and finite-check limit remain 65,536
+values. Account for transfer staging, queue metadata, file caching and
 allocator or driver overhead separately. For recorded CPU execution, the
 logical device arenas use host RAM too.
 
@@ -804,7 +1172,9 @@ and 384 final rows. One packed read peaks at 1,720,320 bytes in either
 schedule. The input needs 16,384 bytes and the destination needs 607,744
 bytes. A CPU consumer reading all logits transfers that entire destination
 each step. The checked projection also writes 607,744 bytes of sentinel
-values before each step to catch unwritten rows. Reusing a resident head
+values before each step to catch unwritten rows. Native fills reuse a
+64 KiB NaN block, avoiding a second score-sized host allocation for that
+write without reducing the bytes sent to the queue. Reusing a resident head
 avoids uploading 510,504,960 bytes on each subsequent step. It still
 executes 297 physical dispatches per step.
 
@@ -826,8 +1196,8 @@ Even the text checkpoint alone exceeds that limit.
 
 The Linux-only [development probe](../crates/beholdd-model/examples/hag_qwen3vl_head_probe.rs)
 uses the real `Qwen35Probe` queue. The coverage example and its CPU
-rehearsal have no route to this entry point. No live qualification is
-claimed. Freeze the build revision, binary and both GGUF digests externally.
+rehearsal have no route to this entry point. Freeze the build revision,
+binary and both GGUF digests externally.
 The probe checks the binding identities, shapes, tensor counts and encoded
 extents. It also checks that both files retain the same device, inode, size
 and timestamps across the CPU and GPU traversals. Those checks do not
@@ -943,7 +1313,7 @@ python3 tools/run_dev_guarded.py -- env BEHOLDD_QWEN3_VL_MODEL="$BEHOLDD_QWEN3_V
 
 Hardware acceptance still requires guarded native dispatch against the CPU
 reference with partial waves, distinct rows and canaries. Keep the candidate
-out of serving until that comparison, resource accounting and lifecycle
+out of production serving until that comparison, resource accounting and lifecycle
 qualification pass.
 
 ## IQ4_XS shader candidate
@@ -968,4 +1338,4 @@ python3 tools/run_dev_guarded.py -- env BEHOLDD_QWEN3_VL_MODEL="$BEHOLDD_QWEN3_V
 ```
 
 Both shaders are registered for explicit development dispatch. Keep them
-out of serving until the supervised comparisons and lifecycle checks pass.
+out of production serving until the supervised comparisons and lifecycle checks pass.
