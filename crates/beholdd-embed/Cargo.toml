@@ -9,6 +9,7 @@ repository.workspace = true
 default = ["managed-workers"]
 managed-workers = ["beholdd-runtime/managed-workers"]
 hag-native = ["beholdd-runtime/hag-native"]
+hag-qwen3vl = ["hag-native", "beholdd-runtime/hag-qwen3vl"]
 
 [dependencies]
 anyhow.workspace = true

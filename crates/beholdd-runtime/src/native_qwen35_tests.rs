@@ -858,28 +858,27 @@ fn generated_protocol_delimiters_reach_wire_but_eog_and_other_controls_do_not() 
             200, 248_068, 248_069, 248_058, 248_059, 248_045, 248_044, 248_046, 248_063, 248_064,
             248_065,
         ] {
-            let bytes = output_bytes(token, |id, render_special| {
+            append_output_bytes(token, &mut sink.pending, |id, render_special, bytes| {
                 requests.push((id, render_special));
                 if id == 200 {
-                    return Ok(b"reason".to_vec());
+                    bytes.extend_from_slice(b"reason");
+                    return Ok(());
                 }
                 if let Some((_, text)) = PROTOCOL_DELIMITERS.iter().find(|(token, _)| *token == id)
                 {
-                    return Ok(if render_special || !delimiters_are_control {
-                        text.as_bytes().to_vec()
-                    } else {
-                        Vec::new()
-                    });
+                    if render_special || !delimiters_are_control {
+                        bytes.extend_from_slice(text.as_bytes());
+                    }
+                    return Ok(());
                 }
                 assert_eq!(id, 248_045); // Unrelated im_start CONTROL stays hidden.
-                Ok(if render_special {
-                    b"<|im_start|>".to_vec()
-                } else {
-                    Vec::new()
-                })
+                if render_special {
+                    bytes.extend_from_slice(b"<|im_start|>");
+                }
+                Ok(())
             })
             .unwrap();
-            sink.push_bytes(&bytes).unwrap();
+            sink.emit_pending().unwrap();
         }
         let text = sink.finish().unwrap();
         assert_eq!(text, "reason<think></think><tool_call></tool_call>");
@@ -909,19 +908,28 @@ fn delimiter_policy_rejects_changed_mapping_and_preserves_ordinary_decoder_error
             (248_069, "</think>")
         ]
     );
-    for (id, _) in PROTOCOL_DELIMITERS {
-        assert!(output_bytes(id, |_, special| {
+    let mut bytes = vec![0xe2, 0x82];
+    for (id, text) in PROTOCOL_DELIMITERS {
+        assert!(append_output_bytes(id, &mut bytes, |_, special, output| {
             assert!(special);
-            Ok(b"wrong".to_vec())
+            output.extend_from_slice(b"wrong");
+            Ok(())
         })
         .is_err());
+        assert_eq!(bytes, [0xe2, 0x82]);
+        append_output_bytes(id, &mut bytes, |_, _, output| {
+            output.extend_from_slice(text.as_bytes());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(&bytes[2..], text.as_bytes());
+        bytes.truncate(2);
     }
     for id in EOG {
-        assert!(output_bytes(id, |_, _| panic!("EOG must not be decoded"))
-            .unwrap()
-            .is_empty());
+        append_output_bytes(id, &mut bytes, |_, _, _| panic!("EOG must not be decoded")).unwrap();
+        assert_eq!(bytes, [0xe2, 0x82]);
     }
-    let error = output_bytes(7, |id, special| {
+    let error = append_output_bytes(7, &mut bytes, |id, special, _| {
         assert_eq!((id, special), (7, false));
         bail!("ordinary decoder failed")
     })

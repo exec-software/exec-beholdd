@@ -24,8 +24,8 @@ pub use beholdd_model::qwen3moe::contains_visual_control;
 #[cfg(feature = "managed-workers")]
 pub use byte_model::{ByteModelConfig, ConfiguredRuntime};
 pub use config::{
-    DemiurgeConfig, ExecutionBackend, ExperimentalText, HagConfig, HagQwen35Config, ModelConfig,
-    ModelTask, RuntimeConfig, DEFAULT_RUNTIME_HEADROOM_BYTES,
+    DemiurgeConfig, ExecutionBackend, ExperimentalText, HagConfig, HagQwen35Config,
+    HagQwen3VlConfig, ModelConfig, ModelTask, RuntimeConfig, DEFAULT_RUNTIME_HEADROOM_BYTES,
 };
 pub use native::NativeRuntime;
 #[cfg(feature = "managed-workers")]

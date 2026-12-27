@@ -14,9 +14,10 @@ use anyhow::Result;
 
 pub use beholdd_runtime::vision::{ImageError, ImageQuestion};
 pub use beholdd_runtime::{
-    EmbeddingError, Embeddings, ExecutionLimits, ExperimentalText, FinishReason, GenerateRequest,
-    Generation, InferenceRuntime, ModelCapabilities, ModelCompatibility, ModelConfig, ModelInfo,
-    ModelTask, NativeRuntime, RequestError, RuntimeConfig,
+    EmbeddingError, Embeddings, ExecutionBackend, ExecutionLimits, ExperimentalText, FinishReason,
+    GenerateRequest, Generation, HagConfig, HagQwen3VlConfig, InferenceRuntime, ModelCapabilities,
+    ModelCompatibility, ModelConfig, ModelInfo, ModelTask, NativeRuntime, RequestError,
+    RuntimeConfig,
 };
 
 /// The usual embedded handle backed by beholdd's native runtime.
@@ -182,6 +183,28 @@ mod tests {
             prompt: "<|im_start|>user\nhello<|im_end|>".into(),
             max_new_tokens: 8,
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "hag-qwen3vl"))]
+    #[test]
+    fn embedded_hag_text_profile_is_cold_and_preserves_request_limits() -> Result<()> {
+        let runtime = Embed::from_config(RuntimeConfig::from_yaml_str(include_str!(
+            "../../../config.hag-qwen3vl.example.yaml"
+        ))?)?;
+        let id = "qwen3-vl-8b-hag-text";
+        assert_eq!(
+            runtime.execution_limits(id)?.max_evaluated_tokens,
+            Some(128)
+        );
+        let error = runtime
+            .plan_request(id, "<|image_pad|>", Some(1), 1)
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<RequestError>(),
+            Some(&RequestError::UnsupportedMedia)
+        );
+        assert!(!runtime.models()?[0].loaded);
+        Ok(())
     }
 
     #[test]

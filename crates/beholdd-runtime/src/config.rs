@@ -202,13 +202,21 @@ impl RuntimeConfig {
                     bail!("vision and experimental text profiles require at least 512 MiB of headroom and an explicit larger memory budget");
                 }
             }
-            if model.hag_qwen35.is_some()
-                && !model
-                    .memory_budget_bytes
-                    .or(self.memory_budget_bytes)
-                    .is_some_and(|v| v > 0)
+            if model
+                .memory_budget_bytes
+                .or(self.memory_budget_bytes)
+                .is_none_or(|v| v == 0)
             {
-                bail!("OpenMythos requires an explicit positive complete process memory budget");
+                if model.hag_qwen35.is_some() {
+                    bail!(
+                        "OpenMythos requires an explicit positive complete process memory budget"
+                    );
+                }
+                if model.hag_qwen3vl.is_some() {
+                    bail!(
+                        "Qwen3-VL HAG requires an explicit positive complete process memory budget"
+                    );
+                }
             }
             let cache = model
                 .cache_config()
@@ -261,6 +269,37 @@ pub struct HagConfig {
 
 fn default_hag_context_capacity() -> usize {
     2048
+}
+
+/// Experimental text-only Qwen3-VL HAG execution. All optional caches start disabled.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HagQwen3VlConfig {
+    /// Maximum bytes retained for body weights, up to 64 MiB.
+    pub body_cache_bytes: u64,
+    /// Maximum bytes retained for the output head, up to 32 MiB.
+    pub head_cache_bytes: u64,
+    /// Maximum prompt positions sharing an upload (1, 2 or 4). Decode stays scalar.
+    pub prefill_tokens: usize,
+    /// Share a fence across independent prefill rows; requires a width of 2 or 4.
+    pub batch_rows: bool,
+    /// Group four independent Q/K normalizations per stage, even during decode.
+    pub batch_heads: bool,
+    /// Allow one worker to read the next packed tile while the current tile executes.
+    pub prefetch_next_tile: bool,
+}
+
+impl Default for HagQwen3VlConfig {
+    fn default() -> Self {
+        Self {
+            body_cache_bytes: 0,
+            head_cache_bytes: 0,
+            prefill_tokens: 2,
+            batch_rows: false,
+            batch_heads: false,
+            prefetch_next_tile: false,
+        }
+    }
 }
 
 /// Explicit pinned OpenMythos profile. This experimental path requires a separate
@@ -463,9 +502,11 @@ pub struct ModelConfig {
     #[serde(default)]
     pub hag: Option<HagConfig>,
     /// Opt into the separately built, strictly pinned OpenMythos Q4_K owner.
-    /// Omission preserves the existing dense Qwen3 HAG path.
     #[serde(default)]
     pub hag_qwen35: Option<HagQwen35Config>,
+    /// Opt into text-only Qwen3-VL with the separate `hag-qwen3vl` build feature.
+    #[serde(default)]
+    pub hag_qwen3vl: Option<HagQwen3VlConfig>,
     /// Stream weights through bounded caches or preload every tensor payload.
     #[serde(default, deserialize_with = "deserialize_weight_mode")]
     pub weight_mode: WeightMode,
@@ -514,6 +555,7 @@ impl ModelConfig {
             execution_backend: ExecutionBackend::default(),
             hag: None,
             hag_qwen35: None,
+            hag_qwen3vl: None,
             weight_mode: WeightMode::default(),
             fit_policy: FitPolicy::default(),
             memory_budget_bytes: None,
@@ -537,6 +579,14 @@ impl ModelConfig {
     }
 
     fn validate_execution_backend(&self) -> Result<()> {
+        if self.hag_qwen3vl.is_some() {
+            if self.execution_backend != ExecutionBackend::Hag {
+                bail!("hag_qwen3vl requires execution_backend: hag");
+            }
+            if self.hag_qwen35.is_some() {
+                bail!("hag_qwen3vl cannot be combined with hag_qwen35");
+            }
+        }
         if let Some(path) = &self.vision_projector_path {
             if path.as_os_str().is_empty() || path == &self.path {
                 bail!("vision_projector_path must name a separate projector");
@@ -636,7 +686,27 @@ impl ModelConfig {
                     || self.prefetch_workers != 0
                     || self.near_miss_prefetch
                 {
-                    bail!("HAG execution requires all weight caches, prefetch settings, and near_miss_prefetch to be disabled");
+                    bail!("HAG execution requires all weight caches, prefetch settings, and near_miss_prefetch to be disabled outside backend-specific profiles");
+                }
+                if let Some(profile) = &self.hag_qwen3vl {
+                    if hag.context_capacity > 2048 {
+                        bail!("Qwen3-VL HAG context_capacity must be between 1 and 2048");
+                    }
+                    if profile.body_cache_bytes > 64 * 1024 * 1024 {
+                        bail!("hag_qwen3vl body_cache_bytes cannot exceed 64 MiB");
+                    }
+                    if profile.head_cache_bytes > 32 * 1024 * 1024 {
+                        bail!("hag_qwen3vl head_cache_bytes cannot exceed 32 MiB");
+                    }
+                    if !matches!(profile.prefill_tokens, 1 | 2 | 4) {
+                        bail!("hag_qwen3vl prefill_tokens must be 1, 2 or 4");
+                    }
+                    if profile.batch_rows && profile.prefill_tokens == 1 {
+                        bail!("hag_qwen3vl batch_rows requires prefill_tokens of 2 or 4");
+                    }
+                    if !cfg!(all(target_os = "linux", feature = "hag-qwen3vl")) {
+                        bail!("Qwen3-VL HAG requires the experimental Linux hag-qwen3vl build feature");
+                    }
                 }
                 if !cfg!(all(target_os = "linux", feature = "hag-native")) {
                     bail!("HAG execution requires Linux and a build with the hag-native feature");
@@ -920,6 +990,163 @@ mod tests {
         };
         let error = format!("{:#}", config.validate().unwrap_err());
         assert!(error.contains(expected), "{error}");
+    }
+
+    #[test]
+    fn hag_qwen3vl_policy_is_explicit_strict_and_disabled_by_default() {
+        assert!(hag_model().hag_qwen3vl.is_none());
+        let model: ModelConfig =
+            serde_yaml::from_str("id: test\npath: model.gguf\nhag_qwen3vl: {}\n").unwrap();
+        assert_eq!(
+            model.hag_qwen3vl,
+            Some(HagQwen3VlConfig {
+                body_cache_bytes: 0,
+                head_cache_bytes: 0,
+                prefill_tokens: 2,
+                batch_rows: false,
+                batch_heads: false,
+                prefetch_next_tile: false,
+            })
+        );
+        assert_eq!(model.hag_qwen3vl, Some(HagQwen3VlConfig::default()));
+        rejected(model, "requires execution_backend: hag");
+        for invalid in [
+            "allow_cpu_fallback: true",
+            "body_cache_bytes: -1",
+            "head_cache_bytes: 1.5",
+            "prefill_tokens: -1",
+            "prefill_tokens: '4'",
+            "prefill_tokens: 2\nprefill_tokens: 4",
+            "batch_rows: 1",
+            "batch_rows: true\nbatch_rows: false",
+            "batch_heads: 1",
+            "batch_heads: true\nbatch_heads: false",
+            "prefetch_next_tile: 1",
+            "prefetch_next_tile: false\nprefetch_next_tile: true",
+        ] {
+            assert!(serde_yaml::from_str::<HagQwen3VlConfig>(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn hag_qwen3vl_prefill_width_and_tile_read_ahead_are_independent() {
+        for width in [1, 2, 4] {
+            for read_ahead in [false, true] {
+                let mut model = hag_model();
+                let yaml = format!(
+                    "prefill_tokens: {width}\nbatch_rows: {}\nbatch_heads: true\nprefetch_next_tile: {read_ahead}",
+                    width > 1
+                );
+                let profile: HagQwen3VlConfig = serde_yaml::from_str(&yaml).unwrap();
+                assert_eq!(profile.prefill_tokens, width);
+                assert!(profile.batch_heads);
+                assert_eq!(profile.prefetch_next_tile, read_ahead);
+                model.hag_qwen3vl = Some(profile);
+                if cfg!(all(target_os = "linux", feature = "hag-qwen3vl")) {
+                    model.validate_execution_backend().unwrap();
+                } else {
+                    rejected(model.clone(), "hag-qwen3vl build feature");
+                }
+                model.prefetch_bytes = 1024;
+                model.prefetch_queue_depth = 1;
+                model.prefetch_workers = 1;
+                rejected(model, "requires all weight caches, prefetch settings");
+            }
+        }
+        for width in [0, 3, 5, usize::MAX] {
+            let mut model = hag_model();
+            model.hag_qwen3vl = Some(HagQwen3VlConfig {
+                prefill_tokens: width,
+                ..Default::default()
+            });
+            rejected(model, "prefill_tokens must be 1, 2 or 4");
+        }
+        let mut model = hag_model();
+        model.hag_qwen3vl = Some(HagQwen3VlConfig {
+            prefill_tokens: 1,
+            batch_rows: true,
+            ..Default::default()
+        });
+        rejected(model, "batch_rows requires prefill_tokens");
+    }
+
+    #[test]
+    fn hag_qwen3vl_is_feature_gated_and_requires_a_positive_process_budget() {
+        let mut model = hag_model();
+        model.hag_qwen3vl = Some(
+            serde_yaml::from_str(
+                "body_cache_bytes: 67108864\nhead_cache_bytes: 33554432\nbatch_rows: true",
+            )
+            .unwrap(),
+        );
+        if !cfg!(all(target_os = "linux", feature = "hag-qwen3vl")) {
+            rejected(model, "hag-qwen3vl build feature");
+            return;
+        }
+        rejected(model.clone(), "positive complete process memory budget");
+        let mut config = RuntimeConfig {
+            models: vec![model],
+            memory_budget_bytes: Some(8 * 1024 * 1024 * 1024),
+            ..RuntimeConfig::default()
+        };
+        config.validate().unwrap();
+        config.models[0].memory_budget_bytes = Some(0);
+        assert!(config.validate().is_err());
+        config.models[0].memory_budget_bytes = config.memory_budget_bytes.take();
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn hag_qwen3vl_rejects_excessive_limits_and_conflicting_profiles() {
+        let mut profile = hag_model();
+        profile.hag_qwen3vl = Some(HagQwen3VlConfig::default());
+        let reject = |edit: fn(&mut ModelConfig), expected: &str| {
+            let mut model = profile.clone();
+            edit(&mut model);
+            rejected(model, expected);
+        };
+        reject(
+            |m| m.hag_qwen3vl.as_mut().unwrap().body_cache_bytes = 64 * 1024 * 1024 + 1,
+            "body_cache_bytes",
+        );
+        reject(
+            |m| m.hag_qwen3vl.as_mut().unwrap().head_cache_bytes = 32 * 1024 * 1024 + 1,
+            "head_cache_bytes",
+        );
+        reject(
+            |m| m.hag.as_mut().unwrap().context_capacity = 2049,
+            "context_capacity",
+        );
+        reject(
+            |m| m.vision_projector_path = Some("projector.gguf".into()),
+            "require CPU completion",
+        );
+        reject(
+            |m| m.experimental_text = Some(ExperimentalText::Phi4),
+            "require CPU completion",
+        );
+        reject(
+            |m| m.hag_qwen35 = Some(HagQwen35Config::default()),
+            "cannot be combined with hag_qwen35",
+        );
+        reject(
+            |m| {
+                m.demiurge = Some(DemiurgeConfig {
+                    display_name: "test".into(),
+                    sha256: "0".repeat(64),
+                    metrics_path: None,
+                    max_output_bytes: 1,
+                })
+            },
+            "Demiurge requires CPU",
+        );
+        reject(|m| m.task = ModelTask::Embedding, "embedding requires CPU");
+        reject(
+            |m| m.weight_mode = WeightMode::Resident,
+            "weight_mode: streaming",
+        );
+        reject(|m| m.fit_policy = FitPolicy::Degrade, "fit_policy: exact");
+        reject(|m| m.pinned_cache_bytes = 1, "requires all weight caches");
     }
 
     #[test]
