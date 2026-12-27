@@ -3,3 +3,6 @@
 __pycache__/
 *.py[cod]
 .beholdd/
+
+# Local Djinn packages and build outputs
+/.execute/djinn-void/

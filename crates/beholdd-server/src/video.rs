@@ -488,11 +488,13 @@ mod tests {
         let fixture = Fixture::new();
         let app = fixture.router();
         let mut submission = request(Method::POST, "/v1/videos", json!({"prompt":"coast"}));
+        let canary = format!("video-auth-canary-{}", std::process::id());
         submission.headers_mut().insert(
             header::AUTHORIZATION,
-            "Bearer fixture-private-credential".parse().unwrap(),
+            format!("Bearer {canary}").parse().unwrap(),
         );
         let submitted = body(app.clone().oneshot(submission).await.unwrap()).await;
+        assert!(!submitted.to_string().contains(&canary));
         let id = submitted["id"].as_str().unwrap();
         completed(&app, id).await;
         for path in [
@@ -513,7 +515,7 @@ mod tests {
                 "server installation path leaked: {path}"
             );
             assert!(
-                !value.contains("fixture-private-credential"),
+                !value.contains(&canary),
                 "authorization header leaked: {path}"
             );
         }

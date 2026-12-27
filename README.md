@@ -240,3 +240,7 @@ Beholdd is available under the [Apache License 2.0](LICENSE).
 Model checkpoints retain their own licenses.
 
 [Enterprise licensing and support](mailto:admin@executesoftware.com)
+
+## Source package
+
+[Package Beholdd with Djinn](docs/djinn.md).
