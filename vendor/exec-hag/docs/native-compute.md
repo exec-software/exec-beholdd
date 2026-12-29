@@ -121,7 +121,7 @@ operations.
 
 ## C interface
 
-Build with `cargo build --locked --release --features capi` on Linux and use
+Build with `cargo build --locked --release -p exec-hag-capi` on Linux and use
 [include/exec_hag.h](../include/exec_hag.h). The C interface wraps the same trusted
 queue and does not validate arbitrary ISA or relax the Rust execution contract.
 

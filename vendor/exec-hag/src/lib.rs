@@ -11,21 +11,27 @@
 //! In particular, successful discovery or allocation does not prove compute readiness.
 //! There is no Vulkan dependency, shader compiler, or implicit CPU fallback.
 
+// `test` as well as the feature: the test harness itself needs the host, so
+// `cargo test --no-default-features` would otherwise fail to link rather than
+// testing the core-only configuration, which is the thing worth testing.
+#![cfg_attr(all(not(feature = "std"), not(test)), no_std)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
+
+// `alloc` only when a caller asks for it. The portable accounting in `budget`
+// needs `core` alone -- the Anomalous kernel has no heap, so a budget it cannot
+// hold is a budget it cannot enforce, and an `Arc` would have put this library
+// out of reach of the one place that most needs it. ADR 0179 in exec-anomalous
+// records the reasoning. With the default features this crate builds exactly as
+// it did before.
+#[cfg(feature = "alloc")]
+extern crate alloc;
 
 pub mod budget;
 #[cfg(all(target_os = "linux", feature = "linux-drm"))]
 pub mod linux;
 
-use std::fmt;
-
-/// C ABI over the bounded compute queue, for non-Rust callers.
-///
-/// Gated on `capi` so a Rust-only build exports no C symbols. See
-/// [`capi`] for the ownership and panic rules the boundary enforces.
-#[cfg(all(feature = "capi", target_os = "linux"))]
-pub mod capi;
+use core::fmt;
 
 /// What this build implements, independently of any installed hardware.
 ///
@@ -61,6 +67,7 @@ impl fmt::Display for ComputeUnavailable {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for ComputeUnavailable {}
 
 /// Refuse execution until HAG has a native, validated compute implementation.

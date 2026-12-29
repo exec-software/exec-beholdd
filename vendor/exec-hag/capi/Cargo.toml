@@ -1,0 +1,21 @@
+# Copyright (C) 2008 - 2026 Execute Software.  All rights reserved.
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "exec-hag-capi"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "C ABI over HAG's bounded compute queue"
+repository = "https://github.com/exec-software/exec-hag"
+
+[lib]
+# The package is exec-hag-capi; the artifact is still libexec_hag. The C header
+# and every documented link line name libexec_hag, and a rename would break
+# every existing caller for no benefit.
+name = "exec_hag"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+exec-hag = { path = "..", features = ["native-compute"] }

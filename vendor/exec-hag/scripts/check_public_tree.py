@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NOTICE = "Copyright (C) 2008 - 2026 Execute Software.  All rights reserved."
 HEADER_EXEMPT = {"Cargo.lock", "VERSION"}
 PUBLIC_REPOSITORIES = {
+    "exec",
     "exec-anomalous",
     "exec-antimatter",
     "exec-beholdd",

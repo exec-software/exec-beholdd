@@ -7,9 +7,10 @@
 //! Allocation owners must retain it until the charged storage has actually been
 //! released, including any deferred retirement after device work completes.
 
-use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+#[cfg(feature = "alloc")]
+use alloc::sync::Arc;
+use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// An allocation could not be admitted without exceeding an accounting boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,12 +55,157 @@ impl fmt::Display for BudgetError {
     }
 }
 
+// `core` has no `Error` trait on this toolchain, so the impl is the one thing
+// here that needs the host. Everything above it is `core` plus `alloc`, which
+// is what lets this accounting compile into the Anomalous kernel and into a
+// freestanding vessel -- see ADR 0179. A caller on a hosted target still gets
+// the impl and loses nothing.
+#[cfg(feature = "std")]
 impl std::error::Error for BudgetError {}
 
+/// The accounting itself: a limit and a counter, and nothing else.
+///
+/// Separated from [`MemoryBudget`] so that the charging rules can be used where
+/// there is no allocator. The Anomalous kernel has no heap at all -- no
+/// `global_allocator`, no `alloc`, fixed-capacity tables throughout -- so an
+/// `Arc` cannot cross into it, and a budget it cannot hold is a budget it
+/// cannot enforce. ADR 0179 in exec-anomalous records why that matters: the
+/// kernel owns physical memory and needs to lend it to a device under an
+/// accounted limit, which is precisely this.
+///
+/// [`new`](Self::new) and [`unlimited`](Self::unlimited) are `const`, so a
+/// counter can be a `static` with no initialisation code to run. That is what
+/// makes it usable before a kernel has anything resembling a runtime.
+///
+/// Sharing is by reference rather than by handle. A caller with an allocator
+/// should prefer [`MemoryBudget`], which is this type behind an `Arc` and has
+/// the friendlier ownership story.
 #[derive(Debug)]
-struct BudgetState {
+pub struct BudgetCounter {
     limit_bytes: Option<u64>,
     current_bytes: AtomicU64,
+}
+
+impl BudgetCounter {
+    /// A counter whose outstanding charges cannot exceed `limit_bytes`.
+    pub const fn new(limit_bytes: u64) -> Self {
+        Self {
+            limit_bytes: Some(limit_bytes),
+            current_bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// A counter with no configured limit, but with checked accounting.
+    pub const fn unlimited() -> Self {
+        Self {
+            limit_bytes: None,
+            current_bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// Charge `bytes` against the counter, or refuse and change nothing.
+    ///
+    /// The caller owns the charge from here and must release it exactly once.
+    /// Prefer [`reserve`](Self::reserve), which does that on drop; this is for
+    /// callers whose release is genuinely not scope-bound, such as a charge
+    /// retired by a device completion interrupt.
+    pub fn charge(&self, bytes: u64) -> Result<(), BudgetError> {
+        let mut current_bytes = self.current_bytes.load(Ordering::Acquire);
+        loop {
+            let next_bytes =
+                current_bytes
+                    .checked_add(bytes)
+                    .ok_or(BudgetError::AccountingOverflow {
+                        current_bytes,
+                        requested_bytes: bytes,
+                    })?;
+            if let Some(limit_bytes) = self.limit_bytes {
+                if next_bytes > limit_bytes {
+                    return Err(BudgetError::LimitExceeded {
+                        limit_bytes,
+                        current_bytes,
+                        requested_bytes: bytes,
+                    });
+                }
+            }
+            match self.current_bytes.compare_exchange_weak(
+                current_bytes,
+                next_bytes,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(observed_bytes) => current_bytes = observed_bytes,
+            }
+        }
+    }
+
+    /// Release a charge taken by [`charge`](Self::charge).
+    ///
+    /// Releasing more than is outstanding is a caller error and trips a
+    /// `debug_assert`. It is not checked in release builds: the counter would
+    /// have to saturate or wrap, and both choices hide the bug while making the
+    /// accounting lie. The owner of a charge is the only one who may release
+    /// it, which is what the reservation types exist to enforce.
+    pub fn release(&self, bytes: u64) {
+        if bytes != 0 {
+            let previous_bytes = self.current_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            debug_assert!(previous_bytes >= bytes);
+        }
+    }
+
+    /// Charge `bytes` until the returned borrow is dropped.
+    ///
+    /// The scope-bound form, and the one to reach for where there is no
+    /// allocator: the borrow keeps the counter alive by lifetime rather than by
+    /// reference count, so this costs nothing and allocates nothing.
+    pub fn reserve(&self, bytes: u64) -> Result<BorrowedReservation<'_>, BudgetError> {
+        self.charge(bytes)?;
+        Ok(BorrowedReservation {
+            counter: self,
+            bytes,
+        })
+    }
+
+    /// The current outstanding charge, as a point-in-time observation.
+    pub fn current_bytes(&self) -> u64 {
+        self.current_bytes.load(Ordering::Acquire)
+    }
+
+    /// The largest additional charge that fits at the observed instant.
+    pub fn remaining(&self) -> u64 {
+        self.limit_bytes.unwrap_or(u64::MAX) - self.current_bytes()
+    }
+
+    /// The configured hard limit, or `None` when there is none.
+    pub const fn limit_bytes(&self) -> Option<u64> {
+        self.limit_bytes
+    }
+}
+
+/// Ownership of a charge against a borrowed [`BudgetCounter`].
+///
+/// The allocator-free counterpart of [`Reservation`]. It cannot outlive the
+/// counter it charges, which is enforced by the lifetime rather than by a
+/// reference count.
+#[must_use = "retain the reservation until the charged allocation has been released"]
+#[derive(Debug)]
+pub struct BorrowedReservation<'counter> {
+    counter: &'counter BudgetCounter,
+    bytes: u64,
+}
+
+impl BorrowedReservation<'_> {
+    /// Number of bytes owned by this reservation.
+    pub const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for BorrowedReservation<'_> {
+    fn drop(&mut self) {
+        self.counter.release(self.bytes);
+    }
 }
 
 /// A shared hard limit for outstanding allocation reservations.
@@ -70,11 +216,13 @@ struct BudgetState {
 ///
 /// The counter tracks ownership only. It does not synchronize host or device access
 /// to the storage charged against it.
+#[cfg(feature = "alloc")]
 #[derive(Debug, Clone)]
 pub struct MemoryBudget {
-    state: Arc<BudgetState>,
+    state: Arc<BudgetCounter>,
 }
 
+#[cfg(feature = "alloc")]
 impl MemoryBudget {
     /// Create a budget whose outstanding reservations cannot exceed `limit_bytes`.
     pub fn new(limit_bytes: u64) -> Self {
@@ -87,11 +235,12 @@ impl MemoryBudget {
     }
 
     fn with_limit(limit_bytes: Option<u64>) -> Self {
+        let counter = match limit_bytes {
+            Some(limit_bytes) => BudgetCounter::new(limit_bytes),
+            None => BudgetCounter::unlimited(),
+        };
         Self {
-            state: Arc::new(BudgetState {
-                limit_bytes,
-                current_bytes: AtomicU64::new(0),
-            }),
+            state: Arc::new(counter),
         }
     }
 
@@ -102,44 +251,16 @@ impl MemoryBudget {
     /// allocation size, including alignment or other allocator overhead, and keep the
     /// reservation alive until that allocation has physically been released.
     pub fn reserve(&self, bytes: u64) -> Result<Reservation, BudgetError> {
-        let mut current_bytes = self.state.current_bytes.load(Ordering::Acquire);
-        loop {
-            let next_bytes =
-                current_bytes
-                    .checked_add(bytes)
-                    .ok_or(BudgetError::AccountingOverflow {
-                        current_bytes,
-                        requested_bytes: bytes,
-                    })?;
-            if let Some(limit_bytes) = self.state.limit_bytes {
-                if next_bytes > limit_bytes {
-                    return Err(BudgetError::LimitExceeded {
-                        limit_bytes,
-                        current_bytes,
-                        requested_bytes: bytes,
-                    });
-                }
-            }
-            match self.state.current_bytes.compare_exchange_weak(
-                current_bytes,
-                next_bytes,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Ok(Reservation {
-                        state: Arc::clone(&self.state),
-                        bytes,
-                    });
-                }
-                Err(observed_bytes) => current_bytes = observed_bytes,
-            }
-        }
+        self.state.charge(bytes)?;
+        Ok(Reservation {
+            state: Arc::clone(&self.state),
+            bytes,
+        })
     }
 
     /// Return the current outstanding charge as a point-in-time observation.
     pub fn current_bytes(&self) -> u64 {
-        self.state.current_bytes.load(Ordering::Acquire)
+        self.state.current_bytes()
     }
 
     /// Return the maximum additional charge that fits at the observed instant.
@@ -148,12 +269,12 @@ impl MemoryBudget {
     /// accounting must remain representable. Another thread can reserve or release
     /// bytes immediately after this observation; only [`Self::reserve`] admits work.
     pub fn remaining(&self) -> u64 {
-        self.state.limit_bytes.unwrap_or(u64::MAX) - self.current_bytes()
+        self.state.remaining()
     }
 
     /// Return the configured hard limit, or `None` for an unlimited budget.
     pub fn limit_bytes(&self) -> Option<u64> {
-        self.state.limit_bytes
+        self.state.limit_bytes()
     }
 }
 
@@ -162,13 +283,15 @@ impl MemoryBudget {
 /// Moving this value transfers ownership; it cannot be cloned or manually released.
 /// Dropping it returns the charge exactly once. Keep it until physical allocation
 /// cleanup completes, rather than merely until a public buffer handle is dropped.
+#[cfg(feature = "alloc")]
 #[must_use = "retain the reservation until the charged allocation has been released"]
 #[derive(Debug)]
 pub struct Reservation {
-    state: Arc<BudgetState>,
+    state: Arc<BudgetCounter>,
     bytes: u64,
 }
 
+#[cfg(feature = "alloc")]
 impl Reservation {
     /// Number of bytes owned by this reservation.
     pub fn bytes(&self) -> u64 {
@@ -176,23 +299,100 @@ impl Reservation {
     }
 }
 
+#[cfg(feature = "alloc")]
 impl Drop for Reservation {
     fn drop(&mut self) {
-        if self.bytes != 0 {
-            let previous_bytes = self
-                .state
-                .current_bytes
-                .fetch_sub(self.bytes, Ordering::AcqRel);
-            debug_assert!(previous_bytes >= self.bytes);
-        }
+        self.state.release(self.bytes);
     }
 }
 
+/// Tests for the allocator-free counter, which is the configuration the
+/// Anomalous kernel uses. Deliberately separate from the `MemoryBudget` tests
+/// below: those cover the same accounting reached through an `Arc`, and a core
+/// consumer gets none of it, so proving the counter through the wrapper would
+/// have left the kernel's path untested.
 #[cfg(test)]
+mod counter_tests {
+    use super::{BudgetCounter, BudgetError};
+
+    /// The kernel declares its budget before anything runs, so `new` must be
+    /// usable in a `static`. If this stops compiling the port is broken.
+    static STATIC_BUDGET: BudgetCounter = BudgetCounter::new(4096);
+
+    #[test]
+    fn a_counter_can_be_a_static() {
+        assert_eq!(STATIC_BUDGET.limit_bytes(), Some(4096));
+        assert_eq!(STATIC_BUDGET.current_bytes(), 0);
+    }
+
+    #[test]
+    fn charging_and_releasing_balance() {
+        let counter = BudgetCounter::new(1024);
+        counter.charge(256).expect("256 fits in 1024");
+        assert_eq!(counter.current_bytes(), 256);
+        assert_eq!(counter.remaining(), 768);
+        counter.release(256);
+        assert_eq!(counter.current_bytes(), 0);
+    }
+
+    #[test]
+    fn a_refused_charge_changes_nothing() {
+        let counter = BudgetCounter::new(100);
+        counter.charge(90).expect("90 fits in 100");
+        let refusal = counter.charge(20).expect_err("20 more does not fit");
+        assert_eq!(
+            refusal,
+            BudgetError::LimitExceeded {
+                limit_bytes: 100,
+                current_bytes: 90,
+                requested_bytes: 20,
+            }
+        );
+        // The point of the assertion: a refusal must not have charged.
+        assert_eq!(counter.current_bytes(), 90);
+    }
+
+    #[test]
+    fn a_borrowed_reservation_releases_on_drop() {
+        let counter = BudgetCounter::new(512);
+        {
+            let held = counter.reserve(128).expect("128 fits in 512");
+            assert_eq!(held.bytes(), 128);
+            assert_eq!(counter.current_bytes(), 128);
+        }
+        assert_eq!(counter.current_bytes(), 0);
+    }
+
+    #[test]
+    fn an_unlimited_counter_still_checks_overflow() {
+        let counter = BudgetCounter::unlimited();
+        counter.charge(u64::MAX).expect("the first charge fits");
+        let refusal = counter.charge(1).expect_err("one more overflows");
+        assert_eq!(
+            refusal,
+            BudgetError::AccountingOverflow {
+                current_bytes: u64::MAX,
+                requested_bytes: 1,
+            }
+        );
+        counter.release(u64::MAX);
+    }
+
+    #[test]
+    fn a_zero_charge_always_succeeds() {
+        let counter = BudgetCounter::new(0);
+        counter.charge(0).expect("zero fits in a zero budget");
+        assert_eq!(counter.current_bytes(), 0);
+    }
+}
+
+#[cfg(all(test, feature = "alloc"))]
 mod tests {
     use super::{BudgetError, MemoryBudget, Reservation};
     use std::sync::{Arc, Barrier};
     use std::thread;
+    // The contention test needs threads, so it needs the host. The accounting
+    // it exercises does not.
 
     #[test]
     fn budget_and_reservations_can_cross_threads() {

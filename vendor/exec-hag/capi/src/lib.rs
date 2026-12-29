@@ -1,29 +1,42 @@
 // Copyright (C) 2008 - 2026 Execute Software.  All rights reserved.
 // SPDX-License-Identifier: MIT
 
+// Its own crate as of the Anomalous port (ADR 0179 in exec-anomalous). Cargo
+// cannot make `crate-type` conditional on a feature, so while the C ABI lived
+// in the library every consumer built a `cdylib` and a `staticlib` -- and both
+// require a panic handler and an allocator the Anomalous kernel does not have.
+// The kernel could therefore not depend on HAG at all, and
+// `cargo test --no-default-features` could not link either. Splitting the C
+// ABI out leaves the library a plain `rlib`.
+//
+// The artifact keeps its name. `[lib] name = "exec_hag"` means this still
+// builds `libexec_hag.so` and `libexec_hag.a`, so include/exec_hag.h and every
+// documented link line are unchanged.
+#![forbid(unsafe_op_in_unsafe_fn)]
+
 //! A C ABI over the experimental bounded compute queue.
 //!
 //! This lets non-Rust applications use HAG through an explicit C ABI. It wraps
-//! [`ComputeQueue`](crate::linux::compute::ComputeQueue) and adds nothing: every
+//! [`ComputeQueue`](exec_hag::linux::compute::ComputeQueue) and adds nothing: every
 //! bound, refusal and poisoning rule of the underlying queue applies unchanged.
 //!
 //! Three properties this boundary must hold, because a C caller cannot be
 //! trusted to hold them:
 //!
 //! 1. **No unwinding crosses the boundary.** Operations that can panic catch
-//!    unwinding panics and convert them to [`HAG_PANIC`](crate::capi::HAG_PANIC).
+//!    unwinding panics and convert them to [`HAG_PANIC`](HAG_PANIC).
 //!    A surviving handle is poisoned; closing consumes a handle even on failure.
 //! 2. **No ownership crosses the boundary.** The caller provides every buffer
 //!    and never frees anything HAG allocated; the single opaque handle is
-//!    released by [`hag_queue_close`](crate::capi::hag_queue_close) and nothing else.
+//!    released by [`hag_queue_close`](hag_queue_close) and nothing else.
 //! 3. **Errors are codes, never messages the caller must free.**
-//!    [`hag_error_text`](crate::capi::hag_error_text) returns a borrowed, static,
+//!    [`hag_error_text`](hag_error_text) returns a borrowed, static,
 //!    NUL-terminated string.
 //!
 //! # Safety
 //!
 //! Opening a queue is unsafe for exactly the reason
-//! [`ComputeQueue::open`](crate::linux::compute::ComputeQueue::open) is:
+//! [`ComputeQueue::open`](exec_hag::linux::compute::ComputeQueue::open) is:
 //! the program bytes are trusted, audited GFX1151 wave64 ISA. Reaching this
 //! interface from another language does not relax that. Never pass untrusted
 //! model or user bytes as shader code.
@@ -41,13 +54,13 @@ use std::ffi::{c_char, c_int, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 
-use crate::budget::MemoryBudget;
-use crate::linux::compute::{
+use exec_hag::budget::MemoryBudget;
+use exec_hag::linux::compute::{
     BufferRegion, ComputeQueue, KernelAbi, DEFAULT_DISPATCH_GROUPS, GFX1151_SERIAL_ABI,
     MAX_DISPATCH_GROUPS, MAX_KERNEL_VGPRS, MAX_SLOT_BYTES, MIN_KERNEL_VGPRS,
 };
-use crate::linux::probe::ProbeError;
-use crate::linux::Error;
+use exec_hag::linux::probe::ProbeError;
+use exec_hag::linux::Error;
 
 // Mirror the transport's immutable-library limits before forming caller slices
 // or allocating pointer metadata. Tests below check these against its public
@@ -684,7 +697,7 @@ mod tests {
 
     #[test]
     fn raw_library_limits_match_the_transport_without_device_access() {
-        use crate::linux::compute::shader_library_bytes;
+        use exec_hag::linux::compute::shader_library_bytes;
 
         assert_eq!(checked_program_count(0), Err(HAG_INVALID_ARGUMENT));
         assert_eq!(checked_program_count(1), Ok(1));
@@ -821,7 +834,7 @@ mod tests {
 
     #[test]
     fn a_callers_mistake_is_not_reported_as_a_device_failure() {
-        use crate::linux::Error;
+        use exec_hag::linux::Error;
         // Writing past a slot's end is the caller's error. Reported as
         // HAG_DEVICE it sent a real debugging session to the hardware before
         // anyone looked at the arguments.
