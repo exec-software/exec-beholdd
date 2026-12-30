@@ -5,12 +5,12 @@
       "sha256": "4f304d8657e79ec7687477a15ad2182eea5c4566429308e290d671decd9e4533"
     },
     "Cargo.lock": {
-      "bytes": 370,
-      "sha256": "4148b7145fc604d0e2c636123af8b2f5ef4ccf964721cac1695d2640886b429a"
+      "bytes": 456,
+      "sha256": "7da533a5b979ef9a3c128bed38355acee88ea96ba50a1eaf6719255b06e9f576"
     },
     "Cargo.toml": {
-      "bytes": 1247,
-      "sha256": "9c3389b9a0b6984861df86cd2d47afbefc5fe0c3d53b4d2b70ca5b8e0b27a16f"
+      "bytes": 2057,
+      "sha256": "5be127d96bb8be336696e8cc6305fb32402e3e07c082c4babc33621fe3c5c9ae"
     },
     "LICENSE": {
       "bytes": 1103,
@@ -18,7 +18,15 @@
     },
     "VERSION": {
       "bytes": 3,
-      "sha256": "1875add404b2a01dbb52d1e58dee41d1f480be457a34bd7e1bd2a69d53f35db3"
+      "sha256": "e37ea1753db1b5df392e1cd344303873a97bc863d7371ad5f388e01ec5071e6a"
+    },
+    "capi/Cargo.toml": {
+      "bytes": 650,
+      "sha256": "059bb6d8b3b6ef955620dfd2ea5d917252c0ed9f4bc39d8e3113f8d997bc4c6f"
+    },
+    "capi/src/lib.rs": {
+      "bytes": 34022,
+      "sha256": "4c2d98485baefa91b78a201460895a70ae71b9b0a766f904b28097102eb22610"
     },
     "docs/development.md": {
       "bytes": 5823,
@@ -33,8 +41,8 @@
       "sha256": "8fa8008e4b7b5ad73948b34b1a4f832d378c123d1c03dd07172d6e6830e22021"
     },
     "docs/native-compute.md": {
-      "bytes": 18116,
-      "sha256": "977bb69e97a658ffd3abe4ffd35affad35dc687f39bb49a19c0f3881ab757c65"
+      "bytes": 18117,
+      "sha256": "5d3805f846189c7dd2148edb0937d5b1f845ec5aedeadcbc77394fd92b268ed7"
     },
     "docs/native-probe.md": {
       "bytes": 5467,
@@ -49,24 +57,20 @@
       "sha256": "9889655f8da5aa5f7bb41d4f784d89f2bdefe4ae1bca2bb5b4c4a2868d83096e"
     },
     "include/exec_hag.h": {
-      "bytes": 7253,
-      "sha256": "c234305d5d571cb58a0881b6ab29acda912a2fffa5c49c4da17d3324c7a9cb45"
+      "bytes": 7299,
+      "sha256": "f86d9ea4889e427f552a9f1aac2eaf62733a2eadc050c32bc3fd8c5d70d3182c"
     },
     "scripts/check_public_tree.py": {
-      "bytes": 3447,
-      "sha256": "57374893ab03a61d3107fe8089e4aee4e48a41a69193b178ffb4da9cbbffeecc"
+      "bytes": 3459,
+      "sha256": "52de077f49e3f4b5109247d3f1c32d67669936b82d513e05975213868240f5f4"
     },
     "src/budget.rs": {
-      "bytes": 13095,
-      "sha256": "8438cbe9ba413dee3118be5a6773594630a045700db9539fe172adc023b9ad05"
-    },
-    "src/capi.rs": {
-      "bytes": 33304,
-      "sha256": "17ee3f5bd021ba4dbcdc651d0aa456fb5cef7b196087ecce13a2db51774a8257"
+      "bytes": 20638,
+      "sha256": "39c699f1d2d224086881b8c2e406cfb07081baaff06fae73eea98320f481d120"
     },
     "src/lib.rs": {
-      "bytes": 3468,
-      "sha256": "618b0386b048f91c29e52701e923c12907300b223eaf3535f7064b5b9243fe84"
+      "bytes": 3977,
+      "sha256": "d53693e4f8217332f618b4429b78e590309a7e249f03f918f6dce56aa7aa817f"
     },
     "src/linux.rs": {
       "bytes": 43082,
@@ -118,6 +122,6 @@
   "source": {
     "dirty": false,
     "repository": "https://github.com/exec-software/exec-hag",
-    "revision": "b94c40294aae978ab3c4649eb5c7fd73fbeb1e3c"
+    "revision": "93c464c6c6256b142bb0cef3bae3f3eb03b63326"
   }
 }

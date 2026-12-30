@@ -7,8 +7,9 @@
  * It adds nothing to the queue: every bound, refusal and poisoning rule of
  * the Rust interface applies unchanged.
  *
- * Link against libexec_hag.so or libexec_hag.a, built with:
- *     cargo build --release --features capi
+ * Link against libexec_hag.so or libexec_hag.a, built from the
+ * exec-hag-capi crate in this workspace:
+ *     cargo build --release -p exec-hag-capi
  *
  * OWNERSHIP
  *   The caller provides every buffer and frees nothing HAG allocated. The one

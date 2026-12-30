@@ -43,8 +43,14 @@ FILES = (
     "examples/native_probe.rs",
     "scripts/check_public_tree.py",
     "tools/audit_secrets.py",
+    # HAG v4 moved the C ABI out of the library into the exec-hag-capi crate,
+    # so that the library is a plain rlib a freestanding target can build. The
+    # artifact names are unchanged -- capi keeps [lib] name = "exec_hag" -- but
+    # the source is now a sibling crate rather than src/capi.rs, and a vendored
+    # snapshot that carried only src/ would silently lose the C ABI entirely.
+    "capi/Cargo.toml",
+    "capi/src/lib.rs",
     "src/lib.rs",
-    "src/capi.rs",
     "src/budget.rs",
     "src/linux.rs",
     "src/linux/uapi.rs",

@@ -2,7 +2,7 @@ nildata 1
 object
   schema is "djinn.project.v1"
   name is "beholdd"
-  version is "v6"
+  version is "v7"
   build is an object
     driver is "project"
     versionFile is "VERSION"
@@ -16,6 +16,8 @@ object
       item is "vendor/exec-hag/Cargo.toml"
       item is "vendor/exec-hag/LICENSE"
       item is "vendor/exec-hag/VERSION"
+      item is "vendor/exec-hag/capi/Cargo.toml"
+      item is "vendor/exec-hag/capi/src/lib.rs"
       item is "vendor/exec-hag/docs/development.md"
       item is "vendor/exec-hag/docs/exact-inference.md"
       item is "vendor/exec-hag/docs/native-backend.md"
@@ -27,7 +29,6 @@ object
       item is "vendor/exec-hag/provenance.json"
       item is "vendor/exec-hag/scripts/check_public_tree.py"
       item is "vendor/exec-hag/src/budget.rs"
-      item is "vendor/exec-hag/src/capi.rs"
       item is "vendor/exec-hag/src/lib.rs"
       item is "vendor/exec-hag/src/linux.rs"
       item is "vendor/exec-hag/src/linux/compute.rs"

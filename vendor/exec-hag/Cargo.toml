@@ -11,19 +11,34 @@ description = "Budgeted native hardware resources and experimental bounded GPU c
 repository = "https://github.com/exec-software/exec-hag"
 include = ["/src/**", "/include/**", "/docs/**", "/examples/**", "/scripts/**", "/tools/audit_secrets.py", "/.gitleaks.toml", "/Cargo.toml", "/Cargo.lock", "/LICENSE", "/README.md", "/CONTRIBUTING.md", "/CONTRIBUTORS.md", "/SECURITY.md", "/thirdparty.md", "/VERSION"]
 
+[workspace]
+members = ["capi"]
+
 [lib]
-# cdylib and staticlib let non-Rust callers link the C ABI in src/capi.rs.
-# The rlib remains the Rust consumers' path and is unaffected.
-crate-type = ["rlib", "cdylib", "staticlib"]
+# An rlib and nothing else. The C ABI moved to the exec-hag-capi crate, which
+# still produces libexec_hag.so and libexec_hag.a; capi/src/lib.rs says why.
+# In short: Cargo cannot gate crate-type on a feature, so a cdylib declared
+# here was built by every consumer of the library, and it requires a panic
+# handler and an allocator that a freestanding target does not have. That put
+# HAG out of reach of the Anomalous kernel entirely.
+crate-type = ["rlib"]
 
 [features]
-default = []
-linux-drm = ["dep:libc"]
+# `std` is on by default so every existing consumer is unaffected. Turning it
+# off leaves the portable accounting in `budget`, which needs only `core` and
+# `alloc` -- that is the configuration the Anomalous kernel and a freestanding
+# vessel use. The Linux transport requires the host and says so below.
+default = ["std"]
+# `std` adds the `Error` impls and the threaded tests. `alloc` adds the
+# `Arc`-based `MemoryBudget` and `Reservation`. With neither, `budget` is
+# `core` only: a `BudgetCounter` that can be a `static`, charged and released
+# by reference. That is the configuration the Anomalous kernel uses, which has
+# no heap at all.
+std = ["alloc"]
+alloc = []
+linux-drm = ["std", "dep:libc"]
 native-probe = ["linux-drm"]
 native-compute = ["native-probe"]
-# The C ABI over the bounded compute queue. Separate from native-compute so a
-# Rust-only build never exports C symbols it does not need.
-capi = ["native-compute"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { version = "0.2", optional = true }
